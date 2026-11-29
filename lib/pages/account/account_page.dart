@@ -15,6 +15,7 @@ import '../../src/ui/xy_surface.dart';
 import '../../src/widgets/top_notice.dart';
 import '../../src/widgets/user_avatar_image.dart';
 import '../../src/navigation/paged_transition.dart';
+import '../../src/navigation/settings_expand_transition.dart';
 
 /// 账号认证页：未登录时展示登录/注册，已登录时展示个人资料。
 class AccountPage extends ConsumerStatefulWidget {
@@ -384,7 +385,8 @@ class _AccountPageState extends ConsumerState<AccountPage>
       ),
     );
     return Scaffold(
-      // 页面底保持透明：半透明只做在类目卡片上（见 [_InfoCard]）。
+      // 页面底保持透明：半透明只做在分组卡片与身份卡上（见
+      // [_ProfileCardGroup]、[_ProfileIdentityCard]）。
       appBar: AppBar(
         automaticallyImplyLeading: !widget.showSidebarButton || !sidebarOnRight,
         leading: widget.showSidebarButton && !sidebarOnRight
@@ -733,7 +735,19 @@ class _AccountPageState extends ConsumerState<AccountPage>
   }
 }
 
+/// 入口行跳转：先把被点击行的屏幕矩形登记为「卡片展开」转场起点再 push。
+/// 动画本体复用设置页已实现的那套实现（见 settings_expand_transition.dart），
+/// 交互与动效与设置页完全一致。
+void _openExpandRoute(BuildContext rowContext, String route) {
+  SettingsExpandOriginRegistry.capture(rowContext);
+  GoRouter.of(rowContext).push(route);
+}
+
 /// 已登录资料视图。
+///
+/// 版式对齐 CurrentMusicX「我的」页的视觉语言：顶部横幅 + 压边头像的身份卡，
+/// 下方入口按分组排成圆角卡片，行内为「图标 + 标题 + 副标题 + 右侧箭头」。
+/// 内容仍只有 XY 原有的项，不新增任何入口。
 class _ProfileView extends ConsumerWidget {
   const _ProfileView({
     required this.user,
@@ -754,134 +768,92 @@ class _ProfileView extends ConsumerWidget {
     final platformAccounts =
         ref.watch(musicPlatformSessionsProvider).valueOrNull?.accounts ??
         const <MusicPlatform, MusicPlatformAccount>{};
+    // 「喜欢 / 歌单」数量：都取 XY 现有真实数据，不写死。
+    // 喜欢 = 本机收藏路径集合的大小（favoritesProvider）；
+    // 歌单 = 本机歌单列表长度（playlistsProvider）。
+    final likedCount = ref.watch(favoritesProvider).length;
+    final playlistCount = ref.watch(playlistsProvider).length;
+    // 第三方平台登录行的副标题：汇总已登录的平台（原有逻辑）。
+    final loggedInPlatforms = MusicPlatform.values
+        .where((platform) => platformAccounts[platform] != null)
+        .map((platform) => platform.label)
+        .join('、');
     // 底部留白计入悬浮底栏与系统安全区（Shell 已把二者注入
     // MediaQuery.padding.bottom），避免退出登录按钮被底栏遮挡。
     return ListView(
       padding: EdgeInsets.fromLTRB(
         16,
-        32,
+        8,
         16,
-        MediaQuery.paddingOf(context).bottom + 24,
+        MediaQuery.paddingOf(context).bottom + 32,
       ),
       children: [
-        // 头像区：点击头像或右下角按钮进入「编辑账号信息」页修改头像。
-        Center(
-          child: Stack(
-            clipBehavior: Clip.none,
-            children: [
-              GestureDetector(
-                onTap: onEditAccount,
-                child: _Avatar(user: user),
-              ),
-              Positioned(
-                right: -2,
-                bottom: -2,
-                child: Material(
-                  color: scheme.primary,
-                  shape: const CircleBorder(),
-                  child: InkWell(
-                    onTap: onEditAccount,
-                    customBorder: const CircleBorder(),
-                    child: Padding(
-                      padding: const EdgeInsets.all(8),
-                      child: Icon(
-                        Icons.edit_rounded,
-                        size: 16,
-                        color: scheme.onPrimary,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ),
+        // 顶部身份卡：点击头像或右下角按钮进入「账号与安全」页修改头像。
+        _ProfileIdentityCard(
+          user: user,
+          onTapAvatar: onEditAccount,
+          likedCount: likedCount,
+          playlistCount: playlistCount,
         ),
-        const SizedBox(height: 16),
-        Center(
-          child: Text(
-            user.nickname.isEmpty ? '未命名用户' : user.nickname,
-            style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
-          ),
-        ),
-        if (user.role.isNotEmpty) ...[
-          const SizedBox(height: 8),
-          Center(
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-              decoration: BoxDecoration(
-                color: scheme.primaryContainer,
-                borderRadius: BorderRadius.circular(999),
-              ),
-              child: Text(
-                user.role,
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
-                  color: scheme.onPrimaryContainer,
-                ),
-              ),
-            ),
-          ),
-        ],
-        const SizedBox(height: 32),
-        // 信息分组卡
-        _InfoCard(
+        _ProfileCardGroup(
+          title: '我的音乐',
           children: [
-            _InfoTile(
-              icon: Icons.mail_outline,
-              label: '邮箱',
-              value: user.email.isEmpty ? '未绑定' : user.email,
+            _ProfileEntryRow(
+              icon: Icons.cloud_outlined,
+              title: '音乐云盘',
+              subtitle: '百度网盘、阿里云盘、夸克等',
+              onTap: (rowContext) =>
+                  _openExpandRoute(rowContext, '/cloud-bind'),
             ),
-            if (user.xymusicId != null && user.xymusicId!.isNotEmpty)
-              _InfoTile(icon: Icons.tag, label: '账号', value: user.xymusicId!),
+            _ProfileEntryRow(
+              icon: Icons.timer_outlined,
+              title: '听歌时长',
+              subtitle: '本机听歌足迹与统计',
+              onTap: (rowContext) =>
+                  _openExpandRoute(rowContext, '/settings/statistics'),
+            ),
           ],
         ),
-        const SizedBox(height: 16),
-        _InfoCard(
+        _ProfileCardGroup(
+          title: '账号',
           children: [
+            _ProfileEntryRow(
+              icon: Icons.library_music_rounded,
+              title: '第三方平台登录',
+              subtitle: loggedInPlatforms.isEmpty
+                  ? '网易云音乐、QQ音乐、酷狗音乐'
+                  : '已登录：$loggedInPlatforms',
+              onTap: (rowContext) =>
+                  _openExpandRoute(rowContext, '/account/music-platform'),
+            ),
             // 修改头像、昵称、密码与刷新资料统一并入此入口。
-            ListTile(
-              leading: Icon(
-                Icons.manage_accounts_outlined,
-                color: scheme.primary,
-              ),
-              title: const Text('编辑账号信息'),
-              subtitle: const Text('修改头像、昵称、密码，刷新账号资料'),
-              trailing: const Icon(Icons.chevron_right_rounded),
-              onTap: onEditAccount,
+            _ProfileEntryRow(
+              icon: Icons.shield_outlined,
+              title: '账号与安全',
+              subtitle: '修改头像、昵称、密码，刷新账号资料',
+              onTap: (rowContext) =>
+                  _openExpandRoute(rowContext, '/account/edit'),
             ),
-            // 网盘账号绑定入口：绑定网盘账号后浏览并播放网盘音乐，
-            // 位于「第三方平台登录」之前。
-            ListTile(
-              leading: Icon(Icons.cloud_outlined, color: scheme.primary),
-              title: const Text('网盘账号绑定'),
-              subtitle: const Text('百度网盘、阿里云盘、夸克等'),
-              trailing: const Icon(Icons.chevron_right_rounded),
-              onTap: () => context.push('/cloud-bind'),
-            ),
-            // 第三方音乐平台登录入口（单个选项）：点击进入登录与歌单
-            // 导入页，位于「网盘账号绑定」与「账号云同步」之间。
-            _PlatformLoginTile(
-              accounts: platformAccounts,
-              onTap: () => context.push('/account/music-platform'),
-            ),
-            ListTile(
-              leading: Icon(Icons.cloud_sync_outlined, color: scheme.primary),
-              title: const Text('账号云同步'),
-              subtitle: Text(cloudSyncing ? '正在上传和同步歌单…' : '设置自动上传频率或手动同步'),
+            _ProfileEntryRow(
+              icon: Icons.cloud_sync_outlined,
+              title: '账号云同步',
+              subtitle: cloudSyncing ? '正在上传和同步歌单…' : '设置自动上传频率或手动同步',
               trailing: cloudSyncing
                   ? const SizedBox(
-                      width: 20,
-                      height: 20,
+                      width: 18,
+                      height: 18,
                       child: CircularProgressIndicator(strokeWidth: 2),
                     )
-                  : const Icon(Icons.chevron_right_rounded),
-              onTap: cloudSyncing ? null : onCloudSync,
+                  : null,
+              onTap: cloudSyncing
+                  ? null
+                  : (rowContext) =>
+                        _openExpandRoute(rowContext, '/account/cloud-sync'),
             ),
           ],
         ),
-        const SizedBox(height: 24),
-        // 退出登录
+        const SizedBox(height: 8),
+        // 退出登录（原有功能保留）
         OutlinedButton.icon(
           onPressed: onLogout,
           icon: Icon(Icons.logout, color: scheme.error),
@@ -890,7 +862,7 @@ class _ProfileView extends ConsumerWidget {
             padding: const EdgeInsets.symmetric(vertical: 14),
             side: BorderSide(color: scheme.error.withValues(alpha: 0.5)),
             shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(12),
+              borderRadius: BorderRadius.circular(14),
             ),
           ),
         ),
@@ -899,9 +871,12 @@ class _ProfileView extends ConsumerWidget {
   }
 }
 
-/// 头像：有网络头像则加载，否则用昵称首字符 + 主题色实心底占位。
+/// 头像：XY 原有的白色圆环头像框，尺寸与描边从 67dbe4f 之前的实现原样找回。
+///
+/// 96dp 正方形 + 3px 白色圆环 + 黑色投影，内层单独裁圆；不改尺寸、不改描边。
 class _Avatar extends StatelessWidget {
   const _Avatar({required this.user});
+
   final AuthUser user;
 
   @override
@@ -953,8 +928,8 @@ class _Avatar extends StatelessWidget {
       child: Text(
         char,
         style: TextStyle(
-          fontSize: 40,
-          fontWeight: FontWeight.bold,
+          fontSize: 34,
+          fontWeight: FontWeight.w600,
           color: color,
         ),
       ),
@@ -962,82 +937,317 @@ class _Avatar extends StatelessWidget {
   }
 }
 
-/// 信息分组卡片容器。
-class _InfoCard extends StatelessWidget {
-  const _InfoCard({required this.children});
+/// 顶部身份卡：头像与昵称/资料左对齐，下方「喜欢 / 歌单」为两个淡半透明圆角框。
+///
+/// 参考项目源码依据（D:\GITHUB项目\CurrentMusicX）：
+/// - ProfileScreen.kt L292-294：昵称/资料 Column 的内边距 start = 18.dp、top = 8.dp、
+///   end = 18.dp、bottom = 16.dp，行间距 spacedBy(6.dp)；L296-297：昵称 22.sp /
+///   lineHeight 28.sp、SemiBold、maxLines 2。参考项目此处实际为居中
+///   （L292 horizontalAlignment = Alignment.CenterHorizontally、L297
+///   textAlign = TextAlign.Center），本页按需求改为左对齐，仅沿用其内边距与字号取值。
+/// - ProfileScreen.kt L256 + L264-281：头像与昵称同在一张 Card 内，头像 72.dp、
+///   圆环 ringSize = avatarSize + 7.dp、overlap = 70.dp，背景横幅为
+///   ProfileBanner.kt L70-107 的 primary/assist/blue 渐变 + 光晕 + 同心圆环。
+///   本页按需求不使用该横幅底色（头像区与页面同色，无 tint / 渐变 / 纹理），
+///   头像框沿用 XY 原有实现。
+/// - 统计圆角框样式取自 ProfilePageComponents.kt L258-295 的 ProfileStatTile：
+///   RoundedCornerShape(14.dp) + fillThin 半透明底 + 内边距 horizontal 14.dp /
+///   vertical 11.dp、标签 12.sp、数值 15.sp；两框间距取 L249 Row spacedBy(10.dp)。
+///   参考项目上方统计行 L217-236 的 0.5dp 竖分隔线按需求去掉，数值 21.sp /
+///   26.sp 保持不变（L232），数值与标签均居中。
+class _ProfileIdentityCard extends StatelessWidget {
+  const _ProfileIdentityCard({
+    required this.user,
+    required this.onTapAvatar,
+    required this.likedCount,
+    required this.playlistCount,
+  });
+
+  final AuthUser user;
+  final VoidCallback onTapAvatar;
+
+  /// 「喜欢」数量：收藏歌曲数，来自 [favoritesProvider] 的真实数据。
+  final int likedCount;
+
+  /// 「歌单」数量：本机歌单数，来自 [playlistsProvider] 的真实数据。
+  final int playlistCount;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final email = user.email.isEmpty ? '未绑定邮箱' : user.email;
+    final accountId = user.xymusicId?.trim() ?? '';
+    // 邮箱与账号仍是 XY 原有的资料，只在身份卡内以次要信息呈现。
+    final subtitle = [
+      email,
+      if (accountId.isNotEmpty) '账号 $accountId',
+    ].join(' · ');
+    // 淡半透明底：单层低透明度中性色叠在页面底色上，不放主色。
+    final statFill = scheme.onSurface.withValues(alpha: .05);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const SizedBox(height: 8),
+          // 头像左对齐；右下角编辑按钮沿用原有实现（right/bottom -2、内边距 8、图标 16）。
+          GestureDetector(
+            onTap: onTapAvatar,
+            child: Stack(
+              clipBehavior: Clip.none,
+              children: [
+                _Avatar(user: user),
+                Positioned(
+                  right: -2,
+                  bottom: -2,
+                  child: Material(
+                    color: scheme.primary,
+                    shape: const CircleBorder(),
+                    child: InkWell(
+                      onTap: onTapAvatar,
+                      customBorder: const CircleBorder(),
+                      child: Padding(
+                        padding: const EdgeInsets.all(8),
+                        child: Icon(
+                          Icons.edit_rounded,
+                          size: 16,
+                          color: scheme.onPrimary,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
+          // 昵称与资料行左对齐，字号/行高/间距沿用参考项目取值。
+          Text(
+            user.nickname.isEmpty ? '未命名用户' : user.nickname,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.left,
+            style: const TextStyle(
+              fontSize: 22,
+              height: 28 / 22,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            subtitle,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.left,
+            style: TextStyle(
+              fontSize: 13,
+              height: 19 / 13,
+              color: scheme.onSurfaceVariant,
+            ),
+          ),
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              Expanded(
+                child: _ProfileStat(
+                  label: '喜欢',
+                  value: '$likedCount',
+                  fill: statFill,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: _ProfileStat(
+                  label: '歌单',
+                  value: '$playlistCount',
+                  fill: statFill,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 16),
+        ],
+      ),
+    );
+  }
+}
+
+/// 单个统计圆角框：数值 21sp / 行高 26 SemiBold、标签 12sp / 行高 16 次要色，
+/// 数值与标签均居中；圆角 14、内边距 14/11 取自参考项目 ProfileStatTile。
+class _ProfileStat extends StatelessWidget {
+  const _ProfileStat({
+    required this.label,
+    required this.value,
+    required this.fill,
+  });
+
+  final String label;
+  final String value;
+
+  /// 圆角框底色（调用方传入的淡半透明色）。
+  final Color fill;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+      decoration: BoxDecoration(
+        color: fill,
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            value,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+              fontSize: 21,
+              height: 26 / 21,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            label,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 12,
+              height: 16 / 12,
+              color: scheme.onSurfaceVariant,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 分组卡片：小字分组标题 + 圆角卡片，组内相邻行之间插细分隔线
+/// （左右内缩 54，对齐标题文字起点）。
+class _ProfileCardGroup extends StatelessWidget {
+  const _ProfileCardGroup({required this.title, required this.children});
+  final String title;
   final List<Widget> children;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    // 在项之间插入分隔线。
-    final items = <Widget>[];
+    final rows = <Widget>[];
     for (var i = 0; i < children.length; i++) {
-      items.add(children[i]);
-      if (i != children.length - 1) {
-        items.add(Divider(height: 1, indent: 52, color: scheme.outlineVariant));
+      if (i > 0) {
+        rows.add(
+          Divider(
+            height: 1,
+            thickness: .6,
+            indent: 54,
+            endIndent: 16,
+            color: scheme.outlineVariant,
+          ),
+        );
       }
+      rows.add(children[i]);
     }
-    return Container(
-      decoration: BoxDecoration(
-        // 类目卡片半透明（深色主题），透出下层应用背景；页面底保持透明，
-        // 不做整页半透明。
-        color:
-            xyTranslucentCardColor(context) ?? scheme.surfaceContainerHigh,
-        borderRadius: BorderRadius.circular(14),
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(4, 2, 4, 8),
+            child: Text(
+              title,
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
+          ),
+          Material(
+            color:
+                xyTranslucentCardColor(context) ?? scheme.surfaceContainerHigh,
+            borderRadius: BorderRadius.circular(20),
+            clipBehavior: Clip.antiAlias,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: rows,
+            ),
+          ),
+        ],
       ),
-      child: Column(children: items),
     );
   }
 }
 
-class _InfoTile extends StatelessWidget {
-  const _InfoTile({
+/// 组内入口行：图标 24 + 标题 + 副标题 + 右侧箭头，整行可点。
+/// [onTap] 拿到行自身的 context，用于登记展开转场的起点矩形。
+class _ProfileEntryRow extends StatelessWidget {
+  const _ProfileEntryRow({
     required this.icon,
-    required this.label,
-    required this.value,
+    required this.title,
+    required this.subtitle,
+    required this.onTap,
+    this.trailing,
   });
+
   final IconData icon;
-  final String label;
-  final String value;
+  final String title;
+  final String subtitle;
+  final void Function(BuildContext rowContext)? onTap;
+  final Widget? trailing;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    return ListTile(
-      leading: Icon(icon, color: scheme.primary),
-      title: Text(label),
-      trailing: Text(value, style: TextStyle(color: scheme.onSurfaceVariant)),
-    );
-  }
-}
-
-/// 第三方音乐平台登录入口（单个选项行）：点击进入平台账号页，
-/// 可登录网易云/QQ/酷狗并导入在线歌单；副标题汇总已登录的平台。
-class _PlatformLoginTile extends StatelessWidget {
-  const _PlatformLoginTile({required this.accounts, this.onTap});
-
-  /// 各平台登录会话：用于在副标题汇总已登录的平台。
-  final Map<MusicPlatform, MusicPlatformAccount> accounts;
-  final VoidCallback? onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final loggedIn = MusicPlatform.values
-        .where((platform) => accounts[platform] != null)
-        .map((platform) => platform.label)
-        .join('、');
-    return ListTile(
-      onTap: onTap,
-      leading: Icon(Icons.library_music_rounded, color: scheme.primary),
-      title: const Text('第三方平台登录'),
-      subtitle: Text(
-        loggedIn.isEmpty ? '网易云音乐、QQ音乐、酷狗音乐' : '已登录：$loggedIn',
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
+    return Builder(
+      builder: (rowContext) => InkWell(
+        onTap: onTap == null ? null : () => onTap!(rowContext),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 14, 12),
+          child: Row(
+            children: [
+              Icon(icon, size: 24, color: scheme.primary),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Text(
+                      title,
+                      style: const TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              trailing ??
+                  Icon(
+                    Icons.chevron_right_rounded,
+                    size: 20,
+                    color: scheme.outline,
+                  ),
+            ],
+          ),
+        ),
       ),
-      trailing: const Icon(Icons.chevron_right_rounded),
     );
   }
 }

@@ -61,31 +61,85 @@ Page<void> _instantPage(GoRouterState state, Widget child) =>
       child: child,
     );
 
-/// 设置根页（/settings）专用页面工厂：入场上层仍跟随全局「页面切换动画」，
-/// 但本页被设置详情页覆盖时**不再播放二级全局转场**，而是按同一矩形做
-/// 挖洞互补裁剪（见 [xySettingsRootCoverTransition]）——矩形之外绘制本页，
-/// 矩形之内留给详情页，矩形缩到哪本页就露出到哪，两层不会文字叠加。
-Page<void> _settingsRootPage(GoRouterState state, Widget child) =>
-    CustomTransitionPage<void>(
-      key: state.pageKey,
-      transitionDuration: xyPageTransitionDuration,
-      reverseTransitionDuration: xyPageReverseTransitionDuration,
-      transitionsBuilder: (context, animation, secondaryAnimation, child) {
-        final inbound = xyPageTransition(
-          context,
-          animation,
-          kAlwaysDismissedAnimation,
-          child,
-        );
+/// 一级页（设置根页 / 账号根页）专用页面工厂，兼顾两个方向：
+///
+/// 1. 入场：若这次导航来自上一页某个入口行的点击（[SettingsExpandOriginRegistry]
+///    留有起点快照），走设置页同款卡片展开动画——「设置 → 账号」「我的 → 账号」
+///    以及「我的 → 账号与安全」这类从行内展开进入的层级都走这条路径；没有
+///    快照时（侧栏 / 底栏 / 深链直达）入场跟随全局「页面切换动画」设置。
+/// 2. 被下级展开页覆盖时**不再播放二级全局转场**，而是按同一矩形做挖洞互补
+///    裁剪（见 [xySettingsRootCoverTransition]）——矩形之外绘制本页，矩形之内
+///    留给详情页，矩形缩到哪本页就露出到哪，两层不会文字叠加。
+Page<void> _expandPage(
+  GoRouterState state,
+  Widget child, {
+  bool hideUnderPlainCover = false,
+}) {
+  final origin = SettingsExpandOriginRegistry.take();
+  final expanded = origin != null;
+  return CustomTransitionPage<void>(
+    key: state.pageKey,
+    transitionDuration: expanded
+        ? xySettingsExpandDuration
+        : xyPageTransitionDuration,
+    reverseTransitionDuration: expanded
+        ? xySettingsExpandReverseDuration
+        : xyPageReverseTransitionDuration,
+    transitionsBuilder: (context, animation, secondaryAnimation, child) {
+      final Widget inbound = expanded
+          ? xySettingsExpandTransition(
+              context,
+              animation,
+              secondaryAnimation,
+              child,
+              origin,
+            )
+          : xyPageTransition(
+              context,
+              animation,
+              kAlwaysDismissedAnimation,
+              child,
+            );
+      if (hideUnderPlainCover) {
         return xySettingsRootCoverTransition(
           context,
           animation,
           secondaryAnimation,
           inbound,
         );
-      },
-      child: child,
-    );
+      }
+      return _expandCoverOnlyWhenExpanded(
+        animation,
+        secondaryAnimation,
+        inbound,
+      );
+    },
+    child: child,
+  );
+}
+
+/// 一级页被覆盖时的挖洞裁剪，但**只在该次覆盖来自「展开页」时才生效**：
+/// 被普通页面覆盖时原样返回、不参与二级转场，避免一级页在上层页面滑入
+/// 途中整页消失（账号页里还压着「云同步数据」这类普通子页）。
+Widget _expandCoverOnlyWhenExpanded(
+  Animation<double> animation,
+  Animation<double> secondaryAnimation,
+  Widget child,
+) {
+  return AnimatedBuilder(
+    animation: secondaryAnimation,
+    child: child,
+    builder: (context, child) {
+      if (SettingsExpandOriginRegistry.active == null) return child!;
+      return xySettingsRootCoverTransition(
+        context,
+        animation,
+        secondaryAnimation,
+        child!,
+      );
+    },
+  );
+}
 
 /// 播放详情页 Page：创建 [XyPlayerSheetRoute]（转场参数与手势驱动接口
 /// 都定义在路由类上）。
@@ -251,7 +305,7 @@ final appRouter = GoRouter(
             GoRoute(
               path: '/cloud-bind',
               pageBuilder: (context, state) =>
-                  _instantPage(state, const CloudBindPage()),
+                  _settingsExpandPage(state, const CloudBindPage()),
               routes: [
                 GoRoute(
                   path: 'browser/:providerId/:accountId',
@@ -314,8 +368,12 @@ final appRouter = GoRouter(
           routes: [
             GoRoute(
               path: '/settings',
-              pageBuilder: (context, state) =>
-                  _settingsRootPage(state, const SettingsPage()),
+              pageBuilder: (context, state) => _expandPage(
+                state,
+                const SettingsPage(),
+                // 设置根页原口径：被普通页面覆盖时按旧的布尔阶跃显隐。
+                hideUnderPlainCover: true,
+              ),
               // 设置及其子页面统一隐藏迷你播放条。
               routes: [
                 GoRoute(
@@ -492,21 +550,23 @@ final appRouter = GoRouter(
                 final fromSettings =
                     state.uri.queryParameters['from'] == 'settings';
                 final page = AccountPage(showSidebarButton: !fromSettings);
-                return fromSettings
-                    ? _settingsExpandPage(state, page)
-                    : _instantPage(state, page);
+                // 从设置页点进来（from=settings）时起点来自设置页那一行；
+                // 从「我的」页点入口行进来时起点来自「我的」页那一行；两者
+                // 都走卡片展开，没有起点时回退全局「页面切换动画」。本页作为
+                // 父页被下级展开页覆盖时做挖洞互补裁剪。
+                return _expandPage(state, page);
               },
               routes: [
                 // 编辑账号信息：修改头像/昵称/密码，刷新账号资料。
                 GoRoute(
                   path: 'edit',
                   pageBuilder: (context, state) =>
-                      _instantPage(state, const AccountEditPage()),
+                      _settingsExpandPage(state, const AccountEditPage()),
                 ),
                 GoRoute(
                   path: 'cloud-sync',
                   pageBuilder: (context, state) =>
-                      _instantPage(state, const CloudSyncPage()),
+                      _settingsExpandPage(state, const CloudSyncPage()),
                   routes: [
                     GoRoute(
                       path: 'cloud-data',
@@ -558,7 +618,7 @@ final appRouter = GoRouter(
                 GoRoute(
                   path: 'music-platform',
                   pageBuilder: (context, state) =>
-                      _instantPage(state, const PlatformAccountPage()),
+                      _settingsExpandPage(state, const PlatformAccountPage()),
                   routes: [
                     GoRoute(
                       path: 'playlists/:platform',
