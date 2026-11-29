@@ -44,6 +44,9 @@ class _CommentSheetState extends ConsumerState<CommentSheet> {
   final Map<String, String?> _replyError = {};
   final _scroll = ScrollController();
 
+  /// 当前歌曲所属插件：楼层回复需回传给插件（replyContext 分支）。
+  EnabledMusicPlugin? _plugin;
+
   @override
   void initState() {
     super.initState();
@@ -103,6 +106,7 @@ class _CommentSheetState extends ConsumerState<CommentSheet> {
         });
         return;
       }
+      _plugin = plugin;
       // 酷狗评论有专用推荐池排序（sort=recommend），其它平台没有该档位。
       final showRecommended =
           commentPlatformOf(plugin: plugin, pluginData: pluginData) == 'kg';
@@ -204,7 +208,13 @@ class _CommentSheetState extends ConsumerState<CommentSheet> {
         : null;
     setState(() => _replyLoading[key] = true);
     try {
-      final result = await fetchCommentReplies(item, page: page, cursor: cursor);
+      final result = await fetchCommentReplies(
+        item,
+        page: page,
+        cursor: cursor,
+        plugin: _plugin,
+        runtime: ref.read(pluginRuntimeProvider),
+      );
       if (!mounted) return;
       setState(() {
         _replyLoading[key] = false;

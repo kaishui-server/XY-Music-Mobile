@@ -988,14 +988,56 @@ const kHostLxSearchSources = [
 /// 触发 Rust 的 `Unknown lx source: qs`。
 const kHostLxPlaylistSources = ['kw', 'kg', 'tx', 'wy', 'mg'];
 
-/// 合并多个来源的平台代号：去重、剔除非法标识符，并按宿主五平台的
-/// 固定顺序优先排列（其余平台保持首次出现顺序）。
+/// 订阅源平台代号 → 宿主码的别名归一化。
+///
+/// 各订阅源对同一平台常用不同代号：lx-cit 用 `sd`（Soda/汽水）+ `bili`，
+/// 聆澜用 `qishui` + `bilibili`，joox 侧有 `joox`/`jo` 两种写法。宿主
+/// 搜索（Rust `lx_search`）只认 `qs`/`bili`/`jo` 等短码，若不归一化，
+/// `sd`/`qishui`/`bilibili` 会被当成「未接入平台」在搜索页下拉里直接
+/// 过滤掉（用户反馈：cit-lx 搜不到汽水、哔哩哔哩）。
+String _normalizeLxSourceAlias(String raw) {
+  final id = raw.trim().toLowerCase();
+  switch (id) {
+    case 'sd':
+    case 'soda':
+    case 'sodamusic':
+    case 'qishui':
+    case 'qishuimusic':
+    case 'qsmusic':
+      return 'qs';
+    case 'bilibili':
+    case 'bilivideo':
+    case 'bzhan':
+    case 'bstation':
+      return 'bili';
+    case 'joox':
+    case 'jooxmusic':
+      return 'jo';
+    case 'qqmusic':
+      return 'tx';
+    case 'netease':
+    case 'neteasemusic':
+    case 'cloudmusic':
+      return 'wy';
+    case 'kugou':
+      return 'kg';
+    case 'kuwo':
+      return 'kw';
+    case 'migu':
+      return 'mg';
+    default:
+      return id;
+  }
+}
+
+/// 合并多个来源的平台代号：别名归一化、去重、剔除非法标识符，并按宿主
+/// 可搜平台的固定顺序优先排列（其余平台保持首次出现顺序）。
 List<String> _mergeLxSourceIds(Iterable<String> ids) {
   final seen = <String>{};
   final extra = <String>[];
   final hostOrdered = <String>[];
   for (final raw in ids) {
-    final id = raw.trim().toLowerCase();
+    final id = _normalizeLxSourceAlias(raw);
     if (id.isEmpty || !RegExp(r'^[a-z][a-z0-9_]*$').hasMatch(id)) continue;
     if (!seen.add(id)) continue;
     if (kHostLxSearchSources.contains(id)) {
@@ -1045,10 +1087,11 @@ List<String> _extractLxQualitySourceKeys(String source) {
     if (!body.contains('128k') && !body.contains('320k')) continue;
     final normalized = key.toLowerCase();
     if (blocked.contains(normalized)) continue;
-    // 平台代号都是 2~6 位纯小写字母（kw/kg/tx/wy/mg/git/qs/jo…）。
-    // 收紧长度能挡掉 default_quality、extra_qualitys 这类同样带音质数组
-    // 的常量名被误当成平台。
-    if (!RegExp(r'^[a-z]{2,6}$').hasMatch(normalized)) continue;
+    // 平台代号多为 2~6 位纯小写字母（kw/kg/tx/wy/mg/git/qs/jo…），但
+    // 也有订阅源写全名（bilibili / qishui / joox），这里放宽到 12 位，
+    // 再由 [_normalizeLxSourceAlias] 归一化成宿主码。仍要求纯小写字母，
+    // 能挡掉 default_quality、extra_qualitys 这类同样带音质数组的常量名。
+    if (!RegExp(r'^[a-z]{2,12}$').hasMatch(normalized)) continue;
     if (!keys.contains(normalized)) keys.add(normalized);
   }
   return keys;
@@ -1817,30 +1860,90 @@ class PluginRuntimeService {
     'hires': 224000,
   };
 
+  /// 汽水（qs）族音源判定：搜索平台码与订阅源别名混用，需全部覆盖。
+  /// 洛雪（lx）订阅源回传的平台名可能是短码 qs、别名 sd/soda、全名
+  /// qishui/qishuimusic，也可能是中文「汽水」；直链还可能落在订阅源自建
+  /// 中转域名上。任一命中都按汽水处理，避免真实无损档被魔数嗅探误杀。
+  static bool _isQishuiLikeSource(String? source, String url) {
+    final s = (source ?? '').trim().toLowerCase();
+    if (s.isEmpty) {
+      // 无平台信息时退回只看 URL。
+    } else if (s == 'qs' ||
+        s == 'sd' ||
+        s == 'soda' ||
+        s == 'qishui' ||
+        s.contains('qishui') ||
+        s.contains('soda') ||
+        s.contains('汽水')) {
+      return true;
+    }
+    final u = url.toLowerCase();
+    return u.contains('qishui') || u.contains('/luna/') || u.contains('soda');
+  }
+
+  /// 加密容器直链：QQ 音乐 .mflac/.mgg 等明文头不是 fLaC，必须先解密
+  /// 才成立，按魔数嗅探必然误判成假音质。
+  static bool _isEncryptedAudioUrl(String url) =>
+      RegExp(r'\.(mflac|mflac0|mgg|mgg1|mgg0)(\?|#|$)')
+          .hasMatch(url.toLowerCase());
+
+  /// Ogg 容器承载 FLAC 无损流（Ogg FLAC 映射首个包以 0x7F 'FLAC' 开头，
+  /// 部分实现写 'fLaC'）。汽水无损档即以此封装下发，只看容器头会误判。
+  static bool _looksOggFlac(List<int> bytes) {
+    if (bytes.length < 4) return false;
+    final isOgg = bytes[0] == 0x4F &&
+        bytes[1] == 0x67 &&
+        bytes[2] == 0x67 &&
+        bytes[3] == 0x53;
+    if (!isOgg) return false;
+    for (var i = 0; i + 4 <= bytes.length; i++) {
+      if (bytes[i] == 0x7F &&
+          bytes[i + 1] == 0x46 &&
+          bytes[i + 2] == 0x4C &&
+          bytes[i + 3] == 0x41) {
+        return true;
+      }
+      if (bytes[i] == 0x66 &&
+          bytes[i + 1] == 0x4C &&
+          bytes[i + 2] == 0x61 &&
+          bytes[i + 3] == 0x43) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /// 假音质嗅探：上游无货时部分 LX 源仍返回可播 URL，但实际下发低音质
   /// 文件（要 flac 给 mp3/m4a、要 320k 给 128k）。
-  /// - flac 系档位：Range 拉前 16 字节验 `fLaC` 魔数，不符即假；
+  /// - flac 系档位：Range 拉前 64 字节验 `fLaC` 魔数（含 Ogg FLAC 容器），
+  ///   不符即假；
   /// - 320k/hires：用 Content-Range 总长与歌曲时长估算平均码率，
   ///   低于下限（224kbps，128k/192k 假货均拦）即假。
+  /// - 汽水（qs）直链与加密容器（.mflac/.mgg）豁免硬判，只保留可达性
+  ///   校验：前者多为 Ogg 容器且 CDN 常忽略 Range，后者需解密后才成立，
+  ///   硬判会把真实可播的无损档误杀（播放降档、下载误报「所选无损不可用」）。
   /// 嗅探失败（不支持 Range/网络抖动/无时长）一律放行，不误伤可用直链。
   Future<bool> _verifyLxQualityReal(
     String url,
     String quality,
-    int? durationMs,
-  ) async {
+    int? durationMs, {
+    String? source,
+  }) async {
     final q = quality.toLowerCase();
     final wantsFlac = q.contains('flac');
     final minBps = _qualityMinBitrateBps[q];
     if (!wantsFlac && minBps == null) return true;
     final uri = Uri.tryParse(url);
     if (uri == null) return true;
+    final exempt =
+        _isEncryptedAudioUrl(url) || _isQishuiLikeSource(source, url);
     HttpClient? client;
     try {
       client = HttpClient()
         ..connectionTimeout = const Duration(seconds: 4)
         ..autoUncompress = false;
       final request = await client.getUrl(uri)
-        ..headers.set(HttpHeaders.rangeHeader, 'bytes=0-15')
+        ..headers.set(HttpHeaders.rangeHeader, 'bytes=0-63')
         ..headers.set(HttpHeaders.userAgentHeader, 'xyplayer');
       final response =
           await request.close().timeout(const Duration(seconds: 6));
@@ -1849,8 +1952,12 @@ class PluginRuntimeService {
       // break 跳出 await-for 会自动 cancel 订阅并断开连接（拿到魔数即止，
       // 防止服务器忽略 Range 时把整个文件体拖进内存）。
       await for (final chunk in response) {
-        bytes.addAll(chunk.take(16 - bytes.length));
-        if (bytes.length >= 16) break;
+        bytes.addAll(chunk.take(64 - bytes.length));
+        if (bytes.length >= 64) break;
+      }
+      if (exempt) {
+        // 豁免路径只要求「能取到真实字节」，不再按内容判真伪。
+        return bytes.isNotEmpty;
       }
       if (wantsFlac) {
         final isFlac = bytes.length >= 4 &&
@@ -1858,7 +1965,7 @@ class PluginRuntimeService {
             bytes[1] == 0x4C &&
             bytes[2] == 0x61 &&
             bytes[3] == 0x43;
-        if (!isFlac) return false;
+        if (!isFlac && !_looksOggFlac(bytes)) return false;
       }
       if (minBps != null &&
           contentRange != null &&
@@ -6375,7 +6482,12 @@ class PluginRuntimeService {
         if (looksHttp) {
           // 假音质嗅探：URL 可播但实际下发低音质文件（要 flac 给 mp3、
           // 要 320k 给 128k）同样视为该档失败，走降级重试。
-          if (!await _verifyLxQualityReal(pluginUrl, quality, intervalMs)) {
+          if (!await _verifyLxQualityReal(
+              pluginUrl,
+              quality,
+              intervalMs,
+              source: songInfo['source']?.toString(),
+            )) {
             throw Exception('LX返回假音质（$quality 实际下发内容不符）');
           }
           _lxConnectivityFailures.remove(plugin.id);
@@ -6480,7 +6592,12 @@ class PluginRuntimeService {
         }
         if (url.isNotEmpty) {
           // 公共解析同样做假音质嗅探（要 flac 给 mp3 / 要 320k 给 128k）。
-          if (!await _verifyLxQualityReal(url, quality, intervalMs)) {
+          if (!await _verifyLxQualityReal(
+              url,
+              quality,
+              intervalMs,
+              source: songInfo['source']?.toString(),
+            )) {
             AppLogStore.instance.add(
               '[播放链路] LX公共解析返回假音质（$quality 实际下发内容不符）'
               '${plugin.name}',
@@ -6637,23 +6754,26 @@ class PluginRuntimeService {
     return _getLyricsOnCurrentIsolate(plugin, rawData);
   }
 
-  /// MusicFree 插件评论：getMusicComments(musicItem, page)。
+  /// MusicFree 插件评论：getMusicComments(musicItem, page, options?)。
+  /// options 携带 {replyContext, sort}：replyContext 来自主评论下发的
+  /// 楼层信息，用于切到插件的「某条评论的回复」分支（评论加强版）。
   /// 插件未声明该方法时抛出含方法名的异常，由调用方回退平台评论接口。
   Future<dynamic> getMusicComments(
     EnabledMusicPlugin plugin,
     Map<String, dynamic> musicItem,
-    int page,
-  ) {
+    int page, {
+    Map<String, dynamic>? options,
+  }) {
     if (_runsPluginsInBackground) {
       return _runPluginOperation(plugin, 'getMusicComments', {
         'musicItem': musicItem,
         'page': page,
+        if (options != null && options.isNotEmpty) 'options': options,
       });
     }
-    return _callOnCurrentIsolate(plugin, 'getMusicComments', [
-      musicItem,
-      page,
-    ]);
+    final args = <dynamic>[musicItem, page];
+    if (options != null && options.isNotEmpty) args.add(options);
+    return _callOnCurrentIsolate(plugin, 'getMusicComments', args);
   }
 
   // ==================== animemusic/1 REST 直连 ====================
@@ -6796,10 +6916,14 @@ class PluginRuntimeService {
         style: style,
       );
       try {
+        // ignore: avoid_print
+        print('PROBE_URI[$style]=$uri');
         final response = await _rawGet(uri, headers: const {
           'Accept': 'application/json, text/plain, */*',
           'User-Agent': 'animemusic-plugin/1.0.0',
         });
+        // ignore: avoid_print
+        print('PROBE_STATUS[$style]=${response.statusCode}');
         if (response.statusCode == 404) {
           // 路由风格不匹配，换另一种再试（与插件 apiCall 一致）。
           lastError = Exception('接口返回 404');
@@ -6914,16 +7038,43 @@ class PluginRuntimeService {
 
   /// 平台文本 → animemusic 后端平台码。已是码（kg/kw/wy/tx/mg 等）直接
   /// 返回；中文平台名（含插件名如「QQ音乐[L1]」）映射回标准码。
+  ///
+  /// 注意 JOOX / B站 / 汽水这三个后接入平台，后端只认全名码
+  /// （`joox` / `bilibili` / `qishui`），而订阅源与洛雪插件习惯写短码
+  /// （`jo` / `bili` / `qs`）或全大写展示名（`JOOX`）。此前全大写名既不
+  /// 匹配纯小写码分支、也落不到任何中文判断，被原样传给后端，后端按
+  /// 「不支持的平台」返回空结果（用户反馈：CIT 音源 joox 搜索无结果）。
   static String _toAnimemusicPlatformCode(String text) {
     final value = text.trim();
     if (value.isEmpty) return value;
+    final lower = value.toLowerCase();
+    switch (lower) {
+      case 'jo':
+      case 'joox':
+      case 'jooxmusic':
+        return 'joox';
+      case 'bili':
+      case 'bilibili':
+      case 'bilivideo':
+        return 'bilibili';
+      case 'qs':
+      case 'sd':
+      case 'soda':
+      case 'qishui':
+      case 'qishuimusic':
+        return 'qishui';
+      default:
+        break;
+    }
     if (RegExp(r'^[a-z0-9]+$').hasMatch(value)) return value;
     if (value.contains('网易')) return 'wy';
-    if (value.toLowerCase().contains('qq')) return 'tx';
+    if (lower.contains('qq')) return 'tx';
     if (value.contains('酷狗')) return 'kg';
     if (value.contains('酷我')) return 'kw';
     if (value.contains('咪咕')) return 'mg';
-    if (value.toLowerCase().contains('bilibili') || value.contains('B站')) {
+    if (value.contains('汽水') || lower.contains('soda')) return 'qishui';
+    if (lower.contains('joox')) return 'joox';
+    if (lower.contains('bilibili') || value.contains('B站')) {
       return 'bilibili';
     }
     return value;
@@ -6936,12 +7087,19 @@ class PluginRuntimeService {
   }) async {
     final trimmed = keyword.trim();
     if (trimmed.isEmpty) return const [];
+    // 插件声明的平台经后端平台码归一化：全大写展示名（JOOX）、短码
+    // （jo/bili/qs）与聚合占位（all）都要转成后端认识的码，否则后端按
+    // 「不支持的平台」返回空 data，界面上表现为「该平台搜不到任何歌」。
+    var platform = _toAnimemusicPlatformCode(plugin.animemusicPlatform);
+    if (platform.isEmpty ||
+        platform == 'all' ||
+        platform == 'multi' ||
+        platform == '*') {
+      // v4/baka 等聚合插件无单平台配置（全平台聚合），兜底搜索走 wy。
+      platform = 'wy';
+    }
     final body = await _callAnimemusicApi(plugin, 'music/search', {
-      // v4/baka 等聚合插件无 animemusicPlatform 配置（全平台聚合），
-      // 兜底搜索默认走 wy。
-      'platform': plugin.animemusicPlatform.trim().isNotEmpty
-          ? plugin.animemusicPlatform
-          : 'wy',
+      'platform': platform,
       'keyword': trimmed,
       'page': '$page',
       'limit': '30',
@@ -9385,15 +9543,20 @@ class PluginRuntimeService {
           throw Exception('歌曲信息格式无效');
         }
         final payloadMap = Map<String, dynamic>.from(payload);
+        final args = <dynamic>[
+          Map<String, dynamic>.from(payloadMap['musicItem'] as Map),
+          payloadMap['page'] is num
+              ? (payloadMap['page'] as num).toInt()
+              : 1,
+        ];
+        final options = payloadMap['options'];
+        if (options is Map) {
+          args.add(Map<String, dynamic>.from(options));
+        }
         data = await service._callOnCurrentIsolate(
           plugin,
           'getMusicComments',
-          [
-            Map<String, dynamic>.from(payloadMap['musicItem'] as Map),
-            payloadMap['page'] is num
-                ? (payloadMap['page'] as num).toInt()
-                : 1,
-          ],
+          args,
         );
         break;
       case 'getDailyRecommendations':

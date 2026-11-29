@@ -524,7 +524,28 @@ class PlaylistsNotifier extends SafeStateNotifier<List<MobilePlaylist>> {
   }) async {
     await _loaded;
     final incoming = songs.toList();
-    final index = state.indexWhere((item) => item.id == id);
+    var index = state.indexWhere((item) => item.id == id);
+    // 云端歌单 id 与本地歌单 id 不同但名字相同（未登录时先建的歌单、
+    // 旧设备上传的同一歌单、云端曾被重新上传换了 id），直接新建会让
+    // 本地出现两份同名歌单——用户看到的就是“确认云同步后歌单翻倍”。
+    // 这里按名称认领本地已有歌单并合并，保留本地 id 与本地歌曲顺序。
+    if (index < 0) {
+      final targetName = name.trim();
+      if (targetName.isNotEmpty) {
+        final sameName = <int>[];
+        for (var i = 0; i < state.length; i++) {
+          if (_samePlaylistName(state[i].name, targetName)) sameName.add(i);
+        }
+        if (sameName.isNotEmpty) {
+          // 多个同名歌单时选歌曲最多的那份，避免把数据并进空壳歌单。
+          sameName.sort(
+            (a, b) =>
+                state[b].songPaths.length.compareTo(state[a].songPaths.length),
+          );
+          index = sameName.first;
+        }
+      }
+    }
     if (index < 0) {
       state = [
         ...state,
@@ -580,6 +601,18 @@ class PlaylistsNotifier extends SafeStateNotifier<List<MobilePlaylist>> {
     if (selected.isEmpty) return;
     state = state.where((item) => !selected.contains(item.id)).toList();
     await _save();
+  }
+
+  /// 歌单名归一化比较：忽略首尾空格、全角半角与大小写差异，用于合并
+  /// 云端与本地同名歌单，避免同一歌单在本地出现两份。
+  bool _samePlaylistName(String left, String right) {
+    String normalize(String value) => value
+        .trim()
+        .toLowerCase()
+        .replaceAll(RegExp(r'\s+'), '')
+        .replaceAll('\u3000', '');
+    final a = normalize(left);
+    return a.isNotEmpty && a == normalize(right);
   }
 
   /// 把 [incoming] 中尚未存在于 [existing] 的新路径按传入顺序插入列表顶部。

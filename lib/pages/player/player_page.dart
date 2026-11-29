@@ -1431,7 +1431,10 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   /// 复用歌曲下载链路（下载历史进度 + SAF 目录授权 + staging 中转），
   /// 但不写音频元数据、不进入「已下载歌曲」库。
   Future<void> _downloadCurrentVideo() async {
-    final item = ref.read(playerProvider).current;
+    // 视频下载同样可能跨越页面生命周期，统一用 ProviderContainer 读写
+    // provider，避免 widget 销毁后 `ref.read` 抛 Bad state 把任务记为失败。
+    final container = ProviderScope.containerOf(context, listen: false);
+    final item = container.read(playerProvider).current;
     if (item == null || _videoSongPath != item.path) return;
     final pluginData = item.pluginData;
     if (pluginData == null || pluginData.isEmpty) {
@@ -1440,12 +1443,12 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     }
     // 视频下载在历史记录中以「#video」后缀与音频下载区分。
     final videoSourcePath = '${item.path}#video';
-    final historyNotifier = ref.read(downloadHistoryProvider.notifier);
+    final historyNotifier = container.read(downloadHistoryProvider.notifier);
     if (historyNotifier.hasActiveDownload(videoSourcePath)) {
       XyNotice.show(context, message: '该 MV 正在下载中，可在“下载管理”查看进度');
       return;
     }
-    final settings = ref.read(settingsProvider).valueOrNull;
+    final settings = container.read(settingsProvider).valueOrNull;
     final initialDirectory = await resolveMusicDownloadDirectory(settings);
     if (!mounted) return;
     final downloadDirectory = await ensureSafDirectoryAccess(
@@ -1464,7 +1467,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     }
     EnabledMusicPlugin? plugin;
     try {
-      final plugins = await ref.read(enabledMusicPluginsProvider.future);
+      final plugins = await container.read(enabledMusicPluginsProvider.future);
       plugin = plugins.where((value) => value.id == item.pluginId).firstOrNull;
     } catch (_) {
       plugin = null;
@@ -1494,7 +1497,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       coverUrl: item.coverUrl,
     );
     try {
-      final runtime = ref.read(pluginRuntimeProvider);
+      final runtime = container.read(pluginRuntimeProvider);
       // 重新解析当前画质拿最新地址：播放中的 URL 可能已接近过期。
       final source = _videoIsMv
           ? await runtime
@@ -1512,7 +1515,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                   path: item.path,
                 )
                 .timeout(const Duration(seconds: 25));
-      if (ref.read(playerProvider).current?.path != item.path) {
+      if (container.read(playerProvider).current?.path != item.path) {
         throw Exception('歌曲已切换，请重新选择下载');
       }
       final usesSafDirectory = AndroidStorage.isTreeUri(downloadDirectory);
@@ -1521,7 +1524,10 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
           : downloadDirectory;
       await Directory(workDirectory).create(recursive: true);
       final videoTemplate =
-          ref.read(settingsProvider).valueOrNull?.downloadFilenameTemplate ??
+          container
+              .read(settingsProvider)
+              .valueOrNull
+              ?.downloadFilenameTemplate ??
           kDefaultDownloadFilenameTemplate;
       // 视频基名同样走命名模板；画质后缀保持原有行为（模板里 {quality}
       // 留空，避免与后缀重复）。
@@ -1598,8 +1604,11 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     _videoClosing = true;
     _resetVideoOrientation();
     // 在后续释放原生视频纹理期间页面可能被移除；先缓存应用级播放器
-    // notifier，避免 await 返回后再次访问已销毁页面的 WidgetRef。
-    final notifier = ref.read(playerProvider.notifier);
+    // notifier 与 ProviderContainer，避免 await 返回后再次访问已销毁页面的
+    // WidgetRef（会抛 Bad state: Cannot use 'ref' after the widget was
+    // disposed!）。
+    final container = ProviderScope.containerOf(context, listen: false);
+    final notifier = container.read(playerProvider.notifier);
     final controller = _videoController;
     final sessionOwnsController =
         controller != null && VideoPlaybackSession.controller == controller;
@@ -1628,7 +1637,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       _videoClosing = false;
       return;
     }
-    final current = ref.read(playerProvider).current;
+    final current = container.read(playerProvider).current;
     if (shouldResume && current?.path == songPath) {
       // 桥接期间静音音频与歌曲共享同一时间线，直接从音频自身位置继续。
       // 不能用视频进度定位音频：MV 视频与音频时长不同，视频时钟越过
@@ -1781,14 +1790,11 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         // 与 provider 层预取共享缓存，不会重复打接口。
         resolveAvatar: pluginId == null || pluginId.isEmpty
             ? null
-            : (artistName) =>
-                  ref
-                      .read(artistAvatarResolverProvider)
-                      .resolve(pluginId, artistName),
+            : (artistName) => ref
+                  .read(artistAvatarResolverProvider)
+                  .resolve(pluginId, artistName),
         // 预取结果：面板挂载即用，不再等补查完成。
-        initialAvatars: item.path == preload.path
-            ? preload.avatars
-            : const {},
+        initialAvatars: item.path == preload.path ? preload.avatars : const {},
       ),
     );
   }
@@ -1885,17 +1891,13 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
           subtitle: plugin.name,
           coverUrl: effectiveArtistAvatar(
             artist.avatar,
-            item.path == preload.path
-                ? preload.avatars[artist.name]
-                : null,
+            item.path == preload.path ? preload.avatars[artist.name] : null,
           ),
           categoryLabel: '歌手',
           // 与歌曲信息面板一致：平台头像优先；缺失时按名补查（LX 源走
           // 公开搜索兜底），解析器缓存保证重复进入页面不重复打接口。
           resolveCoverUrl: (name) =>
-              ref
-                  .read(artistAvatarResolverProvider)
-                  .resolve(plugin.id, name),
+              ref.read(artistAvatarResolverProvider).resolve(plugin.id, name),
           loadSongs: () async {
             final results = await runtime.getArtistSongs(plugin, catalog);
             return [
@@ -3002,7 +3004,10 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     );
   }
 
-  Future<String> _lyricsForDownload(QueueItem item) async {
+  Future<String> _lyricsForDownload(
+    ProviderContainer container,
+    QueueItem item,
+  ) async {
     final raw = item.lyricsRaw?.trim() ?? '';
     if (raw.isNotEmpty && !needsLyricNormalization(raw)) return raw;
     if (raw.isNotEmpty) {
@@ -3017,9 +3022,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     // getMediaSource 不带歌词）或密文不可解码时走统一获取入口：
     // 本插件 getLyrics → 跨插件兜底（同名词取词），再规范化落盘。
     try {
-      final plugins = await ref.read(enabledMusicPluginsProvider.future);
+      final plugins = await container.read(enabledMusicPluginsProvider.future);
       return await fetchLyricsForDownload(
-        runtime: ref.read(pluginRuntimeProvider),
+        runtime: container.read(pluginRuntimeProvider),
         plugins: plugins,
         pluginId: item.pluginId?.trim(),
         pluginData: item.pluginData,
@@ -3053,13 +3058,18 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   Future<void> _downloadCurrentInner(QueueItem item) async {
+    // 单曲下载耗时可达数分钟，用户中途退出播放页后 widget 已销毁，此时再
+    // 调 `ref.read` 会抛 Bad state: Cannot use 'ref' after the widget was
+    // disposed!，导致已下载的歌曲被记为失败。这里先抓住 ProviderContainer，
+    // 后续异步链路一律通过 container 读写 provider。
+    final container = ProviderScope.containerOf(context, listen: false);
     // 同一首歌已有下载中的任务时直接拦截，避免重复下载与重复记录。
-    final historyNotifier = ref.read(downloadHistoryProvider.notifier);
+    final historyNotifier = container.read(downloadHistoryProvider.notifier);
     if (historyNotifier.hasActiveDownload(item.path)) {
       XyNotice.show(context, message: '《${item.title}》正在下载中，可在“下载管理”查看进度');
       return;
     }
-    final settings = ref.read(settingsProvider).valueOrNull;
+    final settings = container.read(settingsProvider).valueOrNull;
     final initialDirectory = await resolveMusicDownloadDirectory(settings);
     if (!mounted) return;
     // 先检查是否已下载过；已下载时由用户确认是否重新下载。
@@ -3091,7 +3101,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       );
       if (!mounted || reDownload != true) return;
     }
-    final playback = ref.read(playerProvider);
+    final playback = container.read(playerProvider);
     final shouldAsk = settings?.askDownloadDetails ?? true;
     _DownloadOptions? options;
     if (shouldAsk) {
@@ -3120,7 +3130,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       );
     }
     if (!mounted || options == null) return;
-    if (ref.read(playerProvider).current?.path != item.path) {
+    if (container.read(playerProvider).current?.path != item.path) {
       XyNotice.show(
         context,
         message: '歌曲已切换，请重新选择下载',
@@ -3130,7 +3140,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     }
     final quality = options.quality;
     final directory = options.directory.trim();
-    final settingsNotifier = ref.read(settingsProvider.notifier);
+    final settingsNotifier = container.read(settingsProvider.notifier);
     await settingsNotifier.setDownloadPath(directory);
     await settingsNotifier.setDownloadQuality(quality);
     await settingsNotifier.setDownloadWriteMetadata(options.writeMetadata);
@@ -3177,16 +3187,16 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
           ? await resolveDownloadStagingDirectory()
           : downloadDirectory;
       await Directory(workDirectory).create(recursive: true);
-      final source = await ref
+      final source = await container
           .read(playerProvider.notifier)
           .resolveCurrentDownloadSource(quality)
           // 插件解析可能因网络卡死永久挂起，超时后转成可提示的错误。
           .timeout(const Duration(seconds: 60));
-      if (ref.read(playerProvider).current?.path != item.path) {
+      if (container.read(playerProvider).current?.path != item.path) {
         throw Exception('歌曲已切换，请重新选择下载');
       }
       // 文件名按设置页命名模板渲染（默认「歌手 - 标题」，与旧行为一致）。
-      final settings = ref.read(settingsProvider).valueOrNull;
+      final settings = container.read(settingsProvider).valueOrNull;
       final filenameBase = renderDownloadFilename(
         settings?.downloadFilenameTemplate ?? kDefaultDownloadFilenameTemplate,
         title: item.title,
@@ -3229,7 +3239,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       );
       // 正在播放的歌通常已加载歌词；lyricsRaw 为空（如刚启动就下载）
       // 时用音源解析带回的歌词兜底。
-      var lyrics = await _lyricsForDownload(item);
+      var lyrics = await _lyricsForDownload(container, item);
       if (lyrics.isEmpty && source.lyrics.trim().isNotEmpty) {
         lyrics = await normalizeLyricsForDownload(source.lyrics);
       }
@@ -8953,9 +8963,7 @@ class _MiniLyricRollerState extends State<_MiniLyricRoller>
     if (contentChanged) _rowHeights.clear();
     // 滚动过程中又换行（极少数短句）：让本步走完，结束后按最新窗口收敛。
     if (_rolling) return;
-    final steps = contentChanged
-        ? 0
-        : _stepsFor(previous, widget.rows);
+    final steps = contentChanged ? 0 : _stepsFor(previous, widget.rows);
     if (steps <= 0) {
       _previous = null;
       _pushDistance = 0;

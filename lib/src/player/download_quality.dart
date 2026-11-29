@@ -93,7 +93,28 @@ String qualityShortLabel(String quality) {
 }
 
 bool _isLosslessFormat(String? format) =>
-    format == 'flac' || format == 'wav';
+    format == 'flac' || format == 'wav' || format == 'oggflac';
+
+/// Ogg 容器是否承载 FLAC 无损流：Ogg FLAC 映射的首个包以 0x7F 'FLAC'
+/// 开头，部分封装实现直接写 'fLaC'。汽水（qs）等源的无损档即以该容器
+/// 下发，只看 OggS 容器头会被误判成有损 OGG。
+bool _oggCarriesFlac(List<int> bytes) {
+  for (var i = 0; i + 4 <= bytes.length; i++) {
+    if (bytes[i] == 0x7F &&
+        bytes[i + 1] == 0x46 &&
+        bytes[i + 2] == 0x4C &&
+        bytes[i + 3] == 0x41) {
+      return true;
+    }
+    if (bytes[i] == 0x66 &&
+        bytes[i + 1] == 0x4C &&
+        bytes[i + 2] == 0x61 &&
+        bytes[i + 3] == 0x43) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /// 读取文件头 magic bytes 判断真实音频格式。
 /// 返回 flac / mp3 / ogg / m4a / wav，无法识别时返回 null。
@@ -103,7 +124,7 @@ Future<String?> detectAudioFormatByHeader(String path) async {
   RandomAccessFile? raf;
   try {
     raf = await file.open(mode: FileMode.read);
-    final bytes = await raf.read(12);
+    final bytes = await raf.read(16384);
     if (bytes.length < 12) return null;
     // fLaC
     if (bytes[0] == 0x66 &&
@@ -120,12 +141,12 @@ Future<String?> detectAudioFormatByHeader(String path) async {
     if (bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0) {
       return 'mp3';
     }
-    // OggS
+    // OggS（读 16KB 头部才能区分内部编码，见 _oggCarriesFlac）
     if (bytes[0] == 0x4F &&
         bytes[1] == 0x67 &&
         bytes[2] == 0x67 &&
         bytes[3] == 0x53) {
-      return 'ogg';
+      return _oggCarriesFlac(bytes) ? 'oggflac' : 'ogg';
     }
     // ....ftyp
     if (bytes[4] == 0x66 &&
@@ -153,6 +174,7 @@ Future<String?> detectAudioFormatByHeader(String path) async {
 
 String? _extForFormat(String format) => switch (format) {
   'flac' => '.flac',
+  'oggflac' => '.ogg',
   'mp3' => '.mp3',
   'ogg' => '.ogg',
   'm4a' => '.m4a',

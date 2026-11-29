@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -160,18 +161,23 @@ class AccountPluginSync {
     // 一并恢复，否则脚本虽在、来源却不可用，歌单来源标签一直无效。
     final userVariables = readPluginUserVariables(prefs);
 
-    // 云端条目按归一化 id 去重：后端可能因重复上传/追加保留同一插件的
-    // 多条记录，逐条处理会把同一插件恢复成多份，导致“云同步插件数”在
-    // 重登后异常翻倍（用户实测 9 个插件重登后显示 17 个）。
+    // 云端条目按“脚本内容指纹”去重，而不是按归一化 id：后端可能因重复
+    // 上传或插件改名为同一插件保留多条记录（同一脚本、不同 id，例如
+    // `animemusic` 与 `animemusic聚合`），按 id 去重识别不出来，逐条处理
+    // 会把同一插件恢复成多份，导致重登后插件数翻倍且无法去重。
+    // 同一内容只保留一条，优先保留非兜底 id、导入时间更新的那条。
     final uniqueItems = <String, Map<String, dynamic>>{};
     for (final value in raw.whereType<Map>()) {
       final item = Map<String, dynamic>.from(value);
       final requestedId = item['id']?.toString().trim() ?? '';
-      final key = requestedId.isNotEmpty
-          ? _safePluginId(requestedId)
-          : '${item['name']?.toString() ?? 'plugin'}-'
-                '${item['version']?.toString() ?? '0'}';
-      uniqueItems[key] = item;
+      final rawScript = item['script']?.toString() ?? '';
+      final key = rawScript.isEmpty
+          ? 'id:$requestedId|${item['name']}|${item['version']}'
+          : 'md5:${_scriptDigest(rawScript)}';
+      final existing = uniqueItems[key];
+      if (existing == null || _preferCloudItem(item, existing)) {
+        uniqueItems[key] = item;
+      }
     }
 
     for (final item in uniqueItems.values) {
@@ -191,10 +197,40 @@ class AccountPluginSync {
           requestedId.isNotEmpty
               ? requestedId
               : metadata.id ?? metadata.name ?? 'plugin',
+          script: script,
         );
         final file = File(p.join(pluginDir.path, '$id.js'));
         final incomingVersion =
             item['version']?.toString() ?? metadata.version ?? '0';
+        // 本地可能已用别的文件名保存了同一份脚本（历史归一化规则不同、
+        // 中文 id 曾被塌缩等）。内容一致即同一插件，直接复用既有文件，
+        // 不再写第二份副本——这是“登录确认云同步后插件数翻倍”的主要来源。
+        if (!file.existsSync()) {
+          final digest = _scriptDigest(script);
+          final scriptLength = utf8.encode(script).length;
+          var reused = false;
+          for (final candidate in pluginDir.listSync().whereType<File>()) {
+            if (p.extension(candidate.path).toLowerCase() != '.js') continue;
+            try {
+              if (await candidate.length() != scriptLength) continue;
+              if (_scriptDigest(await candidate.readAsString()) != digest) {
+                continue;
+              }
+              _restoreState(
+                item,
+                p.basenameWithoutExtension(candidate.path),
+                enabled,
+                sourceUrls,
+                userVariables,
+              );
+              reused = true;
+              break;
+            } catch (_) {
+              // 损坏脚本不参与比对。
+            }
+          }
+          if (reused) continue;
+        }
         // 本地可能残留旧命名副本（早期版本曾按原始名称落盘，未归一化
         // 成小写连字符 id），扫描同 metadata id 的旧文件：同一插件只保留
         // 一份，避免重登后目录里新旧命名并存导致插件数翻倍。
@@ -359,7 +395,31 @@ class AccountPluginSync {
       }
     }
     result.sort((a, b) => '${a['id']}'.compareTo('${b['id']}'));
-    return result;
+    // 本地目录可能残留同一脚本的多份文件（旧版中文 id 被塌缩后重新落盘、
+    // 改名副本等）。上传前按脚本内容去重，只上传一份，否则云端快照会被
+    // 同一插件重复占位，换设备/重登后又被完整下载成多份。
+    final byDigest = <String, Map<String, dynamic>>{};
+    final deduped = <Map<String, dynamic>>[];
+    for (final plugin in result) {
+      final encodedScript = plugin['script']?.toString() ?? '';
+      if (encodedScript.isEmpty) {
+        deduped.add(plugin);
+        continue;
+      }
+      final digest = _scriptDigest(encodedScript);
+      final existing = byDigest[digest];
+      if (existing == null) {
+        byDigest[digest] = plugin;
+        deduped.add(plugin);
+        continue;
+      }
+      if (_preferLocalPlugin(plugin, existing)) {
+        final index = deduped.indexOf(existing);
+        if (index >= 0) deduped[index] = plugin;
+        byDigest[digest] = plugin;
+      }
+    }
+    return deduped;
   }
 
   static Map<String, String> _readSourceUrls(SharedPreferences prefs) {
@@ -405,15 +465,69 @@ class AccountPluginSync {
     }
   }
 
-  static String _safePluginId(String value) {
-    final id = value
+  /// 云端插件 id 与本地文件名、启用状态键之间的归一化规则。
+  ///
+  /// 旧实现把非 ASCII 字符整体替换成 `-`，而中文插件 id 非常常见：
+  /// 「咪咕音源-cit」「汽水音源-cit」「网易音源-cit」「酷我音源-cit」
+  /// 「酷狗音源-cit」「cit-音源」会被塌缩成同一个 `cit`，多个插件互相
+  /// 覆盖；「聆澜音源-赞助版-永久」这类纯中文 id 则被清空成空串，兜底成
+  /// `plugin-<毫秒时间戳>`，每次登录都会落一份新文件并上传到云端，插件
+  /// 数因此逐次翻倍且无法去重。这里只剔除文件系统非法字符，中文原样
+  /// 保留；id 为空时用脚本内容哈希兜底，保证同一插件多次下载得到同一个
+  /// 文件名。
+  static String _safePluginId(String value, {String? script}) {
+    var id = value
         .trim()
         .toLowerCase()
-        .replaceAll(RegExp(r'[^a-z0-9_-]+'), '-')
+        .replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1f]+'), '-')
+        .replaceAll(RegExp(r'\s+'), '-')
         .replaceAll(RegExp(r'^-+|-+$'), '');
-    return id.isNotEmpty
-        ? id
-        : 'plugin-${DateTime.now().millisecondsSinceEpoch}';
+    if (id.endsWith('.js')) id = id.substring(0, id.length - 3);
+    if (id.length > 80) id = id.substring(0, 80);
+    if (id.isNotEmpty) return id;
+    return 'plugin-${_scriptDigest(script ?? value)}';
+  }
+
+  /// 插件脚本内容指纹，用于识别“同一插件换了 id / 文件名”的重复条目。
+  static String _scriptDigest(String script) =>
+      md5.convert(utf8.encode(script)).toString().substring(0, 12);
+
+  /// id 是否来自旧版归一化兜底（纯中文 id 被清空后生成的时间戳/哈希名），
+  /// 这类 id 每次下载都可能变化，重复保留会让插件数持续增长。
+  static bool _isFallbackPluginId(String id) =>
+      RegExp(r'^plugin-[0-9a-f]{12}$').hasMatch(id) ||
+      RegExp(r'^plugin-\d{13}$').hasMatch(id);
+
+  /// 云端同一脚本存在多条记录时挑选保留项：优先非兜底 id，其次导入时间
+  /// 更晚的一条，避免把用户手动命名/新格式条目丢弃。
+  static bool _preferCloudItem(
+    Map<String, dynamic> incoming,
+    Map<String, dynamic> current,
+  ) {
+    final a = incoming['id']?.toString() ?? '';
+    final b = current['id']?.toString() ?? '';
+    final aFallback = _isFallbackPluginId(a);
+    final bFallback = _isFallbackPluginId(b);
+    if (aFallback != bFallback) return !aFallback;
+    final ai = (incoming['importedAt'] as num?)?.toInt() ?? 0;
+    final bi = (current['importedAt'] as num?)?.toInt() ?? 0;
+    if (ai != bi) return ai > bi;
+    return a.compareTo(b) < 0;
+  }
+
+  /// 本地同一脚本存在多份文件时挑选上传项：优先非兜底 id，其次文件名更短
+  /// （通常是标准 id），最后按字典序，保证每次选到同一份。
+  static bool _preferLocalPlugin(
+    Map<String, dynamic> incoming,
+    Map<String, dynamic> current,
+  ) {
+    final a = incoming['id']?.toString() ?? '';
+    final b = current['id']?.toString() ?? '';
+    final aFallback = _isFallbackPluginId(a);
+    final bFallback = _isFallbackPluginId(b);
+    if (aFallback != bFallback) return !aFallback;
+    if (a.length != b.length) return a.length < b.length;
+    return a.compareTo(b) < 0;
   }
 
   static int _compareVersion(String left, String right) {

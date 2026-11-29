@@ -5896,8 +5896,11 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
           // 重试（仅本曲生效并同步 UI，不改全局默认音质），后续歌曲
           // 仍按默认音质尝试，避免默认值被偶发的降档请求永久污染。
           final lower = error.toString().toLowerCase();
+          // Baka V2 契约错误码 quality_unavailable 与插件自带文案
+          // 「不支持音质」都表示当前档位不可用，进入 320k 降级重试。
           final unsupportedQuality =
-              lower.contains('不支持') && lower.contains('音质');
+              lower.contains('quality_unavailable') ||
+              (lower.contains('不支持') && lower.contains('音质'));
           if (!unsupportedQuality || preferredQuality.toLowerCase() == '320k') {
             rethrow;
           }
@@ -5942,16 +5945,36 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
         // 本机无解码器的编码也识别出来回退）或解码链路任何一步失败都
         // 静默回退原直链，保证空间音质「能试」不会变成「必挂」。
         Future<void> submitResolved(PluginMediaSource resolved) async {
-          if (spatialAllowed &&
-              await _tryPlaySpatialDecoded(
-                resolved,
-                quality: preferredQuality,
-                mediaItem: mediaItem,
-                requestId: requestId,
-              )) {
-            return;
+          var pending = resolved;
+          if (spatialAllowed) {
+            final outcome = await _tryPlaySpatialDecoded(
+              pending,
+              quality: preferredQuality,
+              mediaItem: mediaItem,
+              requestId: requestId,
+            );
+            if (outcome == _spatialOutcomePlayed) return;
+            // DTS:X（DTS Express LBR）本机没有解码器：原流交给播放器只会
+            // 静音，必须换档重解析。320k 是本机一定能出声的档位，降档同时
+            // 同步 UI 当前音质（与上面「不支持音质」的降级口径一致）。
+            if (outcome == _spatialOutcomeUnsupported &&
+                preferredQuality.toLowerCase() != '320k') {
+              try {
+                pending = await runtime.resolveMediaSource(
+                  plugin,
+                  pluginData,
+                  preferredQuality: '320k',
+                  bypassCache: true,
+                );
+                spatialAllowed = false;
+                state = state.copyWith(currentQuality: '320k');
+                playbackChainLog('[空间音频] 本机无法解码该空间编码，已降级 320k 播放');
+              } catch (error) {
+                playbackChainLog('[空间音频] 降档解析失败，回退原流: $error');
+              }
+            }
           }
-          await submitUrl(resolved);
+          await submitUrl(pending);
         }
         try {
           await submitResolved(source);
@@ -7527,6 +7550,13 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
   bool _isSpatialDecodeQuality(String quality) =>
       _spatialDecodeQualities.contains(quality.trim().toLowerCase());
 
+  /// 空间档本地解码的结果。三种结局必须分开：`unsupportedFormat` 是
+  /// 「DTS:X 这类本机没有解码器的编码」，播原直链只会静音（ExoPlayer 不
+  /// 报错也不出音），必须换档；`direct` 才允许回退原直链。
+  static const _spatialOutcomePlayed = 'played';
+  static const _spatialOutcomeDirect = 'direct';
+  static const _spatialOutcomeUnsupported = 'unsupported';
+
   /// AV3A 解码参数资产的 sha256（与打包进 APK 的 android assets 一致，
   /// 运行时解压副本据此校验，损坏即重解）。
   static const _av3aAssetSha256 = <String, String>{
@@ -7536,10 +7566,12 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
 
   /// 空间音频档解码播放入口。
   ///
-  /// 返回 true 表示已把解码出的 WAV 提交给播放器（跳过原 setUrl 直链）；
-  /// 返回 false 表示不适用或任何一步失败，调用方回退直链播放。所有异常
-  /// 都在本方法内消化，不向上抛——空间音质「能试」不能变成「必挂」。
-  Future<bool> _tryPlaySpatialDecoded(
+  /// 返回 '_spatialOutcomePlayed' 表示已把解码出的 WAV 提交给播放器
+  /// （跳过原 setUrl 直链）；'_spatialOutcomeDirect' 表示不适用或任何一步
+  /// 失败，调用方回退直链播放；'_spatialOutcomeUnsupported' 表示编码本机
+  /// 无解码器（DTS:X/LBR），播原流只会静音，调用方必须换档。所有异常都在
+  /// 本方法内消化，不向上抛——空间音质「能试」不能变成「必挂」。
+  Future<String> _tryPlaySpatialDecoded(
     PluginMediaSource resolved, {
     required String quality,
     required MediaItem mediaItem,
@@ -7549,9 +7581,9 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     try {
       // 首道门禁：仅 Baka 系插件声明的空间音频档尝试本地解码。普通音质
       // 直接回退直链，避免每首歌都被整曲下载一遍再探测。
-      if (!_isSpatialDecodeQuality(quality)) return false;
+      if (!_isSpatialDecodeQuality(quality)) return _spatialOutcomeDirect;
       final url = resolved.url.trim();
-      if (!url.startsWith('http')) return false;
+      if (!url.startsWith('http')) return _spatialOutcomeDirect;
       // QMC 加密流（*.mflac/*.mgg/*.mmp4）也可以是空间音频编码流（vsaa
       // 等网关的空间档全部带 ekey 加密）：经 CloudPlaybackProxy 逐块解密
       // 后让 Rust 下载明文。代理 token 每次登记随机，缓存键随之变化会重
@@ -7577,7 +7609,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       );
       final snapshot = jsonDecode(snapshotJson) as Map<String, dynamic>;
       final cachedPath = (snapshot['path'] as String?) ?? '';
-      if (cachedPath.isEmpty) return false;
+      if (cachedPath.isEmpty) return _spatialOutcomeDirect;
       final finished = await waitUrlComplete(
         url: downloadUrl,
         timeoutSecs: BigInt.from(120),
@@ -7587,17 +7619,20 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
           '[空间音频] 下载未在 120s 内完成，回退直链 '
           '耗时${stopwatch.elapsedMilliseconds}ms',
         );
-        return false;
+        return _spatialOutcomeDirect;
       }
       // ② 探测真实编码：插件标的档位未必真是空间音频编码（可能是普通
       // 有损流的改名档），非空间格式直接回退直链；dtsx（DTS Express
       // LBR）本机无解码器，识别出来也回退交由音质降级链处理。
       final format = await decode_audio.probeSpatialFormat(path: cachedPath);
+      if (format == 'dtsx') {
+        // DTS Express LBR：本机无解码器，回退原直链会「有进度条没声音」
+        // （ExoPlayer 对不支持的音轨是静默丢弃），必须由调用方换档重解析。
+        playbackChainLog('[空间音频] DTS:X（LBR）本机无解码器，需换档播放');
+        return _spatialOutcomeUnsupported;
+      }
       if (format != 'ac4' && format != 'av3a' && format != 'vorbis') {
-        if (format == 'dtsx') {
-          playbackChainLog('[空间音频] DTS:X（LBR）本机无解码器，回退降级链');
-        }
-        return false;
+        return _spatialOutcomeDirect;
       }
       // ③ 解码（产物按直链 hash 缓存复用；先写 .part 再落位，避免上次
       // 解码中断留下的半成品被误复用）。
@@ -7666,12 +7701,12 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
         await _player.setFilePath(wavPath!, tag: mediaItem);
         applied = true;
       });
-      if (!applied) return false;
+      if (!applied) return _spatialOutcomeDirect;
       playbackChainLog(
         '[空间音频] ${format.toUpperCase()} 本地解码播放 '
         '耗时${stopwatch.elapsedMilliseconds}ms',
       );
-      return true;
+      return _spatialOutcomePlayed;
     } catch (error) {
       playbackChainLog('[空间音频] 解码播放失败，回退直链: $error');
       // 清理可能残留的半成品（完整产物按上面的原子落位保证只存在整文件）。
@@ -7681,7 +7716,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
           if (await part.exists()) await part.delete();
         } catch (_) {}
       }
-      return false;
+      return _spatialOutcomeDirect;
     }
   }
 

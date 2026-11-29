@@ -36,6 +36,7 @@
   var SMALL_PAGE_SIZE = 100; // 全量小列表（榜单目录）单页大小
   var MAX_REPLAY_PAGES = 50; // 游标缓存丢失时的重放上限
   var MAX_IMPORT_PAGES = 50; // importMusicSheet 整单导入页数上限
+  var MAX_CURSOR_BYTES = 2048; // 契约：nextCursor 不透明串不得超 2048 字节
 
   var states = new Map(); // pluginId -> state
 
@@ -800,11 +801,23 @@
       request.tag === undefined ? null : request.tag,
       request.context === undefined ? null : request.context,
       request.sort === undefined ? null : request.sort,
+      // 楼层回复（comments.list + replyContext）与主评论列表共用同一
+      // handler，必须按 replyContext 分桶，否则两套游标链互相污染。
+      request.replyContext === undefined ? null : request.replyContext,
       request.limit == null ? null : Number(request.limit),
     ]);
   }
 
   function fetchPage(state, handlerPath, request) {
+    // 契约实体引用至少含 {providerId, kind, id}：宿主对象只带 id/type，
+    // 这里补齐 providerId（不删源扩展字段，成品插件依赖它们取子资源）。
+    var payload = request;
+    if (payload && payload.entity && typeof payload.entity === 'object') {
+      var enriched = withProviderId(state, payload.entity);
+      if (enriched !== payload.entity) {
+        payload = Object.assign({}, payload, { entity: enriched });
+      }
+    }
     var handler = digHandler(state.handlers, handlerPath);
     if (!handler) {
       throw new Error(
@@ -813,9 +826,16 @@
           '）',
       );
     }
-    return Promise.resolve().then(function () {
-      return handler(request, state.sdk);
-    });
+    return Promise.resolve()
+      .then(function () {
+        return handler(payload, state.sdk);
+      })
+      // 契约错误白名单：只有明确的 quality_unavailable 才允许播放器降档。
+      // 宿主 JS 桥只运文本，这里把 code 规整成 `[code] message` 前缀，
+      // Dart 侧据此识别降级语义，不再靠中文文案匹配。
+      .catch(function (error) {
+        throw normalizeHandlerError(error);
+      });
   }
 
   // 取第 page 页（1 起始）。返回插件原始结果 {items,nextCursor,...}。
@@ -843,9 +863,10 @@
     }
     var req = Object.assign({}, request, cursor ? { cursor: cursor } : {});
     return fetchPage(state, handlerPath, req).then(function (result) {
-      chain.cursors[page] = result && result.nextCursor ? result.nextCursor : null;
-      chain.latest = result;
-      return result;
+      var shaped = sanitizePage(result, request.limit, req.cursor);
+      chain.cursors[page] = shaped.nextCursor ? shaped.nextCursor : null;
+      chain.latest = shaped;
+      return shaped;
     });
   }
 
@@ -877,6 +898,66 @@
     if (Array.isArray(result.data)) return result.data;
     if (Array.isArray(result.musicList)) return result.musicList;
     return [];
+  }
+
+  // 契约要求：items 不超过本次 limit、nextCursor 只能是 null 或非空不透明
+  // 字符串（≤2048 字节），结束必须显式 null。插件实现偏差在这里收口，
+  // 不让越界数据把宿主分页状态带偏。
+  function sanitizePage(result, limit, requestCursor) {
+    if (result == null || typeof result !== 'object') {
+      return { items: [], nextCursor: null };
+    }
+    var shaped = result;
+    if (!Array.isArray(shaped.items)) {
+      shaped.items = listOf(shaped);
+    }
+    var cap = Number(limit);
+    if (isFinite(cap) && cap > 0 && shaped.items.length > cap) {
+      shaped.items = shaped.items.slice(0, cap);
+    }
+    var next = shaped.nextCursor;
+    // 契约：不能返回与本次请求相同的 cursor（否则宿主会原地打转）。
+    if (typeof next === 'string' && requestCursor != null && next === requestCursor) {
+      shaped.nextCursor = null;
+      return shaped;
+    }
+    if (typeof next !== 'string' || next === '' || next.length > MAX_CURSOR_BYTES) {
+      // 非字符串/空串属收尾；超长游标无法稳定往返，按无更多数据处理，
+      // 避免宿主带着截断游标翻页拿到 500。
+      shaped.nextCursor = null;
+    }
+    return shaped;
+  }
+
+  // 契约：宿主实体引用至少含 {providerId, kind, id}。宿主对象只带 id/type，
+  // 这里补 providerId（保留源扩展字段，成品插件要靠它们取子资源）。
+  function withProviderId(state, entity) {
+    if (!entity || typeof entity !== 'object') return entity;
+    if (entity.providerId) return entity;
+    if (!state.manifest || !state.manifest.id) return entity;
+    return Object.assign({ providerId: state.manifest.id }, entity);
+  }
+
+  // 契约错误白名单（V2 只允许这 7 个 code）。
+  var ERROR_CODES = {
+    quality_unavailable: 1,
+    track_unavailable: 1,
+    authentication_required: 1,
+    permission_denied: 1,
+    rate_limited: 1,
+    temporary_unavailable: 1,
+    signature_expired: 1,
+  };
+
+  function normalizeHandlerError(error) {
+    var code = error && error.code ? String(error.code) : '';
+    var message = errorMessage(error);
+    if (code && ERROR_CODES[code] && message.indexOf('[' + code + ']') !== 0) {
+      var wrapped = new Error('[' + code + '] ' + message);
+      wrapped.code = code;
+      return wrapped;
+    }
+    return error;
   }
 
   function pageResult(result) {
@@ -931,14 +1012,82 @@
 
   var LYRIC_ALIASES = ['getLyrics', 'getLrc', 'getSongLyric', 'getMusicLyric'];
 
+  // 契约硬校验（references/contract.md）：必须导出 {manifest, handlers}、
+  // apiVersion 为数值 2。旧格式脚本误入 v2 加载器时给出明确错误，而不是
+  // 产出空能力门面、在播放链路里静默失败。
+  function validateManifest(manifest, handlers) {
+    if (!manifest || typeof manifest !== 'object') {
+      throw new Error('v2 插件必须导出 {manifest, handlers}，当前 manifest 缺失');
+    }
+    if (Number(manifest.apiVersion) !== 2) {
+      throw new Error(
+        'manifest.apiVersion 必须为数值 2，实际为 ' +
+          JSON.stringify(manifest.apiVersion),
+      );
+    }
+    if (!handlers || typeof handlers !== 'object' || !Object.keys(handlers).length) {
+      throw new Error('v2 插件必须导出 handlers');
+    }
+    // 旧身份字段（platform / providerId / legacyPlatforms）在 v2 已废止，
+    // 残留时剔除，避免装配阶段被误读成平台标识。
+    ['platform', 'providerId', 'legacyPlatforms'].forEach(function (name) {
+      if (Object.prototype.hasOwnProperty.call(manifest, name)) {
+        delete manifest[name];
+      }
+    });
+  }
+
+  // capabilities 与 handlers 必须一致：声明了却没实现的能力会让宿主调用到
+  // 空实现；漏写 capabilities 的插件按 handlers 反推，避免能力被全量放开
+  // 或全量关闭（旧 has() 的「空即全部」语义已被契约废止）。
+  function deriveCapabilities(manifest, handlers) {
+    var declared = Array.isArray(manifest.capabilities)
+      ? manifest.capabilities.map(function (item) {
+          return String(item);
+        })
+      : [];
+    var usable = [];
+    var missing = [];
+    for (var i = 0; i < declared.length; i++) {
+      if (digHandler(handlers, declared[i])) {
+        usable.push(declared[i]);
+      } else {
+        missing.push(declared[i]);
+      }
+    }
+    if (missing.length) {
+      try {
+        console.log(
+          '[baka_v2] ' + (manifest.name || '') +
+            ' 声明了未实现的能力，已忽略：' + missing.join(','),
+        );
+      } catch (_) {}
+    }
+    if (!usable.length) {
+      // FACADE_MAP 的 value 首项才是能力名（key 是 MusicFree 方法名）。
+      var known = [];
+      Object.keys(FACADE_MAP).forEach(function (name) {
+        var pair = FACADE_MAP[name];
+        var capability = Array.isArray(pair) ? pair[0] : pair;
+        if (capability && known.indexOf(capability) < 0) known.push(capability);
+      });
+      for (var k = 0; k < known.length; k++) {
+        if (digHandler(handlers, known[k])) usable.push(known[k]);
+      }
+    }
+    if (!usable.length) {
+      throw new Error('v2 插件没有可用能力：capabilities 与 handlers 无法对应');
+    }
+    return usable;
+  }
+
   function buildFacade(state) {
     var facade = {};
     var methods = [];
+    // capabilities 已经过 deriveCapabilities 归一（非空且每项都有实现），
+    // 因此严格按声明的能力装配门面。
     var has = function (capability) {
-      return (
-        !state.capabilities.length ||
-        state.capabilities.indexOf(capability) >= 0
-      );
+      return state.capabilities.indexOf(capability) >= 0;
     };
 
     if (has('search')) {
@@ -963,7 +1112,7 @@
         return Promise.resolve()
           .then(function () {
             return digHandler(state.handlers, 'entities.get')(
-              { entity: musicItem },
+              { entity: withProviderId(state, musicItem) },
               state.sdk,
             );
           })
@@ -1081,7 +1230,7 @@
           .then(function () {
             return digHandler(state.handlers, 'media.resolve')(
               {
-                entity: musicItem,
+                entity: withProviderId(state, musicItem),
                 quality: String(quality || '320k'),
               },
               state.sdk,
@@ -1102,7 +1251,7 @@
           .then(function () {
             return digHandler(state.handlers, 'media.video')(
               {
-                entity: musicItem,
+                entity: withProviderId(state, musicItem),
                 quality: normalizeVideoQuality(videoQuality),
               },
               state.sdk,
@@ -1134,11 +1283,19 @@
     }
 
     if (has('comments.list')) {
-      facade.getMusicComments = function (musicItem, page) {
+      // options 可选：{replyContext, sort}。
+      // 楼层回复（评论加强版）靠回传主评论下发的 replyContext 切到插件的
+      // 回复分支（如 QQ 的 GetReplyCommentList），游标链按 replyContext
+      // 独立分桶，主评论列表与楼层列表互不干扰。
+      facade.getMusicComments = function (musicItem, page, options) {
+        var opts = options && typeof options === 'object' ? options : {};
+        var request = { entity: musicItem, limit: LIST_PAGE_SIZE };
+        if (opts.replyContext != null) request.replyContext = opts.replyContext;
+        if (opts.sort != null) request.sort = String(opts.sort);
         return pagedCall(
           state,
           'comments.list',
-          { entity: musicItem, limit: LIST_PAGE_SIZE },
+          request,
           Math.max(1, Number(page) || 1),
         ).then(pageResult);
       };
@@ -1150,7 +1307,7 @@
         return Promise.resolve()
           .then(function () {
             return digHandler(state.handlers, 'lyrics.get')(
-              { entity: musicItem },
+              { entity: withProviderId(state, musicItem) },
               state.sdk,
             );
           })
@@ -1289,19 +1446,15 @@
         moduleExports && moduleExports.manifest
           ? moduleExports.manifest
           : {};
-      var capabilities = Array.isArray(manifest.capabilities)
-        ? manifest.capabilities.map(function (item) {
-            return String(item);
-          })
-        : [];
+      var handlers =
+        moduleExports && moduleExports.handlers ? moduleExports.handlers : {};
+      validateManifest(manifest, handlers);
+      var capabilities = deriveCapabilities(manifest, handlers);
       var state = {
         id: key,
         manifest: manifest,
         capabilities: capabilities,
-        handlers:
-          moduleExports && moduleExports.handlers
-            ? moduleExports.handlers
-            : {},
+        handlers: handlers,
         sdk: createSdk(userVariables),
         userVariables: userVariables,
         cursorChains: new Map(),
@@ -1339,7 +1492,9 @@
         name: manifest.name || manifest.platform || '',
         version: manifest.version || '',
         providerId: manifest.id || '',
-        platform: manifest.platform || '',
+        // v2 契约废止了 platform 字段：宿主仍按 platform 做展示名/图标回落，
+        // 这里用 name 兜底，避免出现空平台名。
+        platform: manifest.name || manifest.id || '',
         capabilities: capabilities,
         methods: state.methods,
       });

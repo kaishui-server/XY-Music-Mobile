@@ -69,4 +69,26 @@ lx.send(lx.EVENT_NAMES.inited, { status: true, sources: { kw: {}, jo: {}, qq: {}
     expect(sources.contains('kw'), isTrue);
     expect(sources.contains('jo'), isTrue);
   });
+
+  // 订阅源平台别名归一化：lx-cit 写 sd（Soda/汽水）+ bili，聆澜写全名
+  // qishui/bilibili，某些源写 joox。宿主 Rust 搜索只认 qs/bili/jo，
+  // 不归一化会被当「未接入平台」在搜索页下拉里过滤掉（汽水、B站不显示）。
+  test('别名 sd/bili → 宿主码 qs/bili（lx-cit 汽水与B站可显示可搜）', () {
+    const source = '''
+const MUSIC_QUALITY = JSON.parse('{"kg":["128k","320k"],"kw":["128k","320k"],"tx":["128k"],"wy":["128k"],"mg":["128k"],"sd":["128k","320k"],"bili":["128k","320k"],"jo":["128k"],"bd":["128k"]}')
+''';
+    final sources = debugDetectLxSources(source);
+    expect(sources, ['kw', 'kg', 'tx', 'wy', 'mg', 'qs', 'jo', 'bili', 'bd']);
+    expect(sources.contains('qs'), isTrue, reason: '汽水（sd 别名）必须可见可搜');
+    expect(sources.contains('sd'), isFalse);
+    expect(sources.contains('bili'), isTrue);
+  });
+
+  test('全名别名 qishui/bilibili/joox 归一化为宿主码', () {
+    const source = '''
+const MUSIC_QUALITY = JSON.parse('{"kw":["128k"],"qishui":["128k","320k"],"bilibili":["128k","320k"],"joox":["128k"],"qqmusic":["128k"]}')
+''';
+    final sources = debugDetectLxSources(source);
+    expect(sources, ['kw', 'tx', 'qs', 'jo', 'bili']);
+  });
 }

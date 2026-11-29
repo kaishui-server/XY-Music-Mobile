@@ -170,10 +170,12 @@ class _TaskManagerPageState extends ConsumerState<TaskManagerPage>
       return entry.totalBytes;
     }
 
-    resolve().then((size) {
-      if (!mounted) return;
-      setState(() => _fileSizes[entry.id] = size);
-    }).whenComplete(() => _fileSizeInFlight.remove(entry.id));
+    resolve()
+        .then((size) {
+          if (!mounted) return;
+          setState(() => _fileSizes[entry.id] = size);
+        })
+        .whenComplete(() => _fileSizeInFlight.remove(entry.id));
   }
 
   String _qualityLabel(String quality) {
@@ -217,6 +219,11 @@ class _TaskManagerPageState extends ConsumerState<TaskManagerPage>
     DownloadHistoryEntry entry, {
     bool resume = false,
   }) async {
+    // 重新下载耗时可能超过本页生命周期（用户退出任务管理页），widget 销毁
+    // 后 `ref.read` 会抛 Bad state: Cannot use 'ref' after the widget was
+    // disposed!，把正在下载的任务误记为失败。先抓住 ProviderContainer，
+    // 异步链路统一通过 container 读写 provider。
+    final container = ProviderScope.containerOf(context, listen: false);
     if (_redownloading) {
       XyNotice.show(context, message: '已有下载任务进行中，请稍候');
       return;
@@ -234,7 +241,7 @@ class _TaskManagerPageState extends ConsumerState<TaskManagerPage>
       XyNotice.show(context, message: '该歌曲已是本地文件，无需重新下载');
       return;
     }
-    final historyNotifier = ref.read(downloadHistoryProvider.notifier);
+    final historyNotifier = container.read(downloadHistoryProvider.notifier);
     final String historyId;
     if (resume) {
       if (!historyNotifier.resumeEntry(entry.id)) {
@@ -251,13 +258,12 @@ class _TaskManagerPageState extends ConsumerState<TaskManagerPage>
     }
     setState(() => _redownloading = true);
     try {
-      final settings = ref.read(settingsProvider).valueOrNull;
+      final settings = container.read(settingsProvider).valueOrNull;
       var directory = await resolveMusicDownloadDirectory(settings);
       if (!mounted) return;
       // SAF 目录授权校验：重装应用或恢复备份后持久化授权会丢失，直接
       // 写入会被系统以 MANAGE_DOCUMENTS 权限拒绝；失效时引导重新选择。
-      directory =
-          await ensureSafDirectoryAccess(context, ref, directory) ?? '';
+      directory = await ensureSafDirectoryAccess(context, ref, directory) ?? '';
       if (directory.isEmpty) {
         historyNotifier.fail(historyId, '已取消：下载目录未授权');
         if (mounted) {
@@ -335,8 +341,8 @@ class _TaskManagerPageState extends ConsumerState<TaskManagerPage>
       if (wantLyricsFile || wantEmbedLyrics) {
         try {
           lyrics = await fetchLyricsForDownload(
-            runtime: ref.read(pluginRuntimeProvider),
-            plugins: await ref.read(enabledMusicPluginsProvider.future),
+            runtime: container.read(pluginRuntimeProvider),
+            plugins: await container.read(enabledMusicPluginsProvider.future),
             pluginId: entry.pluginId?.trim(),
             pluginData: entryPluginData,
             title: entry.title,
@@ -684,7 +690,9 @@ class _TaskManagerPageState extends ConsumerState<TaskManagerPage>
     return [
       IconButton(
         tooltip: '清空下载记录',
-        onPressed: entries.isEmpty ? null : () => _confirmDelete(List.of(entries)),
+        onPressed: entries.isEmpty
+            ? null
+            : () => _confirmDelete(List.of(entries)),
         icon: const Icon(Icons.delete_sweep_outlined),
       ),
     ];
@@ -854,7 +862,11 @@ class _TaskManagerPageState extends ConsumerState<TaskManagerPage>
       ),
       child: Text(
         label,
-        style: TextStyle(fontSize: 11, color: color, fontWeight: FontWeight.w600),
+        style: TextStyle(
+          fontSize: 11,
+          color: color,
+          fontWeight: FontWeight.w600,
+        ),
       ),
     );
   }
@@ -940,13 +952,17 @@ class _TaskManagerPageState extends ConsumerState<TaskManagerPage>
         Positioned.fill(
           child: Padding(
             padding: EdgeInsets.only(
-              top: _selectionMode || entries.isEmpty ? 0 : _floatingHeaderExtent,
+              top: _selectionMode || entries.isEmpty
+                  ? 0
+                  : _floatingHeaderExtent,
             ),
             child: entries.isEmpty
                 ? Center(
                     child: Text(
                       _query.isEmpty ? '暂无下载记录' : '未找到匹配的下载记录',
-                      style: TextStyle(color: theme.colorScheme.onSurfaceVariant),
+                      style: TextStyle(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
                     ),
                   )
                 : Column(
@@ -982,9 +998,8 @@ class _TaskManagerPageState extends ConsumerState<TaskManagerPage>
                                       : () => _confirmDelete(
                                           entries
                                               .where(
-                                                (entry) => _selectedIds.contains(
-                                                  entry.id,
-                                                ),
+                                                (entry) => _selectedIds
+                                                    .contains(entry.id),
                                               )
                                               .toList(),
                                         ),

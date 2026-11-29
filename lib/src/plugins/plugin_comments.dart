@@ -61,6 +61,9 @@ class CommentItem {
     this.platform,
     this.songId,
     this.rankScore,
+    this.replyContext,
+    this.pluginId,
+    this.musicItem,
   });
 
   final String id;
@@ -88,6 +91,41 @@ class CommentItem {
 
   /// 接口翻页游标（部分平台下发），用于 last_score 加速翻页。
   final int? rankScore;
+
+  /// 楼层回复上下文（Baka/v2 评论加强版主评论下发）：
+  /// {provider, songId, rootId}。原样回传给插件的 comments.list，
+  /// 插件即切到「某条评论的全部回复」分支（QQ 为 GetReplyCommentList）。
+  final Map<String, dynamic>? replyContext;
+
+  /// 来源插件 id（插件评论才有）：楼层回复据此找回插件运行时。
+  final String? pluginId;
+
+  /// 拉取该条评论时使用的 musicItem：楼层回复需原样回传。
+  final Map<String, dynamic>? musicItem;
+
+  /// 注入插件来源信息，供楼层回复回传 replyContext 与 musicItem。
+  CommentItem withPluginSource({
+    String? pluginId,
+    Map<String, dynamic>? musicItem,
+  }) =>
+      CommentItem(
+        id: id,
+        nickName: nickName,
+        avatar: avatar,
+        comment: comment,
+        like: like,
+        createAt: createAt,
+        location: location,
+        replies: replies,
+        cid: cid,
+        replyCount: replyCount,
+        platform: platform,
+        songId: songId,
+        rankScore: rankScore,
+        replyContext: replyContext,
+        pluginId: pluginId ?? this.pluginId,
+        musicItem: musicItem ?? this.musicItem,
+      );
 
   /// 插件结果（getMusicComments）规范化：兼容多种字段别名。
   static CommentItem normalize(dynamic raw) {
@@ -134,6 +172,7 @@ class CommentItem {
       replies: replies,
       cid: m['cid']?.toString(),
       replyCount: _asInt(m['reply_num'] ?? m['replyCount']) ?? replies.length,
+      replyContext: _asMap(m['replyContext'] ?? m['reply_context']),
     );
   }
 
@@ -151,6 +190,9 @@ class CommentItem {
         platform: platform,
         songId: songId,
         rankScore: rankScore,
+        replyContext: replyContext,
+        pluginId: pluginId,
+        musicItem: musicItem,
       );
 }
 
@@ -183,9 +225,18 @@ Future<CommentPage?> fetchSongComments({
   if (!isLx && !plugin.isAnimemusic && runtime != null) {
     try {
       final result = await runtime
-          .getMusicComments(plugin, musicItem, page)
+          .getMusicComments(
+            plugin,
+            musicItem,
+            page,
+            options: {'sort': sort == CommentSort.hot ? 'hot' : 'new'},
+          )
           .timeout(const Duration(seconds: 15));
-      final parsed = _parsePluginResult(result);
+      final parsed = _parsePluginResult(
+        result,
+        pluginId: plugin.id,
+        musicItem: musicItem,
+      );
       if (parsed != null && (parsed.items.isNotEmpty || parsed.isEnd)) {
         return parsed;
       }
@@ -215,13 +266,49 @@ Future<CommentPage?> fetchSongComments({
 
 /// 拉取某条主评论的楼层回复。
 ///
+/// 优先走插件：主评论若下发 replyContext（Baka/v2 评论加强版），把它原样
+/// 回传给插件的 comments.list 即可拿到该条评论的全部回复（含翻页），
+/// 而不是主评论首屏自带的一两条。
 /// 返回 null 表示该评论没有可用的楼层接口（平台不支持 / 酷狗缺 cid），
 /// 调用方可回退展示主评论自带的 replies。
 Future<CommentPage?> fetchCommentReplies(
   CommentItem comment, {
   int page = 1,
   int? cursor,
+  EnabledMusicPlugin? plugin,
+  PluginRuntimeService? runtime,
 }) async {
+  // 1) 插件楼层回复：replyContext 决定进入插件的回复分支。
+  //    网易云按用户要求保持原平台行为（主评论自带 replies 即全部），不走插件楼层。
+  final replyContext = comment.replyContext;
+  final musicItem = comment.musicItem;
+  final replyProvider = replyContext?['provider']?.toString();
+  if (replyContext != null &&
+      replyProvider != 'wy' &&
+      plugin != null &&
+      runtime != null) {
+    try {
+      final result = await runtime
+          .getMusicComments(
+            plugin,
+            musicItem ?? <String, dynamic>{},
+            page,
+            options: {'replyContext': replyContext},
+          )
+          .timeout(const Duration(seconds: 15));
+      final parsed = _parsePluginResult(
+        result,
+        pluginId: plugin.id,
+        musicItem: musicItem,
+      );
+      if (parsed != null && (parsed.items.isNotEmpty || parsed.isEnd)) {
+        return parsed;
+      }
+    } catch (_) {
+      // 插件楼层接口不可用 → 继续尝试平台楼层接口。
+    }
+  }
+
   final platform = comment.platform;
   final songId = comment.songId;
   if (platform == null || songId == null) return null;
@@ -637,17 +724,24 @@ int? _parseTime(Object? value) {
   return n < 100000000000 ? n * 1000 : n;
 }
 
-CommentPage? _parsePluginResult(dynamic result) {
+CommentPage? _parsePluginResult(
+  dynamic result, {
+  String? pluginId,
+  Map<String, dynamic>? musicItem,
+}) {
+  CommentItem attach(CommentItem item) =>
+      item.withPluginSource(pluginId: pluginId, musicItem: musicItem);
   if (result is List) {
     // 个别插件直接返回数组。
-    final items = result.map(CommentItem.normalize).toList();
+    final items = result.map(CommentItem.normalize).map(attach).toList();
     return CommentPage(items: items, isEnd: items.isEmpty);
   }
   if (result is Map) {
     final m = result.cast<String, dynamic>();
     final raw = m['data'];
-    final items =
-        raw is List ? raw.map(CommentItem.normalize).toList() : <CommentItem>[];
+    final items = raw is List
+        ? raw.map(CommentItem.normalize).map(attach).toList()
+        : <CommentItem>[];
     final isEnd = m['isEnd'] is bool
         ? m['isEnd'] as bool
         : (m['more'] is bool ? !(m['more'] as bool) : items.isEmpty);
@@ -657,6 +751,13 @@ CommentPage? _parsePluginResult(dynamic result) {
 }
 
 // ==================== 工具 ====================
+
+Map<String, dynamic>? _asMap(Object? value) {
+  if (value is Map) {
+    return value.map((k, v) => MapEntry(k.toString(), v));
+  }
+  return null;
+}
 
 String? _textOf(Object? value) {
   if (value == null) return null;

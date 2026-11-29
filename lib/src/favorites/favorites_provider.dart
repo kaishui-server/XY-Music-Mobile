@@ -400,16 +400,25 @@ class FavoritesNotifier extends SafeStateNotifier<Set<String>> {
   ) async {
     await _loaded;
     final next = state.toSet();
+    // 同一首歌可能以不同写法存在：音源 URL 的签名/时效参数每次刷新都变，
+    // http 与 https 混用，本地路径分隔符与大小写不一致。只按原始 path 判重
+    // 会漏掉这些同义条目，表现为“确认云同步后收藏翻倍”。这里额外用归一化
+    // 键判重，已有任一等价写法时不再追加入口。
+    final keys = next.map(_favoriteKey).toSet();
     var added = 0;
     var changed = false;
     for (final song in incoming) {
       final path = song.path.trim();
       if (path.isEmpty) continue;
-      if (next.add(path)) {
-        added++;
-        changed = true;
+      if (next.contains(path)) {
+        if (_songSnapshots[path] != song) changed = true;
+        _songSnapshots[path] = song;
+        continue;
       }
-      if (_songSnapshots[path] != song) changed = true;
+      if (!keys.add(_favoriteKey(path))) continue;
+      next.add(path);
+      added++;
+      changed = true;
       _songSnapshots[path] = song;
     }
     if (changed) {
@@ -417,6 +426,45 @@ class FavoritesNotifier extends SafeStateNotifier<Set<String>> {
       await _persist();
     }
     return added;
+  }
+
+  /// 收藏去重的归一化键：仅抹平与歌曲身份无关的差异（协议、片段、
+  /// 签名/时效查询参数、路径分隔符与大小写），其余参数保留，避免误合并。
+  static String _favoriteKey(String path) {
+    var value = path.trim();
+    if (value.isEmpty) return value;
+    final lower = value.toLowerCase();
+    if (lower.startsWith('http://') || lower.startsWith('https://')) {
+      final hashIndex = value.indexOf('#');
+      if (hashIndex >= 0) value = value.substring(0, hashIndex);
+      final queryIndex = value.indexOf('?');
+      if (queryIndex < 0) return value.toLowerCase();
+      final base = value.substring(0, queryIndex).toLowerCase();
+      const volatile = {
+        'token',
+        'sign',
+        'signature',
+        'expires',
+        'expire',
+        'exp',
+        'ts',
+        't',
+        'timestamp',
+        'auth',
+        'auth_key',
+        'nonce',
+      };
+      final kept = <String>[];
+      for (final param in value.substring(queryIndex + 1).split('&')) {
+        if (param.isEmpty) continue;
+        final name = param.split('=').first.toLowerCase();
+        if (volatile.contains(name)) continue;
+        kept.add(param);
+      }
+      kept.sort();
+      return kept.isEmpty ? base : '$base?${kept.join('&')}';
+    }
+    return value.replaceAll('\\', '/').toLowerCase();
   }
 }
 

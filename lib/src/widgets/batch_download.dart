@@ -13,7 +13,10 @@ import '../player/batch_task_store.dart';
 import '../player/download_history_store.dart';
 import '../player/download_lyrics.dart';
 import '../plugins/plugin_runtime.dart'
-    show enabledMusicPluginsProvider, pluginRuntimeProvider, qualityDisplayLabel;
+    show
+        enabledMusicPluginsProvider,
+        pluginRuntimeProvider,
+        qualityDisplayLabel;
 import '../player/download_quality.dart';
 import '../player/downloaded_song_store.dart';
 import '../player/player_provider.dart';
@@ -253,26 +256,26 @@ class _BatchDownloadOptionsDialogState
     );
   }
 
-  static String _normalize(String value) => switch (value.trim().toLowerCase()) {
-    '96k' => '96k',
-    '128k' || 'standard' => '128k',
-    '192k' => '192k',
-    '320k' || 'high' => '320k',
-    'flac' || 'lossless' || 'sq' => 'flac',
-    'flac24bit' => 'flac24bit',
-    'hires' || 'hi-res' => 'hires',
-    'vinyl' => 'vinyl',
-    'dts' || 'dtshd' => 'dts',
-    'dolby' => 'dolby',
-    'atmos' => 'atmos',
-    'atmos_plus' => 'atmos_plus',
-    'atmos_pro' => 'atmos_pro',
-    'master' => 'master',
-    _ => '320k',
-  };
+  static String _normalize(String value) =>
+      switch (value.trim().toLowerCase()) {
+        '96k' => '96k',
+        '128k' || 'standard' => '128k',
+        '192k' => '192k',
+        '320k' || 'high' => '320k',
+        'flac' || 'lossless' || 'sq' => 'flac',
+        'flac24bit' => 'flac24bit',
+        'hires' || 'hi-res' => 'hires',
+        'vinyl' => 'vinyl',
+        'dts' || 'dtshd' => 'dts',
+        'dolby' => 'dolby',
+        'atmos' => 'atmos',
+        'atmos_plus' => 'atmos_plus',
+        'atmos_pro' => 'atmos_pro',
+        'master' => 'master',
+        _ => '320k',
+      };
 
-  static String _qualityLabel(String quality) =>
-      qualityDisplayLabel(quality);
+  static String _qualityLabel(String quality) => qualityDisplayLabel(quality);
 }
 
 /// 确保 SAF 下载目录仍可写：授权失效（重装应用/恢复备份/系统回收后
@@ -285,6 +288,9 @@ Future<String?> ensureSafDirectoryAccess(
   WidgetRef ref,
   String directory,
 ) async {
+  // 授权校验与目录选择包含多次 await，期间调用方页面可能已销毁，先取
+  // ProviderContainer，避免 widget 销毁后再触碰 `ref`。
+  final container = ProviderScope.containerOf(context, listen: false);
   if (!AndroidStorage.isTreeUri(directory)) return directory;
   if (await AndroidStorage.hasDirectoryGrant(directory)) return directory;
   if (!context.mounted) return null;
@@ -313,7 +319,7 @@ Future<String?> ensureSafDirectoryAccess(
   final picked = await AndroidStorage.pickDirectory();
   final trimmed = picked?.trim() ?? '';
   if (trimmed.isEmpty) return null;
-  await ref.read(settingsProvider.notifier).setDownloadPath(trimmed);
+  await container.read(settingsProvider.notifier).setDownloadPath(trimmed);
   return trimmed;
 }
 
@@ -328,7 +334,12 @@ Future<void> runBatchDownload(
   required List<Song> songs,
   String? qualityOverride,
 }) async {
-  final settings = ref.read(settingsProvider).valueOrNull;
+  // 批量下载会持续数十秒到数分钟，用户中途离开收藏页 / 歌单页后 widget 已
+  // 销毁，此时再调 `ref.read` 会抛 Bad state: Cannot use 'ref' after the
+  // widget was disposed!，把正在下载的任务误记为失败。因此先抓住
+  // ProviderContainer，整条下载链路都通过它读写 provider。
+  final container = ProviderScope.containerOf(context, listen: false);
+  final settings = container.read(settingsProvider).valueOrNull;
   final initialDirectory = await resolveMusicDownloadDirectory(settings);
   if (!context.mounted) return;
   // 指定音质（通用批量面板已选档位）时跳过选项对话框：直接用已保存的
@@ -355,7 +366,7 @@ Future<void> runBatchDownload(
           writeMetadata: settings?.downloadWriteMetadata ?? true,
         );
   if (!context.mounted || options == null) return;
-  final settingsNotifier = ref.read(settingsProvider.notifier);
+  final settingsNotifier = container.read(settingsProvider.notifier);
   await settingsNotifier.setDownloadPath(options.directory.trim());
   await settingsNotifier.setDownloadQuality(options.quality);
   await settingsNotifier.setDownloadWriteMetadata(options.writeMetadata);
@@ -380,8 +391,8 @@ Future<void> runBatchDownload(
     }
     return;
   }
-  final batchNotifier = ref.read(batchTaskProvider.notifier);
-  final historyNotifier = ref.read(downloadHistoryProvider.notifier);
+  final batchNotifier = container.read(batchTaskProvider.notifier);
+  final historyNotifier = container.read(downloadHistoryProvider.notifier);
   // 批量下载在开始执行时就创建任务（运行中），执行期间可见进度、可暂停 /
   // 提前结束；歌曲数不足 2 首视为单项下载，只写入下载历史。
   final batchTaskId = songs.length >= 2
@@ -409,11 +420,7 @@ Future<void> runBatchDownload(
   // 在 finish 清除取消标记前捕获，供收尾提示区分「提前结束 / 完成」。
   var wasCancelled = false;
   if (batchTaskId != null && context.mounted) {
-    XyNotice.show(
-      context,
-      message: '开始下载 $total 首…',
-      compact: true,
-    );
+    XyNotice.show(context, message: '开始下载 $total 首…', compact: true);
   }
   try {
     final usesSafDirectory = AndroidStorage.isTreeUri(downloadDirectory);
@@ -421,7 +428,7 @@ Future<void> runBatchDownload(
         ? await resolveDownloadStagingDirectory()
         : downloadDirectory;
     await Directory(workDirectory).create(recursive: true);
-    final notifier = ref.read(playerProvider.notifier);
+    final notifier = container.read(playerProvider.notifier);
     while (index < songs.length) {
       // 提前结束：不再开始后续歌曲。
       if (batchTaskId != null && batchNotifier.isCancelled(batchTaskId)) break;
@@ -481,7 +488,8 @@ Future<void> runBatchDownload(
         );
         // 文件名按设置页命名模板渲染（默认「歌手 - 标题」，与旧行为一致）。
         final filenameBase = renderDownloadFilename(
-          settings?.downloadFilenameTemplate ?? kDefaultDownloadFilenameTemplate,
+          settings?.downloadFilenameTemplate ??
+              kDefaultDownloadFilenameTemplate,
           title: song.title,
           artist: song.artist,
           album: song.album,
@@ -540,8 +548,8 @@ Future<void> runBatchDownload(
           }
           if (lyrics.isEmpty) {
             lyrics = await fetchLyricsForDownload(
-              runtime: ref.read(pluginRuntimeProvider),
-              plugins: await ref.read(enabledMusicPluginsProvider.future),
+              runtime: container.read(pluginRuntimeProvider),
+              plugins: await container.read(enabledMusicPluginsProvider.future),
               pluginId: song.pluginId?.trim(),
               pluginData: song.pluginData,
               title: song.title,
