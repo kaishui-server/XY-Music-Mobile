@@ -7,6 +7,7 @@ import 'package:go_router/go_router.dart';
 import '../../src/auth/auth_provider.dart';
 import '../../src/core/settings.dart';
 import '../../src/favorites/favorites_provider.dart';
+import '../../src/home/home_providers.dart';
 import '../../src/music_platform/platform_session.dart';
 import '../../src/navigation/sidebar_controller.dart';
 import '../../src/playlists/playlists_provider.dart';
@@ -773,6 +774,13 @@ class _ProfileView extends ConsumerWidget {
     // 歌单 = 本机歌单列表长度（playlistsProvider）。
     final likedCount = ref.watch(favoritesProvider).length;
     final playlistCount = ref.watch(playlistsProvider).length;
+    // 「听歌时长 / 播放次数」不写死，直接复用首页同一份真实统计：
+    // listenDuration = statsGetListenDurations 的 total（秒），
+    // playCount = statsGetBehaviorStats 的 total_plays（详见 home_providers.dart）。
+    // 统计尚未就绪时为 null，卡片显示「--」，不伪造数字。
+    final stats = ref.watch(homeStatisticsProvider).valueOrNull;
+    final listenSeconds = stats?.listenDuration;
+    final playCount = stats?.playCount;
     // 第三方平台登录行的副标题：汇总已登录的平台（原有逻辑）。
     final loggedInPlatforms = MusicPlatform.values
         .where((platform) => platformAccounts[platform] != null)
@@ -795,6 +803,31 @@ class _ProfileView extends ConsumerWidget {
           likedCount: likedCount,
           playlistCount: playlistCount,
         ),
+        const SizedBox(height: 12),
+        // 两个并列矮卡片：听歌时长 / 播放次数，文案在上、数据在下，均靠左。
+        IntrinsicHeight(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Expanded(
+                child: _ProfileMetricTile(
+                  label: '听歌时长',
+                  value: listenSeconds == null
+                      ? '--'
+                      : _formatListenDuration(listenSeconds),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: _ProfileMetricTile(
+                  label: '播放次数',
+                  value: playCount == null ? '--' : '$playCount 次',
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
         _ProfileCardGroup(
           title: '我的音乐',
           children: [
@@ -937,24 +970,19 @@ class _Avatar extends StatelessWidget {
   }
 }
 
-/// 顶部身份卡：头像与昵称/资料左对齐，下方「喜欢 / 歌单」为两个淡半透明圆角框。
+/// 顶部身份卡：整块圆角卡片（与下方分组卡同底色），内部依次为
+/// 「头像 + 昵称 / 账号 / 邮箱」同一行，以及「喜欢 / 歌单」两个纯文字统计。
 ///
-/// 参考项目源码依据（D:\GITHUB项目\CurrentMusicX）：
-/// - ProfileScreen.kt L292-294：昵称/资料 Column 的内边距 start = 18.dp、top = 8.dp、
-///   end = 18.dp、bottom = 16.dp，行间距 spacedBy(6.dp)；L296-297：昵称 22.sp /
-///   lineHeight 28.sp、SemiBold、maxLines 2。参考项目此处实际为居中
-///   （L292 horizontalAlignment = Alignment.CenterHorizontally、L297
-///   textAlign = TextAlign.Center），本页按需求改为左对齐，仅沿用其内边距与字号取值。
-/// - ProfileScreen.kt L256 + L264-281：头像与昵称同在一张 Card 内，头像 72.dp、
-///   圆环 ringSize = avatarSize + 7.dp、overlap = 70.dp，背景横幅为
-///   ProfileBanner.kt L70-107 的 primary/assist/blue 渐变 + 光晕 + 同心圆环。
-///   本页按需求不使用该横幅底色（头像区与页面同色，无 tint / 渐变 / 纹理），
-///   头像框沿用 XY 原有实现。
-/// - 统计圆角框样式取自 ProfilePageComponents.kt L258-295 的 ProfileStatTile：
-///   RoundedCornerShape(14.dp) + fillThin 半透明底 + 内边距 horizontal 14.dp /
-///   vertical 11.dp、标签 12.sp、数值 15.sp；两框间距取 L249 Row spacedBy(10.dp)。
-///   参考项目上方统计行 L217-236 的 0.5dp 竖分隔线按需求去掉，数值 21.sp /
-///   26.sp 保持不变（L232），数值与标签均居中。
+/// 版式取值依据（参考项目 D:\GITHUB项目\CurrentMusicX 源码）：
+/// - 头像框沿用 XY 原有实现（96dp 白环 3px + 阴影），不改尺寸。
+/// - 昵称位于头像右侧列首行：22sp / 行高 28sp、SemiBold、最多 2 行
+///   （ProfileScreen.kt L296-297），左对齐。
+/// - 账号、邮箱为昵称下方两行次要信息：13sp / 行高 19sp、onSurfaceVariant
+///   （同 ProfileScreen.kt L300-305 资料行字号）。
+/// - 「喜欢 / 歌单」按需求去掉圆角框与底色，改为纯文字排布：数值 21sp /
+///   行高 26sp（ProfileScreen.kt L232）、标签 12sp / 行高 16sp 次要色，均靠左。
+/// - 卡片底色与 [_ProfileCardGroup] 一致：xyTranslucentCardColor 优先，
+///   否则 surfaceContainerHigh；圆角 20，内边距 18 / 18 / 18 / 16。
 class _ProfileIdentityCard extends StatelessWidget {
   const _ProfileIdentityCard({
     required this.user,
@@ -977,153 +1005,218 @@ class _ProfileIdentityCard extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
     final email = user.email.isEmpty ? '未绑定邮箱' : user.email;
     final accountId = user.xymusicId?.trim() ?? '';
-    // 邮箱与账号仍是 XY 原有的资料，只在身份卡内以次要信息呈现。
-    final subtitle = [
-      email,
-      if (accountId.isNotEmpty) '账号 $accountId',
-    ].join(' · ');
-    // 淡半透明底：单层低透明度中性色叠在页面底色上，不放主色。
-    final statFill = scheme.onSurface.withValues(alpha: .05);
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const SizedBox(height: 8),
-          // 头像左对齐；右下角编辑按钮沿用原有实现（right/bottom -2、内边距 8、图标 16）。
-          GestureDetector(
-            onTap: onTapAvatar,
-            child: Stack(
-              clipBehavior: Clip.none,
+    final account = accountId.isEmpty ? '账号未设置' : '账号 $accountId';
+    return Material(
+      color: xyTranslucentCardColor(context) ?? scheme.surfaceContainerHigh,
+      borderRadius: BorderRadius.circular(20),
+      clipBehavior: Clip.antiAlias,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(18, 18, 18, 16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // 头像在左、昵称与账号邮箱在右，同一行。
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                _Avatar(user: user),
-                Positioned(
-                  right: -2,
-                  bottom: -2,
-                  child: Material(
-                    color: scheme.primary,
-                    shape: const CircleBorder(),
-                    child: InkWell(
-                      onTap: onTapAvatar,
-                      customBorder: const CircleBorder(),
-                      child: Padding(
-                        padding: const EdgeInsets.all(8),
-                        child: Icon(
-                          Icons.edit_rounded,
-                          size: 16,
-                          color: scheme.onPrimary,
+                // 右下角编辑按钮沿用原有实现（right/bottom -2、内边距 8、图标 16）。
+                GestureDetector(
+                  onTap: onTapAvatar,
+                  child: Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      _Avatar(user: user),
+                      Positioned(
+                        right: -2,
+                        bottom: -2,
+                        child: Material(
+                          color: scheme.primary,
+                          shape: const CircleBorder(),
+                          child: InkWell(
+                            onTap: onTapAvatar,
+                            customBorder: const CircleBorder(),
+                            child: Padding(
+                              padding: const EdgeInsets.all(8),
+                              child: Icon(
+                                Icons.edit_rounded,
+                                size: 16,
+                                color: scheme.onPrimary,
+                              ),
+                            ),
+                          ),
                         ),
                       ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 16),
+                Expanded(
+                  child: Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          user.nickname.isEmpty ? '未命名用户' : user.nickname,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.left,
+                          style: const TextStyle(
+                            fontSize: 22,
+                            height: 28 / 22,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          account,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.left,
+                          style: TextStyle(
+                            fontSize: 13,
+                            height: 19 / 13,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          email,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.left,
+                          style: TextStyle(
+                            fontSize: 13,
+                            height: 19 / 13,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ),
               ],
             ),
-          ),
-          const SizedBox(height: 16),
-          // 昵称与资料行左对齐，字号/行高/间距沿用参考项目取值。
-          Text(
-            user.nickname.isEmpty ? '未命名用户' : user.nickname,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            textAlign: TextAlign.left,
-            style: const TextStyle(
-              fontSize: 22,
-              height: 28 / 22,
-              fontWeight: FontWeight.w600,
+            const SizedBox(height: 18),
+            // 「喜欢 / 歌单」：纯文字，数值在上、标签在下，背后无框无底色。
+            Row(
+              children: [
+                _ProfileStatText(label: '喜欢', value: '$likedCount'),
+                const SizedBox(width: 40),
+                _ProfileStatText(label: '歌单', value: '$playlistCount'),
+              ],
             ),
-          ),
-          const SizedBox(height: 6),
-          Text(
-            subtitle,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            textAlign: TextAlign.left,
-            style: TextStyle(
-              fontSize: 13,
-              height: 19 / 13,
-              color: scheme.onSurfaceVariant,
-            ),
-          ),
-          const SizedBox(height: 14),
-          Row(
-            children: [
-              Expanded(
-                child: _ProfileStat(
-                  label: '喜欢',
-                  value: '$likedCount',
-                  fill: statFill,
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: _ProfileStat(
-                  label: '歌单',
-                  value: '$playlistCount',
-                  fill: statFill,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 16),
-        ],
+          ],
+        ),
       ),
     );
   }
 }
 
-/// 单个统计圆角框：数值 21sp / 行高 26 SemiBold、标签 12sp / 行高 16 次要色，
-/// 数值与标签均居中；圆角 14、内边距 14/11 取自参考项目 ProfileStatTile。
-class _ProfileStat extends StatelessWidget {
-  const _ProfileStat({
-    required this.label,
-    required this.value,
-    required this.fill,
-  });
+/// 纯文字统计项：数值 21sp / 行高 26 SemiBold，标签 12sp / 行高 16 次要色，
+/// 数值与标签均靠左，不包任何底色或边框。
+class _ProfileStatText extends StatelessWidget {
+  const _ProfileStatText({required this.label, required this.value});
 
   final String label;
   final String value;
 
-  /// 圆角框底色（调用方传入的淡半透明色）。
-  final Color fill;
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          value,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          textAlign: TextAlign.left,
+          style: const TextStyle(
+            fontSize: 21,
+            height: 26 / 21,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        const SizedBox(height: 2),
+        Text(
+          label,
+          textAlign: TextAlign.left,
+          style: TextStyle(
+            fontSize: 12,
+            height: 16 / 12,
+            color: scheme.onSurfaceVariant,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// 矮统计卡：文案在上（副标题样式，13sp / 行高 19，不加粗）、数据在下
+/// （20sp / 行高 26，SemiBold），整体靠左；圆角 16、内边距 14 / 12 / 14 / 14，
+/// 卡片高度明显低于上方身份大卡。
+class _ProfileMetricTile extends StatelessWidget {
+  const _ProfileMetricTile({required this.label, required this.value});
+
+  final String label;
+  final String value;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-      decoration: BoxDecoration(
-        color: fill,
-        borderRadius: BorderRadius.circular(14),
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text(
-            value,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            textAlign: TextAlign.center,
-            style: const TextStyle(
-              fontSize: 21,
-              height: 26 / 21,
-              fontWeight: FontWeight.w600,
+    return Material(
+      color: xyTranslucentCardColor(context) ?? scheme.surfaceContainerHigh,
+      borderRadius: BorderRadius.circular(16),
+      clipBehavior: Clip.antiAlias,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.left,
+              style: TextStyle(
+                fontSize: 13,
+                height: 19 / 13,
+                fontWeight: FontWeight.w400,
+                color: scheme.onSurfaceVariant,
+              ),
             ),
-          ),
-          const SizedBox(height: 2),
-          Text(
-            label,
-            textAlign: TextAlign.center,
-            style: TextStyle(
-              fontSize: 12,
-              height: 16 / 12,
-              color: scheme.onSurfaceVariant,
+            const SizedBox(height: 6),
+            Text(
+              value,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.left,
+              style: const TextStyle(
+                fontSize: 20,
+                height: 26 / 20,
+                fontWeight: FontWeight.w600,
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
+}
+
+/// 听歌时长格式化，口径与首页 `_formatLongDuration`（home_page.dart）完全一致，
+/// 入参为 statsGetListenDurations 返回的秒数。
+String _formatListenDuration(int seconds) {
+  if (seconds <= 0) return '0 分钟';
+  final hours = seconds ~/ 3600;
+  final minutes = (seconds % 3600) ~/ 60;
+  if (hours > 0 && minutes > 0) return '$hours 小时 $minutes 分';
+  if (hours > 0) return '$hours 小时';
+  return '${minutes.clamp(1, 59)} 分钟';
 }
 
 /// 分组卡片：小字分组标题 + 圆角卡片，组内相邻行之间插细分隔线
