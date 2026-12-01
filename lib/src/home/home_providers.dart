@@ -177,6 +177,7 @@ class HomeStatisticsData {
     required this.dailyListenDuration,
     required this.weeklyListenDuration,
     required this.playCount,
+    this.listenDays = 0,
     this.mostPlayed,
     this.mostPlayedCount = 0,
   });
@@ -189,6 +190,10 @@ class HomeStatisticsData {
   final int dailyListenDuration;
   final int weeklyListenDuration;
   final int playCount;
+
+  /// 听歌天数：本地播放记录覆盖的自然日天数，
+  /// 取自 statsGetListenDurations 的 days（daily_stats 中有播放记录的天数）。
+  final int listenDays;
   final Song? mostPlayed;
   final int mostPlayedCount;
 
@@ -239,6 +244,7 @@ final homeStatisticsProvider = FutureProvider<HomeStatisticsData>((ref) async {
     dailyListenDuration: (listen['daily'] as num?)?.toInt() ?? 0,
     weeklyListenDuration: (listen['weekly'] as num?)?.toInt() ?? 0,
     playCount: (behavior['total_plays'] as num?)?.toInt() ?? 0,
+    listenDays: (listen['days'] as num?)?.toInt() ?? 0,
     mostPlayed: mostPlayed,
     mostPlayedCount: (first?['play_count'] as num?)?.toInt() ?? 0,
   );

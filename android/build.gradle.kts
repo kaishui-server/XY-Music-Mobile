@@ -83,6 +83,27 @@ subprojects {
     }
 }
 
+// quickjs_engine 的 pub 缓存 .cxx 构建树里有三个 ACL 损坏目录（历史中断
+// 构建遗留，目录所有者异常且本机无接管特权），AGP 复用同一构建树会在
+// configure/build 阶段反复 AccessDenied。把 CMake 暂存目录改指到项目
+// build/quickjs_cxx，AGP 在新目录按当前配置重新生成构建树，绕开污染目录。
+subprojects {
+    if (name == "quickjs_engine") {
+        fun redirectQuickjsCmakeStaging() {
+            (extensions.findByName("android") as? com.android.build.gradle.BaseExtension)
+                ?.externalNativeBuild
+                ?.cmake
+                ?.buildStagingDirectory =
+                rootProject.layout.buildDirectory.dir("quickjs_cxx").get().asFile
+        }
+        if (project.state.executed) {
+            redirectQuickjsCmakeStaging()
+        } else {
+            afterEvaluate { redirectQuickjsCmakeStaging() }
+        }
+    }
+}
+
 tasks.register<Delete>("clean") {
     delete(rootProject.layout.buildDirectory)
 }

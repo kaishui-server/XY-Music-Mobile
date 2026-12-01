@@ -774,13 +774,13 @@ class _ProfileView extends ConsumerWidget {
     // 歌单 = 本机歌单列表长度（playlistsProvider）。
     final likedCount = ref.watch(favoritesProvider).length;
     final playlistCount = ref.watch(playlistsProvider).length;
-    // 「听歌时长 / 播放次数」不写死，直接复用首页同一份真实统计：
-    // listenDuration = statsGetListenDurations 的 total（秒），
-    // playCount = statsGetBehaviorStats 的 total_plays（详见 home_providers.dart）。
-    // 统计尚未就绪时为 null，卡片显示「--」，不伪造数字。
+    // 「听歌天数 / 听歌时长」不写死，直接复用首页同一份真实统计：
+    // listenDays = statsGetListenDurations 的 days（本地播放记录覆盖的自然日天数），
+    // listenDuration = statsGetListenDurations 的 total（秒）。
+    // 详见 home_providers.dart。统计尚未就绪时为 null，卡片显示「--」，不伪造数字。
     final stats = ref.watch(homeStatisticsProvider).valueOrNull;
     final listenSeconds = stats?.listenDuration;
-    final playCount = stats?.playCount;
+    final listenDays = stats?.listenDays;
     // 第三方平台登录行的副标题：汇总已登录的平台（原有逻辑）。
     final loggedInPlatforms = MusicPlatform.values
         .where((platform) => platformAccounts[platform] != null)
@@ -804,24 +804,24 @@ class _ProfileView extends ConsumerWidget {
           playlistCount: playlistCount,
         ),
         const SizedBox(height: 12),
-        // 两个并列矮卡片：听歌时长 / 播放次数，文案在上、数据在下，均靠左。
+        // 两个并列矮卡片：听歌天数（左）/ 听歌时长（右），文案在上、数据在下。
         IntrinsicHeight(
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Expanded(
                 child: _ProfileMetricTile(
-                  label: '听歌时长',
-                  value: listenSeconds == null
-                      ? '--'
-                      : _formatListenDuration(listenSeconds),
+                  label: '听歌天数',
+                  value: listenDays == null ? '--' : '$listenDays 天',
                 ),
               ),
               const SizedBox(width: 12),
               Expanded(
                 child: _ProfileMetricTile(
-                  label: '播放次数',
-                  value: playCount == null ? '--' : '$playCount 次',
+                  label: '听歌时长',
+                  value: listenSeconds == null
+                      ? '--'
+                      : _formatListenDuration(listenSeconds),
                 ),
               ),
             ],
@@ -1100,11 +1100,25 @@ class _ProfileIdentityCard extends StatelessWidget {
             ),
             const SizedBox(height: 18),
             // 「喜欢 / 歌单」：纯文字，数值在上、标签在下，背后无框无底色。
+            // 两项各占整行一半、各自在所属半区内水平居中（不加图标、不加间隔）。
             Row(
               children: [
-                _ProfileStatText(label: '喜欢', value: '$likedCount'),
-                const SizedBox(width: 40),
-                _ProfileStatText(label: '歌单', value: '$playlistCount'),
+                Expanded(
+                  child: Center(
+                    child: _ProfileStatText(
+                      label: '喜欢',
+                      value: '$likedCount',
+                    ),
+                  ),
+                ),
+                Expanded(
+                  child: Center(
+                    child: _ProfileStatText(
+                      label: '歌单',
+                      value: '$playlistCount',
+                    ),
+                  ),
+                ),
               ],
             ),
           ],
@@ -1115,7 +1129,7 @@ class _ProfileIdentityCard extends StatelessWidget {
 }
 
 /// 纯文字统计项：数值 21sp / 行高 26 SemiBold，标签 12sp / 行高 16 次要色，
-/// 数值与标签均靠左，不包任何底色或边框。
+/// 数值与标签水平居中（外层由 Expanded 各占半行），不包任何底色或边框。
 class _ProfileStatText extends StatelessWidget {
   const _ProfileStatText({required this.label, required this.value});
 
@@ -1126,14 +1140,14 @@ class _ProfileStatText extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+      crossAxisAlignment: CrossAxisAlignment.center,
       mainAxisSize: MainAxisSize.min,
       children: [
         Text(
           value,
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
-          textAlign: TextAlign.left,
+          textAlign: TextAlign.center,
           style: const TextStyle(
             fontSize: 21,
             height: 26 / 21,
@@ -1143,7 +1157,7 @@ class _ProfileStatText extends StatelessWidget {
         const SizedBox(height: 2),
         Text(
           label,
-          textAlign: TextAlign.left,
+          textAlign: TextAlign.center,
           style: TextStyle(
             fontSize: 12,
             height: 16 / 12,

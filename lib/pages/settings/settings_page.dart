@@ -422,6 +422,13 @@ const settingsSearchEntries = <SettingsSearchEntry>[
     keywords: '入队 播放队列 整个列表 仅此歌曲 单曲',
   ),
   SettingsSearchEntry(
+    title: '歌曲过渡',
+    path: ['播放', '歌曲过渡'],
+    route: '/settings/playback',
+    icon: Icons.swap_horiz_rounded,
+    keywords: '过渡 淡入淡出 交叉淡化 无缝 crossfade 智能过渡 曲尾 衔接',
+  ),
+  SettingsSearchEntry(
     title: '搜索并发数',
     path: ['播放', '搜索并发数'],
     route: '/settings/playback',
@@ -1605,6 +1612,67 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             ),
           ),
         ),
+        _tile(
+          context,
+          icon: Icons.swap_horiz_rounded,
+          title: '歌曲过渡',
+          trailing: DropdownButtonHideUnderline(
+            child: DropdownButton<SongTransitionMode>(
+              value: settings?.songTransitionMode ?? SongTransitionMode.off,
+              isDense: true,
+              alignment: AlignmentDirectional.centerEnd,
+              items: SongTransitionMode.values
+                  .map(
+                    (mode) => DropdownMenuItem<SongTransitionMode>(
+                      value: mode,
+                      child: Text(mode.label),
+                    ),
+                  )
+                  .toList(),
+              onChanged: (mode) {
+                if (mode != null) {
+                  unawaited(
+                    ref
+                        .read(settingsProvider.notifier)
+                        .setSongTransitionMode(mode),
+                  );
+                }
+              },
+            ),
+          ),
+        ),
+        if ((settings?.songTransitionMode ?? SongTransitionMode.off).enabled)
+          _tile(
+            context,
+            icon: Icons.timelapse_rounded,
+            title: '过渡时长',
+            trailing: DropdownButtonHideUnderline(
+              child: DropdownButton<int>(
+                value: snapSongTransitionSeconds(
+                  settings?.songTransitionSeconds ??
+                      kSongTransitionDefaultSeconds,
+                ),
+                isDense: true,
+                alignment: AlignmentDirectional.centerEnd,
+                items: [
+                  for (final seconds in kSongTransitionSecondsOptions)
+                    DropdownMenuItem<int>(
+                      value: seconds,
+                      child: Text('$seconds 秒'),
+                    ),
+                ],
+                onChanged: (seconds) {
+                  if (seconds != null) {
+                    unawaited(
+                      ref
+                          .read(settingsProvider.notifier)
+                          .setSongTransitionSeconds(seconds),
+                    );
+                  }
+                },
+              ),
+            ),
+          ),
         _tile(
           context,
           icon: Icons.travel_explore_rounded,

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:go_router/go_router.dart';
 
 /// 设置项 → 子页面的「卡片展开」转场时长：正向 620ms、反向 460ms，
 /// 缓动 FastOutSlowIn（对齐 CurrentMusicX 的 PageContainerTransform：
@@ -28,9 +29,20 @@ class SettingsExpandOriginRegistry {
   static SettingsExpandOrigin? _pending;
   static int _pendingAt = 0;
 
+  /// 登记起点时用户所在的页面（`matchedLocation`）。
+  ///
+  /// go_router 导航时会把**整条匹配链**的 pageBuilder 全部重跑一遍，且父页
+  /// 先于子页构建，两者的 `GoRouterState` 都还能拿到旧的 `uri`——单看页面
+  /// 自己的 state 无法判断"谁是本次导航的落点"。因此在点击时用 Router 当前
+  /// 配置记下来源页，构建时只要 `matchedLocation` 等于来源页，就说明这一页
+  /// 是被顺带重跑的父页。
+  static String? _pendingSource;
+
   /// 快照有效期：点击到路由构建之间正常只有几毫秒，超时即视为陈旧数据，
   /// 避免"点了会弹层的行"留下的快照被后续无关导航误用。
   static const int _ttlMs = 1500;
+
+  static int get _now => DateTime.now().millisecondsSinceEpoch;
 
   /// 记录 [context] 对应渲染对象的屏幕矩形作为展开起点。
   static void capture(BuildContext context, {double radius = 18}) {
@@ -42,7 +54,14 @@ class SettingsExpandOriginRegistry {
       rect: renderObject.localToGlobal(Offset.zero) & size,
       radius: radius,
     );
-    _pendingAt = DateTime.now().millisecondsSinceEpoch;
+    _pendingAt = _now;
+    _pendingSource =
+        GoRouter.maybeOf(context)?.routerDelegate.currentConfiguration.uri.path;
+  }
+
+  static void _clearPending() {
+    _pending = null;
+    _pendingSource = null;
   }
 
   /// 取走快照（消费即清空）；不存在或已陈旧时返回 null。
@@ -53,24 +72,80 @@ class SettingsExpandOriginRegistry {
   /// 避免上一次展开的矩形被无关导航误用。
   static SettingsExpandOrigin? take() {
     final origin = _pending;
-    _pending = null;
+    _clearPending();
     if (origin == null) {
       _active = null;
       return null;
     }
-    final age = DateTime.now().millisecondsSinceEpoch - _pendingAt;
+    final age = _now - _pendingAt;
     if (age < 0 || age > _ttlMs) {
       _active = null;
       return null;
     }
     _active = origin;
+    _activeAt = _now;
     return origin;
   }
 
-  /// 当前生效的展开起点：由 [take] 写入，根页挖洞裁剪读取，
-  /// 覆盖转场从正数归零（详情页完全收尾）时清空。
-  static SettingsExpandOrigin? get active => _active;
+  /// 本次导航进入的页面专用的取起点入口。
+  ///
+  /// 判定规则：页面自己的 `matchedLocation` 只要不等于 [capture] 时记录的
+  /// 来源页，就说明它是这次导航要进入的新页面；等于来源页的则一定是被
+  /// go_router 顺带重跑一遍的父页（账号根页 / 设置根页），只做被覆盖方，
+  /// 既不能消费起点，也不写 [_active]。
+  ///
+  /// 早前按「`state.uri.path == state.matchedLocation`」判断叶子页的做法不可
+  /// 靠：导航构建期间父页与子页拿到的 `uri` 都是旧地址，父页会被误判成落点
+  /// 并把起点取走，真正的子页只能退回全局转场，同时父页已按展开矩形挖洞，
+  /// 两层转场叠加——这正是账号子页动画错乱的原因。
+  static SettingsExpandOrigin? claimForNavigation(GoRouterState state) {
+    final pending = _pending;
+    if (pending == null) return null;
+    final source = _pendingSource;
+    if (source != null && source == state.matchedLocation) return null;
+    final age = _now - _pendingAt;
+    if (age < 0 || age > _ttlMs) {
+      _clearPending();
+      return null;
+    }
+    _clearPending();
+    _active = pending;
+    _activeAt = _now;
+    return pending;
+  }
+
+  /// 落点是普通页时丢弃尚未被消费的起点。
+  ///
+  /// 父页不再抢起点后，若这次导航落在普通页（`/account/cloud-sync/cloud-data`
+  /// 这类），就没有任何页面会消费它，必须当场丢弃，否则 [_ttlMs] 窗口内的
+  /// 下一次无关导航可能误用这次点击的矩形。
+  static void discardPendingForNavigation(GoRouterState state) {
+    if (_pending == null) return;
+    final source = _pendingSource;
+    if (source != null && source == state.matchedLocation) return;
+    _clearPending();
+  }
+
+  /// 当前生效的展开起点：由 [claimForNavigation] / [take] 写入，根页挖洞
+  /// 裁剪读取，覆盖转场从正数归零（详情页完全收尾）时清空。
+  ///
+  /// 带有效期兜底，但只在「当前没有覆盖转场在跑」时生效（[_lastCoverProgress]
+  /// 为 0）：起点被认领后如果根本没有页面去播覆盖转场（落点页的父页不是
+  /// 一级页），陈旧矩形不能让之后每一次无关渲染都按它挖洞。详情页展开
+  /// 停留期间覆盖进度恒为 1，此时绝不能过期，否则收起阶段根页拿不到矩形、
+  /// 文字会透过透明的详情页叠在一起。
+  static SettingsExpandOrigin? get active {
+    final origin = _active;
+    if (origin == null) return null;
+    if (_lastCoverProgress <= 0 && _now - _activeAt > _ttlMs) {
+      _active = null;
+      return null;
+    }
+    return origin;
+  }
+
   static SettingsExpandOrigin? _active;
+  static int _activeAt = 0;
 
   /// 根页上一帧上报的覆盖进度（见 [updateCoverProgress]）。
   static double _lastCoverProgress = 0;

@@ -150,8 +150,8 @@ class XyAndroidEqualizer {
     if (platform == null || !_sourceLoaded) return;
     if (_nativeBandFreqs != null) return;
     try {
-      final response = await platform
-          .androidEqualizerGetParameters(AndroidEqualizerGetParametersRequest());
+      final response = await platform.androidEqualizerGetParameters(
+          AndroidEqualizerGetParametersRequest());
       final freqs = [
         for (final band in response.parameters.bands) band.centerFrequency,
       ];
@@ -190,8 +190,8 @@ class XyAndroidEqualizer {
     final platform = _platform;
     if (platform == null || !_sourceLoaded) return null;
     try {
-      final response = await platform
-          .androidEqualizerGetParameters(AndroidEqualizerGetParametersRequest());
+      final response = await platform.androidEqualizerGetParameters(
+          AndroidEqualizerGetParametersRequest());
       final message = response.parameters;
       return XyEqualizerInfo(
         minDecibels: message.minDecibels,
@@ -332,7 +332,8 @@ class XyAndroidLoudnessEnhancer {
   }
 
   /// 应用整体增益（dB）。未就绪时缓存，load 后自动重放。
-  Future<void> apply({required bool enabled, required double targetGain}) async {
+  Future<void> apply(
+      {required bool enabled, required double targetGain}) async {
     _enabled = enabled;
     _targetGain = targetGain;
     await _reapply();
@@ -420,7 +421,11 @@ class _JustAudioBackgroundPlugin extends JustAudioPlatform {
     Map<String, dynamic>? androidBrowsableRootExtras,
   }) async {
     _platform = JustAudioPlatform.instance;
-    JustAudioPlatform.instance = _JustAudioBackgroundPlugin();
+    // XY Music 本地补丁：保留包装器引用，供辅助播放器补丁 API
+    // （[xyPromoteAuxiliaryToMain] / [xyHasAuxiliaryPlayer]）访问。
+    final plugin = _JustAudioBackgroundPlugin();
+    _backgroundPlugin = plugin;
+    JustAudioPlatform.instance = plugin;
     _audioHandler = await AudioService.init(
       builder: () => SwitchAudioHandler(BaseAudioHandler()),
       config: AudioServiceConfig(
@@ -446,27 +451,58 @@ class _JustAudioBackgroundPlugin extends JustAudioPlatform {
     );
   }
 
+  /// 主播放器槽（同一时刻最多 1 个）。
   _JustAudioPlayer? _player;
   String? _playerId;
+
+  /// XY Music 本地补丁：辅助播放器槽（同一时刻最多 1 个）。
+  ///
+  /// 曲终交叉淡变要求第二个原生 player 与主播放器同时出声。辅助实例拥有
+  /// **独立的 [_PlayerAudioHandler] 与独立事件流**，不挂到
+  /// `_audioHandler.inner`、不广播 playbackState/queue/mediaItem、也不向
+  /// 媒体会话推 customEvent——它只是宿主私有的「待升格主播放器」，其事件
+  /// 仅由宿主自己创建的 AudioPlayer 对象消费。超过「1 主 + 1 辅」上限仍
+  /// 抛错，作为实例泄漏的兜底。
+  _JustAudioPlayer? _auxPlayer;
+  String? _auxPlayerId;
 
   _JustAudioBackgroundPlugin();
 
   @override
   Future<AudioPlayerPlatform> init(InitRequest request) async {
-    if (_playerId != null) {
+    // 主槽空闲：常规创建（含内存治理 dispose 后的重建）。
+    if (_playerId == null) {
+      final player = _JustAudioPlayer(initRequest: request);
+      _playerId = request.id;
+      _player = player;
+      return player;
+    }
+    // 主槽已占用：允许再补一个辅助实例，超出上限仍抛错（泄漏兜底）。
+    if (_auxPlayerId != null) {
       throw PlatformException(
         code: "error",
-        message: "just_audio_background supports only a single player instance",
+        message: "just_audio_background supports at most one primary and one "
+            "auxiliary player instance",
       );
     }
-    _playerId = request.id;
-    _player ??= _JustAudioPlayer(initRequest: request);
-    return _player!;
+    final aux = _JustAudioPlayer(initRequest: request, auxiliary: true);
+    _auxPlayerId = request.id;
+    _auxPlayer = aux;
+    return aux;
   }
 
   @override
   Future<DisposePlayerResponse> disposePlayer(
       DisposePlayerRequest request) async {
+    // 辅助槽：交叉过渡结束、空闲超时或异常路径释放时走到这里，清空槽位
+    // 并释放其原生 player（释放后宿主可重新创建，槽位不会残留）。
+    if (request.id == _auxPlayerId) {
+      _auxPlayerId = null;
+      final aux = _auxPlayer;
+      _auxPlayer = null;
+      await aux?.release();
+      return DisposePlayerResponse();
+    }
     if (request.id == _playerId) {
       _playerId = null;
       final player = _player;
@@ -480,11 +516,95 @@ class _JustAudioBackgroundPlugin extends JustAudioPlatform {
   Future<DisposeAllPlayersResponse> disposeAllPlayers(
       DisposeAllPlayersRequest request) async {
     final player = _player;
+    final aux = _auxPlayer;
     _player = null;
+    _playerId = null;
+    _auxPlayer = null;
+    _auxPlayerId = null;
+    await aux?.release();
     await player?.release();
     return DisposeAllPlayersResponse();
   }
+
+  /// XY Music 本地补丁：把辅助实例热切换为「主播放器」。
+  ///
+  /// 只做槽位对调与 inner 顶替，**不重新 init、不重新 load**：复用辅助
+  /// 实例已解码的原生 player 与播放位置，切换瞬间无音频断裂（旧主此刻已
+  /// 被宿主淡到 0 音量，听感上无缝）。升格后宿主会重新安装媒体会话桥接
+  /// （见 [xyCurrentPlayerHandler]），通知栏/锁屏状态由新主继续广播。
+  ///
+  /// 旧主不在本方法里释放：它落入辅助槽，由宿主在切换完成后 dispose
+  /// （宿主持有的旧 AudioPlayer 对象仍带旧 id，disposePlayer 命中辅助槽）。
+  bool promoteAuxiliaryToPrimary() {
+    final aux = _auxPlayer;
+    final auxId = _auxPlayerId;
+    final main = _player;
+    final mainId = _playerId;
+    if (aux == null || auxId == null || main == null || mainId == null) {
+      return false;
+    }
+    _player = aux;
+    _playerId = auxId;
+    _auxPlayer = main;
+    _auxPlayerId = mainId;
+    aux._becomePrimary();
+    _xyCurrentPlayerHandler = aux._handler;
+    _audioHandler.inner = aux._handler;
+    return true;
+  }
+
+  /// XY Music 本地补丁：辅助槽当前是否被占用。
+  bool get hasAuxiliaryPlayer => _auxPlayerId != null;
+
+  /// XY Music 本地补丁：强制回收辅助槽（泄漏自愈兜底）。
+  ///
+  /// 宿主的辅助释放是「先 stop 再 dispose」，两步都可能超时（原生请求挂起、
+  /// handler 锁被在途 load 占住）。一旦超时，宿主侧的引用已被清空，插件槽位
+  /// 却可能仍记着旧 id：此后每次建辅助实例都会撞「槽被占但无对应对象」，双实
+  /// 例过渡永久失效。
+  ///
+  /// 这里同步清空槽位引用（槽位立刻可用），再异步拆除实例本体；拆除失败也不
+  /// 影响槽位可用性——顶多多留一个待回收的原生 player，由下一次释放路径收拾。
+  bool forceReleaseAuxiliary() {
+    final aux = _auxPlayer;
+    final hadSlot = _auxPlayerId != null;
+    _auxPlayer = null;
+    _auxPlayerId = null;
+    if (aux != null) {
+      unawaited(() async {
+        try {
+          await aux.release().timeout(const Duration(seconds: 5));
+        } catch (_) {
+          // 拆除超时/异常：槽位已清空，实例交由系统回收，不阻塞宿主重建。
+        }
+      }());
+    }
+    return hadSlot;
+  }
 }
+
+/// XY Music 本地补丁：平台包装器实例（用于暴露辅助播放器的补丁 API）。
+_JustAudioBackgroundPlugin? _backgroundPlugin;
+
+/// XY Music 本地补丁：把辅助播放器升格为主播放器（槽位对调 + inner 顶替）。
+///
+/// 返回 false 表示当前不存在可升格的辅助实例（或插件未初始化），调用方应
+/// 回退到常规单实例切歌路径。
+bool xyPromoteAuxiliaryToMain() {
+  final plugin = _backgroundPlugin;
+  if (plugin == null) return false;
+  return plugin.promoteAuxiliaryToPrimary();
+}
+
+/// XY Music 本地补丁：插件当前是否已占用辅助播放器槽位。
+bool get xyHasAuxiliaryPlayer => _backgroundPlugin?.hasAuxiliaryPlayer ?? false;
+
+/// XY Music 本地补丁：强制回收插件侧辅助槽（泄漏自愈）。
+///
+/// 返回 true 表示确实清掉了一个残留槽位。宿主在「槽被占但本端没有辅助对象」
+/// 或「释放后槽位仍被占」时调用，避免双实例过渡被一次残留永久废掉。
+bool xyForceReleaseAuxiliaryPlayer() =>
+    _backgroundPlugin?.forceReleaseAuxiliary() ?? false;
 
 final _PlayerAudioHandler _playerAudioHandler = _PlayerAudioHandler();
 
@@ -495,26 +615,50 @@ class _JustAudioPlayer extends AudioPlayerPlatform {
   final playerDataController =
       StreamController<PlayerDataMessage>.broadcast(sync: true);
 
-  _JustAudioPlayer({required this.initRequest}) : super(initRequest.id) {
-    eventController.onCancel = _playerAudioHandler.cancelStreamSubscriptions;
-    // 记录当前活跃的平台 handler，供宿主桥接在重建后重新包裹（见
-    // [xyCurrentPlayerHandler]）。
-    _xyCurrentPlayerHandler = _playerAudioHandler;
-    _playerAudioHandler._initPlayer(initRequest);
-    // XY Music 本地补丁：重建播放器实例时保留宿主已安装的媒体会话
-    // 桥接（_MediaSessionBridge 套在 _playerAudioHandler 外层）。若此时
-    // 无条件把 inner 换回裸 handler，通知栏切歌/收藏/播放模式按钮会
-    // 静默失效，直到宿主下次点播兜底重装。仅当 inner 仍是初始占位
-    // BaseAudioHandler 或裸 _PlayerAudioHandler 时才执行常规挂载。
-    final currentInner = _audioHandler.inner;
-    if (identical(currentInner, _playerAudioHandler) ||
-        currentInner.runtimeType == BaseAudioHandler) {
-      _audioHandler.inner = _playerAudioHandler;
+  /// XY Music 本地补丁：本实例是否为「辅助播放器」。
+  ///
+  /// 辅助实例拥有独立的 [_PlayerAudioHandler]（[_handler]），事件只送进
+  /// 自己的 [eventController]（供宿主私有的 AudioPlayer 对象消费），不参与
+  /// 全局媒体会话：不设 `_audioHandler.inner`、不广播
+  /// playbackState/queue/mediaItem、不向媒体会话推 customEvent，也不绑定
+  /// 均衡器/响度门面（门面只跟随主实例，避免辅助实例的原生效果器把主实例
+  /// 已绑定的效果器顶掉）。辅助实例被升格为主实例时由
+  /// [_becomePrimary] 接管门面与 inner。
+  final bool auxiliary;
+
+  /// 本实例独占的平台 handler（主、辅各一份，互不共享状态）。
+  late final _PlayerAudioHandler _handler;
+
+  _JustAudioPlayer({required this.initRequest, this.auxiliary = false})
+      : super(initRequest.id) {
+    _handler =
+        auxiliary ? _PlayerAudioHandler(auxiliary: true) : _playerAudioHandler;
+    eventController.onCancel = _handler.cancelStreamSubscriptions;
+    if (auxiliary) {
+      // 辅助实例：只拉起自己的原生 player 与事件流，不进媒体会话。
+      _handler._initPlayer(initRequest);
+    } else {
+      // 记录当前活跃的平台 handler，供宿主桥接在重建后重新包裹（见
+      // [xyCurrentPlayerHandler]）。
+      _xyCurrentPlayerHandler = _handler;
+      _handler._initPlayer(initRequest);
+      // XY Music 本地补丁：重建播放器实例时保留宿主已安装的媒体会话
+      // 桥接（_MediaSessionBridge 套在 _playerAudioHandler 外层）。若此时
+      // 无条件把 inner 换回裸 handler，通知栏切歌/收藏/播放模式按钮会
+      // 静默失效，直到宿主下次点播兜底重装。仅当 inner 仍是初始占位
+      // BaseAudioHandler 或裸 _PlayerAudioHandler 时才执行常规挂载。
+      final currentInner = _audioHandler.inner;
+      if (identical(currentInner, _handler) ||
+          currentInner.runtimeType == BaseAudioHandler) {
+        _audioHandler.inner = _handler;
+      }
     }
-    _audioHandler.customEvent
-        .whereType<PlaybackEventMessage>()
-        .listen(eventController.add);
-    _audioHandler.customEvent
+    // 主实例沿用媒体会话的 customEvent（含宿主桥接转发），辅助实例只听
+    // 自己 handler 的 customEvent，绝不给媒体会话添乱。
+    final Stream<dynamic> eventSource =
+        auxiliary ? _handler.customEvent : _audioHandler.customEvent;
+    eventSource.whereType<PlaybackEventMessage>().listen(eventController.add);
+    eventSource
         .whereType<_PlayingEvent>()
         .map((event) => event.playing)
         .distinct()
@@ -523,10 +667,25 @@ class _JustAudioPlayer extends AudioPlayerPlatform {
     });
   }
 
-  PlaybackState get playbackState => _audioHandler.playbackState.nvalue!;
+  /// XY Music 本地补丁：辅助实例升格为主实例时的接管动作。
+  ///
+  /// 只接管「全局唯一」的那些东西：均衡器/响度门面绑定（并按缓存重放当前
+  /// 开关与增益）与媒体会话 inner（由 [_JustAudioBackgroundPlugin]
+  /// 的 promoteAuxiliaryToPrimary 完成）。事件流与 handler 全程不变，因此
+  /// 宿主持有的 AudioPlayer 对象可用性不受影响。
+  void _becomePrimary() {
+    final platform = _handler._playerCompleter.value;
+    if (platform == null) return;
+    xyAndroidEqualizer._bind(platform);
+    xyLoudnessEnhancer._bind(platform);
+    unawaited(xyAndroidEqualizer._onSourceLoaded());
+    unawaited(xyLoudnessEnhancer._onSourceLoaded());
+  }
+
+  PlaybackState get playbackState => _handler.playbackState.nvalue!;
 
   Future<void> release() async {
-    await _audioHandler.stop();
+    await _handler.stop();
   }
 
   @override
@@ -539,10 +698,10 @@ class _JustAudioPlayer extends AudioPlayerPlatform {
 
   @override
   Future<LoadResponse> load(LoadRequest request) =>
-      _playerAudioHandler.customLoad(request);
+      _handler.customLoad(request);
 
   // XY Music 本地补丁（分层隔离）：引擎内部的 play/pause 必须直连裸
-  // handler [_playerAudioHandler]，绝不能穿过媒体会话桥接
+  // handler [_handler]，绝不能穿过媒体会话桥接
   // （宿主安装的 _MediaSessionBridge）。桥接的 play()/pause() 会回调宿主
   // 的恢复链路，而宿主恢复链路最终又会调 AudioPlayer.play() 回到这里，
   // 形成「引擎调用 → 桥接 → 宿主 → 引擎调用」的无限重入，软件内点播放
@@ -550,42 +709,42 @@ class _JustAudioPlayer extends AudioPlayerPlatform {
   // 按键（通知栏/锁屏/耳机/车机）才经过桥接。
   @override
   Future<PlayResponse> play(PlayRequest request) async {
-    await _playerAudioHandler.play();
+    await _handler.play();
     return PlayResponse();
   }
 
   @override
   Future<PauseResponse> pause(PauseRequest request) async {
-    await _playerAudioHandler.pause();
+    await _handler.pause();
     return PauseResponse();
   }
 
   @override
   Future<SetVolumeResponse> setVolume(SetVolumeRequest request) =>
-      _playerAudioHandler.customSetVolume(request);
+      _handler.customSetVolume(request);
 
   @override
   Future<SetSpeedResponse> setSpeed(SetSpeedRequest request) async {
-    await _playerAudioHandler.setSpeed(request.speed);
+    await _handler.setSpeed(request.speed);
     return SetSpeedResponse();
   }
 
   @override
   Future<SetPitchResponse> setPitch(SetPitchRequest request) async {
-    await _playerAudioHandler.customSetPitch(request);
+    await _handler.customSetPitch(request);
     return SetPitchResponse();
   }
 
   @override
   Future<SetSkipSilenceResponse> setSkipSilence(
       SetSkipSilenceRequest request) async {
-    await _playerAudioHandler.customSetSkipSilence(request);
+    await _handler.customSetSkipSilence(request);
     return SetSkipSilenceResponse();
   }
 
   @override
   Future<SetLoopModeResponse> setLoopMode(SetLoopModeRequest request) async {
-    await _audioHandler
+    await _handler
         .setRepeatMode(AudioServiceRepeatMode.values[request.loopMode.index]);
     return SetLoopModeResponse();
   }
@@ -593,7 +752,7 @@ class _JustAudioPlayer extends AudioPlayerPlatform {
   @override
   Future<SetShuffleModeResponse> setShuffleMode(
       SetShuffleModeRequest request) async {
-    await _audioHandler.setShuffleMode(
+    await _handler.setShuffleMode(
         AudioServiceShuffleMode.values[request.shuffleMode.index]);
     return SetShuffleModeResponse();
   }
@@ -601,96 +760,105 @@ class _JustAudioPlayer extends AudioPlayerPlatform {
   @override
   Future<SetShuffleOrderResponse> setShuffleOrder(
           SetShuffleOrderRequest request) =>
-      _playerAudioHandler.customSetShuffleOrder(request);
+      _handler.customSetShuffleOrder(request);
 
   @override
   Future<SetWebCrossOriginResponse> setWebCrossOrigin(
       SetWebCrossOriginRequest request) async {
-    _playerAudioHandler.customSetWebCrossOrigin(request);
+    _handler.customSetWebCrossOrigin(request);
     return SetWebCrossOriginResponse();
   }
 
   @override
   Future<SetWebSinkIdResponse> setWebSinkId(SetWebSinkIdRequest request) {
-    _playerAudioHandler.customSetWebSinkId(request);
+    _handler.customSetWebSinkId(request);
     throw SetWebSinkIdResponse();
   }
 
   @override
   Future<SeekResponse> seek(SeekRequest request) =>
-      _playerAudioHandler.customPlayerSeek(request);
+      _handler.customPlayerSeek(request);
 
   @override
   Future<ConcatenatingInsertAllResponse> concatenatingInsertAll(
           ConcatenatingInsertAllRequest request) =>
-      _playerAudioHandler.customConcatenatingInsertAll(request);
+      _handler.customConcatenatingInsertAll(request);
 
   @override
   Future<ConcatenatingRemoveRangeResponse> concatenatingRemoveRange(
           ConcatenatingRemoveRangeRequest request) =>
-      _playerAudioHandler.customConcatenatingRemoveRange(request);
+      _handler.customConcatenatingRemoveRange(request);
 
   @override
   Future<ConcatenatingMoveResponse> concatenatingMove(
           ConcatenatingMoveRequest request) =>
-      _playerAudioHandler.customConcatenatingMove(request);
+      _handler.customConcatenatingMove(request);
 
   @override
   Future<SetAndroidAudioAttributesResponse> setAndroidAudioAttributes(
           SetAndroidAudioAttributesRequest request) =>
-      _playerAudioHandler.customSetAndroidAudioAttributes(request);
+      _handler.customSetAndroidAudioAttributes(request);
 
   @override
   Future<SetAutomaticallyWaitsToMinimizeStallingResponse>
       setAutomaticallyWaitsToMinimizeStalling(
               SetAutomaticallyWaitsToMinimizeStallingRequest request) =>
-          _playerAudioHandler
-              .customSetAutomaticallyWaitsToMinimizeStalling(request);
+          _handler.customSetAutomaticallyWaitsToMinimizeStalling(request);
 
   @override
   Future<AndroidEqualizerBandSetGainResponse> androidEqualizerBandSetGain(
           AndroidEqualizerBandSetGainRequest request) =>
-      _playerAudioHandler.customAndroidEqualizerBandSetGain(request);
+      _handler.customAndroidEqualizerBandSetGain(request);
 
   @override
   Future<AndroidEqualizerGetParametersResponse> androidEqualizerGetParameters(
           AndroidEqualizerGetParametersRequest request) =>
-      _playerAudioHandler.customAndroidEqualizerGetParameters(request);
+      _handler.customAndroidEqualizerGetParameters(request);
 
   @override
   Future<AndroidLoudnessEnhancerSetTargetGainResponse>
       androidLoudnessEnhancerSetTargetGain(
               AndroidLoudnessEnhancerSetTargetGainRequest request) =>
-          _playerAudioHandler
-              .customAndroidLoudnessEnhancerSetTargetGain(request);
+          _handler.customAndroidLoudnessEnhancerSetTargetGain(request);
 
   @override
   Future<AudioEffectSetEnabledResponse> audioEffectSetEnabled(
           AudioEffectSetEnabledRequest request) =>
-      _playerAudioHandler.customAudioEffectSetEnabled(request);
+      _handler.customAudioEffectSetEnabled(request);
 
   @override
   Future<SetAllowsExternalPlaybackResponse> setAllowsExternalPlayback(
           SetAllowsExternalPlaybackRequest request) =>
-      _playerAudioHandler.customSetAllowsExternalPlayback(request);
+      _handler.customSetAllowsExternalPlayback(request);
 
   @override
   Future<SetCanUseNetworkResourcesForLiveStreamingWhilePausedResponse>
       setCanUseNetworkResourcesForLiveStreamingWhilePaused(
               SetCanUseNetworkResourcesForLiveStreamingWhilePausedRequest
                   request) =>
-          _playerAudioHandler
-              .customSetCanUseNetworkResourcesForLiveStreamingWhilePaused(
-                  request);
+          _handler.customSetCanUseNetworkResourcesForLiveStreamingWhilePaused(
+              request);
 
   @override
   Future<SetPreferredPeakBitRateResponse> setPreferredPeakBitRate(
           SetPreferredPeakBitRateRequest request) =>
-      _playerAudioHandler.customSetPreferredPeakBitRate(request);
+      _handler.customSetPreferredPeakBitRate(request);
 }
 
 class _PlayerAudioHandler extends BaseAudioHandler
     with QueueHandler, SeekHandler {
+  _PlayerAudioHandler({this.auxiliary = false});
+
+  /// XY Music 本地补丁：本 handler 是否属于辅助播放器实例。
+  ///
+  /// 辅助 handler 不绑定均衡器/响度门面，也不在 load 后触发门面重放——
+  /// 否则辅助实例一 load 就会把门面绑到自己的原生 player 上，主实例正在
+  /// 生效的音效被顶掉（门面只跟随主实例）。
+  final bool auxiliary;
+
+  /// 当前原生播放器（尚未初始化或已释放时为 null）。
+  AudioPlayerPlatform? get platformOrNull => _playerCompleter.value;
+
   final _lock = Lock();
   var _playerCompleter = _ValueCompleter<AudioPlayerPlatform>();
   PlaybackEventMessage _justAudioEvent = PlaybackEventMessage(
@@ -813,8 +981,12 @@ class _PlayerAudioHandler extends BaseAudioHandler
           useLazyPreparation: initRequest.useLazyPreparation,
         );
         final player = await _platform.init(realInit);
-        xyAndroidEqualizer._bind(player);
-        xyLoudnessEnhancer._bind(player);
+        // XY Music 本地补丁：门面只跟随主实例。辅助实例绑上去会把门面从
+        // 主实例的原生 player 上摘走，主实例正在生效的音效随之失效。
+        if (!auxiliary) {
+          xyAndroidEqualizer._bind(player);
+          xyLoudnessEnhancer._bind(player);
+        }
         _playerCompleter.complete(player);
         final playbackEventMessageStream = player.playbackEventMessageStream;
         _trackInfoSubscription = playbackEventMessageStream
@@ -884,9 +1056,12 @@ class _PlayerAudioHandler extends BaseAudioHandler
     ));
     // XY Music 本地补丁：load 完成（audio session attach、原生均衡器就绪）
     // 后重放门面缓存的开关与增益——audio session 变化会重建原生均衡器
-    // 并把增益复位为 0。异步执行不阻塞 load 返回。
-    unawaited(xyAndroidEqualizer._onSourceLoaded());
-    unawaited(xyLoudnessEnhancer._onSourceLoaded());
+    // 并把增益复位为 0。异步执行不阻塞 load 返回。辅助实例不参与（门面只
+    // 跟随主实例）。
+    if (!auxiliary) {
+      unawaited(xyAndroidEqualizer._onSourceLoaded());
+      unawaited(xyLoudnessEnhancer._onSourceLoaded());
+    }
     return LoadResponse(duration: response.duration);
   }
 

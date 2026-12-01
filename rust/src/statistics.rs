@@ -2748,6 +2748,8 @@ pub struct ListenDurations {
     pub weekly: i64,
     /// 累计听歌时长（秒）
     pub total: i64,
+    /// 听歌天数：本地播放记录覆盖的自然日天数（daily_stats 中有播放记录的天数）
+    pub days: i64,
 }
 
 /// 获取三个周期的听歌时长（日/周/总），用于排行榜分周期上报
@@ -2781,10 +2783,21 @@ pub fn get_listen_durations(conn: &rusqlite::Connection) -> Result<ListenDuratio
         )
         .unwrap_or(0);
 
+    // 听歌天数：daily_stats 中有播放记录（次数或时长不为 0）的自然日天数
+    let listen_days: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM daily_stats
+             WHERE play_count > 0 OR play_time_ms > 0",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+
     Ok(ListenDurations {
         daily: daily_ms / 1000,
         weekly: weekly_ms / 1000,
         total: total_ms / 1000,
+        days: listen_days,
     })
 }
 
@@ -2937,5 +2950,33 @@ mod playback_count_tests {
             )
             .expect("read aggregate count");
         assert_eq!(total_plays, 1);
+    }
+
+    #[test]
+    fn listen_durations_counts_days_with_play_records() {
+        let conn = rusqlite::Connection::open_in_memory().expect("open in-memory database");
+        crate::database::schema::ensure_base_schema(&conn).expect("create base schema");
+        conn.execute(
+            "INSERT INTO daily_stats (date, play_count, play_time_ms)
+             VALUES ('2026-11-20', 3, 180000)",
+            [],
+        )
+        .expect("insert played day");
+        conn.execute(
+            "INSERT INTO daily_stats (date, play_count, play_time_ms)
+             VALUES ('2026-11-21', 0, 0)",
+            [],
+        )
+        .expect("insert empty day");
+        conn.execute(
+            "INSERT INTO daily_stats (date, play_count, play_time_ms)
+             VALUES ('2026-11-22', 1, 60000)",
+            [],
+        )
+        .expect("insert played day");
+
+        let durations = get_listen_durations(&conn).expect("read listen durations");
+        // 只有真正有播放记录的两天计入听歌天数，空记录日不计。
+        assert_eq!(durations.days, 2);
     }
 }

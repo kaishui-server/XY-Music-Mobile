@@ -38,6 +38,7 @@ import '../rust/api.dart';
 import '../rust/api/decode_audio.dart' as decode_audio;
 import '../rust/music/types.dart';
 import '../widgets/cover_image.dart';
+import 'clock_volume_writer.dart';
 import 'downloaded_song_store.dart';
 import 'desktop_lyrics.dart';
 import 'bluetooth_lyrics.dart';
@@ -48,6 +49,8 @@ import 'cloud_proxy.dart';
 import 'lx_lyrics_builder.dart';
 import 'playback_chain_log.dart';
 import 'player_ui_activity.dart';
+import 'song_transition.dart';
+import 'song_transition_engine.dart';
 import 'video_playback_session.dart';
 
 // playbackChainLog 已抽至独立文件 playback_chain_log.dart（cloud_proxy
@@ -1572,11 +1575,10 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
   /// 只需要 play()。音量与 DSP 接管按 [_startPlayback] 同样的口径处理。
   Future<void> _resumeEngineDirectly(String itemPath) async {
     final requestId = _playRequestId;
-    // 起播前无条件校正时钟音量：DSP 接管期间时钟被置 0，恢复时必须先按
-    // 真实音量出声（接管路径随后再静音）。
-    try {
-      await _player.setVolume(_ref.read(volumeProvider));
-    } catch (_) {}
+    // 起播前校正时钟音量：DSP 接管期间时钟被置 0，恢复时必须先按
+    // 真实音量出声（接管路径随后再静音）。与 [_startPlayback] 同口径，
+    // 见 [_restoreClockVolumeBeforeStart]。
+    await _restoreClockVolumeBeforeStart(itemPath);
     if (_dspWanted(itemPath)) {
       if (_dspPipelineActive &&
           _dspPipelinePath == itemPath &&
@@ -2020,7 +2022,11 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       return;
     }
     if (!_videoMediaBridgeActive) {
-      await _player.setVolume(clamped);
+      // 走串行通道并乘过渡增益：
+      // - 乘增益，音量键/滑杆在淡化途中不会把淡出/淡入直接抹平；
+      // - 走通道，用户调音量与淡化帧不会乱序落地（旧帧反超新值会把引擎
+      //   留在静音，而变量看着一切正常）。
+      await _clockVolumeWriter.write(clamped * _transitionEngine.gain);
     }
   }
 
@@ -2129,7 +2135,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
           !state.isPlaying) {
         playbackChainLog(
           '[DSP] 延迟接管到期待办失效: 切歌=${pending.requestId != _playRequestId || state.current?.path != pending.itemPath}, '
-          '已激活=${_dspPipelineActive}, 未播放=${!state.isPlaying}',
+          '已激活=$_dspPipelineActive, 未播放=${!state.isPlaying}',
         );
         return;
       }
@@ -2169,7 +2175,13 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     if (requestId != _playRequestId) return;
     try {
       // 静音时钟：真实音量转由 DSP 管线应用（setUsbExclusiveVolume）。
-      await _player.setVolume(ok ? 0 : _ref.read(volumeProvider));
+      // 接管失败则保持原生输出，按「当前时钟音量」补写（含过渡增益与串行
+      // 通道，避免与淡化帧乱序落地）。
+      if (ok) {
+        await _clockVolumeWriter.write(0.0);
+      } else {
+        await _writeClockVolume();
+      }
     } catch (_) {}
   }
 
@@ -2222,7 +2234,9 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       for (var i = 1; i <= steps; i++) {
         final t = i / steps;
         await setUsbExclusiveVolume(volume: target * t);
-        await _player.setVolume(target * (1 - t));
+        // 走串行通道：与淡化帧共用一条下发队列，避免陈旧帧反超把时钟
+        // 留在非 0 音量（与管线同时出声）或留在 0（真·静音）。
+        await _clockVolumeWriter.write(target * (1 - t));
         if (i < steps) {
           await Future<void>.delayed(const Duration(milliseconds: 20));
         }
@@ -2232,7 +2246,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
         await setUsbExclusiveVolume(volume: target);
       } catch (_) {}
       try {
-        await _player.setVolume(0);
+        await _clockVolumeWriter.write(0.0);
       } catch (_) {}
     }
   }
@@ -2670,10 +2684,9 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       isPlaying: true,
     );
     if (!ok) {
-      // 重建失败：解除静音时钟，回退原生输出。
-      try {
-        await _player.setVolume(_ref.read(volumeProvider));
-      } catch (_) {}
+      // 重建失败：解除静音时钟，回退原生输出。按当前时钟音量补写（含过渡
+      // 增益、走串行通道），否则接管期间被置 0 的时钟会一直静音。
+      await _writeClockVolume();
     }
   }
 
@@ -2812,6 +2825,9 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     if (_rebuildingPlayer) return;
     _rebuildingPlayer = true;
     try {
+      // 主播放器实例即将换新：在途交叉过渡/预载必须先行释放——预载的音源
+      // 与队列下标绑定在这次重建之前的上下文中，留着只会成为孤儿实例。
+      _cancelAuxCrossfade('主播放器重建');
       _posSub?.cancel();
       _posSub = null;
       _durSub?.cancel();
@@ -2840,11 +2856,20 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       _playbackSinceRebuild = Duration.zero;
       // 【P1-1】实例已换新，加载次数归零重新计数。
       _loadAttemptsSinceRebuild = 0;
+      // 新实例的引擎音量回到默认值：作废「已落地音量」记录，后续对账才会
+      // 真正补写，不会被旧实例的记录骗成「已经一致」。
+      _clockVolumeWriter.invalidate();
       // 音源已随旧播放器销毁：必须使「音源已就绪」标记失效。否则回前台
       // 点播放时 toggle 误判就绪走直接 play 分支，打在空播放器上——
       // 无声、进度不走、状态却显示播放中。置空后 toggle 改走 _playAt
       // 完整重载并按当前进度续播。
       _preparedSourceRequestId = null;
+      // 新实例的引擎音量回到默认值：作废落地记录并按当前时钟音量补写一次，
+      // 避免后续对账被旧记录骗成「已经一致」而让引擎停在错误响度上。
+      _clockVolumeWriter.invalidate();
+      try {
+        await _writeClockVolume();
+      } catch (_) {}
     } finally {
       _rebuildingPlayer = false;
       // 释放/重建期间到达的外部播放键请求（见 [_pendingPlayAtIndex]）。
@@ -3008,11 +3033,11 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       _playbackSinceRebuild = Duration.zero;
       // 【P1-1】加载次数同样归零：新实例的 native 残留已随旧实例释放。
       _loadAttemptsSinceRebuild = 0;
-      try {
-        await _player.setVolume(_effectiveClockVolume());
-      } catch (_) {
-        // 新实例刚创建，音量恢复失败仅影响当前曲音量，下次设置会修正。
-      }
+      // 实例换了，旧的落地记录随之作废，见 [ClockVolumeWriter.invalidate]。
+      _clockVolumeWriter.invalidate();
+      // 新实例刚创建时引擎音量是默认值，必须补写当前时钟音量（乘过渡增益），
+      // 否则要么响度不对，要么在新曲待淡入时先爆一声再被砸回静音。
+      await _restoreClockVolumeBeforeStart(state.current?.path ?? '');
       final item = state.current;
       // 【核心修复②c】续播判定改用 dispose 前的 wasPlaying 快照。
       if (item != null && wasPlaying) {
@@ -3207,6 +3232,1069 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
   /// DSP 管线激活时的静音时钟音量（0）；普通输出用用户音量。
   double _effectiveClockVolume() =>
       _dspPipelineActive ? 0.0 : _ref.read(volumeProvider);
+
+  // ───────────────────── 歌曲过渡（曲尾淡出 + 起播淡入） ─────────────────────
+  //
+  // 【为什么不做双播放器交叉淡化】
+  // just_audio_background 只允许一个 AudioPlayer 实例（日志：
+  // `just_audio_background supports only a single player instance`），
+  // 第二个实例创建即失败；而为了赶上淡化窗口去「预热」下一曲音源，又会
+  // 在曲尾几秒内抢跑插件解析，把下一曲真正的起播解析挤到队尾——用户看到
+  // 的就是切歌转圈好几秒，严重时 `TimeoutException: 下一曲音源解析超时`。
+  //
+  // 所以过渡改为单实例实现：曲尾 fade 秒内把主播放器淡出到静音，切歌出声
+  // 后再淡入。全程只有一个播放器、只有主播放器那一次音源解析，不接管起播
+  // 链路，也不会为了过渡额外打一次插件请求。
+
+  /// 歌曲过渡状态机：阶段迁移、增益曲线、放弃条件全在纯 Dart 里
+  /// （见 [SongTransitionEngine]，方案参考 CurrentMusicX 的 `PlaybackTransitions.tick`）。
+  ///
+  /// 本文件只做三件事：组装状态快照喂给状态机、按状态机给出的增益下发引擎
+  /// 音量、在各条离开过渡语境的路径上复位。历史上这些状态散落在十几个字段里，
+  /// 再由「播放态事件 + 定时器 + 看门狗」三方各自维护，任何一条事件链断掉
+  /// 就是「进度条在走却没有声音」；现在只剩状态机一个真源。
+  final SongTransitionEngine _transitionEngine = SongTransitionEngine();
+
+  /// 过渡用的单调时钟（毫秒）：只用于判超时，不参与淡化进度——淡化进度按
+  /// 播放位置推进，位置不动时淡化也停住，不会「没人听得到却已经走完淡入」。
+  final Stopwatch _transitionClock = Stopwatch()..start();
+
+  /// 过渡斜坡 ticker：只在过渡进行中运行，空闲时不存在定时器，零周期开销。
+  Timer? _transitionTicker;
+
+  /// 淡化 tick：50ms 一档，与 position tick 解耦才能拿到平滑曲线。
+  static const Duration _transitionTick = Duration(milliseconds: 50);
+
+  /// 引擎音量的唯一下发通道（串行 + 跳帧）。
+  ///
+  /// 淡化每 50ms 一帧、复位/切歌/静音时钟又各自写音量，历史上全是
+  /// 即发即忘：复位写的「正确音量」可能先落地，随后到达的陈旧帧（例如淡出
+  /// 末帧 0.0）又把它覆盖回去——增益变量回到 1.0，引擎却永久停在 0，
+  /// 表现为「播放中突然无声但进度条继续走」，且没有任何路径再写音量来自愈。
+  /// 详见 [ClockVolumeWriter]。
+  late final ClockVolumeWriter _clockVolumeWriter = ClockVolumeWriter(
+    (target) => _player.setVolume(target),
+  );
+
+  /// 诊断去重键（path|原因）：同一首歌的同一种跳过原因只记一条日志。
+  String? _transitionDiagKey;
+
+  /// 过渡没触发的诊断日志：关闭过渡时零开销，开启后按「每曲每原因一次」
+  /// 记录，便于复测时从播放链路日志直接看到卡在哪一步。
+  void _transitionDiagOnce(String path, String reason, String detail) {
+    final key = '$path|$reason';
+    if (_transitionDiagKey == key) return;
+    _transitionDiagKey = key;
+    playbackChainLog('[歌曲过渡] 未触发（$reason）：$detail');
+  }
+
+  // ── 曲终交叉过渡：辅助播放器（同一时刻最多 1 个） ──
+  //
+  // just_audio_background 原版只允许单播放器；本工程 third_party 补丁已放开
+  // 「1 主 + 1 辅」。辅助实例拥有独立的 _PlayerAudioHandler 与事件流、不挂
+  // `_audioHandler.inner`、不广播 playbackState/queue/mediaItem，只在曲尾窗口
+  // 内预载下一曲：主播放器淡出、辅助从 0 淡入，交叉完成后经
+  // [xyPromoteAuxiliaryToMain] 完成槽位对调（辅助升为主、旧主立即释放）。
+  // 任何一步失败都回退原有单实例淡出/淡入路径，过渡能力不退化。
+
+  /// 辅助播放器实例（过渡结束后留一个空闲窗口再释放，便于紧接着复用）。
+  AudioPlayer? _auxPlayer;
+
+  /// 辅助实例已预载好的曲目路径；为空表示槽位内没有可用音源。
+  String? _auxLoadedPath;
+
+  /// 辅助实例预载时正在过渡的「当前曲」路径：主播放器换人后该预载即作废。
+  String? _auxFromPath;
+
+  /// 辅助实例当前音源为本地回环代理 URL 时记录该 URL（QMC 加密流）：
+  /// 释放辅助实例时必须凭它注销代理任务，否则残留 token 会占满 LRU，
+  /// 把仍在播放的主路 token 挤出去（主路续传随即落到未知 token → 播放失败）。
+  String? _auxProxyUrl;
+
+  /// 辅助实例正在交叉出声：此期间它是准主播放器，禁止被空闲释放。
+  bool _auxCrossfading = false;
+
+  /// 辅助实例淡入起点（单调时钟毫秒）。
+  int? _auxFadeInStartedMs;
+
+  /// 辅路淡入已到达过的最大进度（0–1）。
+  ///
+  /// 引擎进度在升格前后会重排（tailFadeOut 的 p 回到 0、awaitingSwitch 直接给
+  /// 1.0），曲终交接的那一帧若直接采信新进度，辅路会被瞬间拉回起点、紧接着
+  /// 又跳到满音量，产生一次断崖和一次爆音。用峰值单调锁住，只允许前进。
+  double _auxProgressPeak = 0.0;
+
+  /// 辅助实例当前已下发的音量（去重，避免 50ms 一帧的无意义写）。
+  double _auxVolume = 0.0;
+
+  /// 交叉过渡目标队列下标（-1 表示没有在途过渡）。
+  int _auxTargetIndex = -1;
+
+  /// 辅助预载进行中（防重入）。
+  bool _auxPreloading = false;
+
+  /// 升格进行中（防重入）。
+  bool _auxPromoting = false;
+
+  /// 插件是否支持双实例：首次创建被拒后置否，本进程内不再尝试（回退单实例）。
+  bool _auxSupported = true;
+
+  /// 预载失败的「下一曲路径 + 当时的当前曲路径」：同一组不重复尝试，
+  /// 防止 50ms 一帧的过渡 ticker 在失败后反复建/拆实例。
+  String? _auxPreloadFailedPath;
+  String? _auxPreloadFailedFrom;
+
+  /// 同一组曲目的预载尝试次数上限（失败两次即放弃双实例，走单实例过渡）。
+  int _auxPreloadAttempts = 0;
+
+  /// 辅助实例空闲释放定时器。
+  Timer? _auxReleaseTimer;
+
+  /// 辅助释放代次：每次进入 [_releaseAuxPlayer] 自增。
+  ///
+  /// 释放是「先置空引用再异步拆除」，期间的槽位自愈必须以「没有更新的释放
+  /// 在途」为前提，否则会把刚建好的实例误回收。代次不匹配即放弃兜底。
+  int _auxReleaseGeneration = 0;
+
+  /// 连续读到「插件辅助槽被占但本端没有辅助对象」的次数。
+  ///
+  /// 一次自愈失败就永久放弃双实例是不可接受的（使用者感受是「前两首能交叉、
+  /// 之后一直卡加载」）；这里累计失败次数，超过阈值才认定插件侧真的不可用。
+  int _auxSlotStuckHits = 0;
+
+  /// 交叉窗口推进定时器（只在交叉出声期间存在）。
+  Timer? _auxTicker;
+
+  /// 曲终事件已到的时刻（单调时钟毫秒）：交叉迟迟不完成时兜底升格。
+  int? _auxTrackEndedAtMs;
+
+  /// 交叉淡入时长（秒）：主路进度可得时以引擎进度为准（见 [_tickAuxCrossfade]），
+  /// 这个值只作墙钟兜底——引擎已复位、进度源缺失时才用它算辅路的爬坡进度。
+  static const double _auxFadeInSeconds = 1.2;
+
+  /// 辅助预载提前量（秒）：距离曲尾还有这么多秒就开始解码下一曲。
+  ///
+  /// 预载是一条长链路（音源解析 → 代理登记 → setAudioSource 解码），实测
+  /// 常落在 1–4s，静默一段时间后音源解析会劣化到 5–23s。固定窗口必然
+  /// 装不下长尾：窗口一过，交叉就退化成单实例切歌。因此这里改成可变值，
+  /// 按最近成功的预载耗时自适应（见 [_adaptAuxPreloadLead]），下限 12s。
+  double _auxPreloadLeadSeconds = 12;
+
+  /// 预载提前量的下限/上限（秒）。
+  static const double _auxPreloadLeadMinSeconds = 12;
+  static const double _auxPreloadLeadMaxSeconds = 26;
+
+  /// 允许加入交叉的最大主路淡出进度。
+  ///
+  /// 等功率曲线要求两路从同一起点出发；主路淡出走到 15% 之后才加入，主路会
+  /// 从平方曲线上抬、辅路以可观音量突然弹出，听感就是一次爆音。宁可这次退回
+  /// 单实例淡出。
+  static const double _auxCrossfadeJoinLimit = 0.15;
+
+  /// 辅助实例空闲释放窗口：过渡结束后留这么久再 dispose，让紧接着的下一次
+  /// 过渡能复用同一实例，避免「暂停→播放」往返把原生 player 反复建拆。
+  static const Duration _auxIdleReleaseDelay = Duration(seconds: 8);
+
+  /// 单次预载默认超时（下限）：窗口更宽时按窗口放宽，见 [_auxPreloadTimeoutNow]。
+  static const Duration _auxPreloadTimeout = Duration(seconds: 8);
+
+  /// 当前预载超时：必须小于预载窗口，给淡出+并轨留出 3s 余量。
+  ///
+  /// 窗口按实际预载耗时自适应后（最长 [_auxPreloadLeadMaxSeconds]），固定 8s
+  /// 会把「音源解析要 10s+」的情况一律判超时——那正是长会话里第三首起退化
+  /// 单实例的直接原因，所以超时要跟着窗口走。
+  Duration get _auxPreloadTimeoutNow {
+    final floor = _auxPreloadTimeout.inSeconds.toDouble();
+    final seconds = (_auxPreloadLeadSeconds - 3).clamp(floor, 22.0);
+    return Duration(milliseconds: (seconds * 1000).round());
+  }
+
+  /// 辅助实例 stop 超时：插件侧 stop 走串行锁，锁被在途 load 占住时会一直
+  /// 不返回；不设上限整个释放流程（含 dispose）就永远走不到，槽位再也清不掉。
+  static const Duration _auxStopTimeout = Duration(seconds: 2);
+
+  /// 辅助实例 dispose 超时：原生拆除 + 事件流收尾，留足余量；超时后由槽位
+  /// 自愈兜底强制回收，不在这里死等。
+  static const Duration _auxDisposeTimeout = Duration(seconds: 6);
+
+  /// 交叉窗口兜底时长：曲终事件已到但这么久内仍未完成升格时，强制按完成
+  /// 处理，绝不留下「主播放器已停、辅助仍在低音量」的滞留状态。
+  static const Duration _auxCrossfadeDeadline = Duration(seconds: 3);
+
+  /// 引擎实际音量：满增益 × 过渡增益。
+  double _clockVolume() => _effectiveClockVolume() * _transitionEngine.gain;
+
+  /// 组装一帧过渡判定所需的快照。
+  SongTransitionInput _transitionInput(AppSettings settings) {
+    final current = state.current;
+    return SongTransitionInput(
+      enabled: settings.songTransitionMode.enabled,
+      smart: settings.songTransitionMode == SongTransitionMode.automix,
+      configuredSeconds: settings.songTransitionSeconds.toDouble(),
+      path: current?.path ?? '',
+      position: state.position,
+      duration: state.duration,
+      playing: state.isPlaying,
+      loading: state.isLoading,
+      // 「手动暂停」要排除起播加载窗口：_playAt 在解析音源前置位
+      // _manualPause，此时若把它当成用户暂停，状态机会立刻放弃过渡，
+      // 淡入就永远轮不到；加载语义由 loading 字段单独表达。
+      paused: _manualPause && !state.isLoading,
+      skipTailSeconds: settings.skipTailSeconds,
+      hasNext:
+          state.queue.length >= 2 && normalizePlayMode(state.playMode) != 1,
+      // DSP 音效接管或视频桥接期间主播放器是静音时钟，淡它既听不出效果
+      // 也会留下压低却无人接管的增益。
+      mutedClock: _dspPipelineActive || _videoMediaBridgeActive,
+      // 辅路正在出声：主路这段淡出必须和辅路的淡入走同一条等功率曲线，
+      // 否则两路各算各的进度，重叠窗口里能量和既不守恒也不连贯。
+      crossfadeWithAux: _auxCrossfading,
+      nowMs: _transitionClock.elapsedMilliseconds,
+    );
+  }
+
+  /// 过渡主循环：position 流每 tick 与过渡 ticker 都走这里。
+  ///
+  /// 全程不做任何音源解析、不预热、不碰第二个播放器：下一曲怎么播完全交给
+  /// 常规曲终切歌链路，过渡不参与起播，因此不可能拖慢起播。
+  void _checkSongTransition() {
+    final settings = _ref.read(settingsProvider).valueOrNull;
+    if (settings == null) return;
+    final input = _transitionInput(settings);
+    if (settings.songTransitionMode.enabled &&
+        _transitionEngine.phase == SongTransitionPhase.idle) {
+      _diagnoseSongTransitionSkip(input);
+    }
+    _consumeTransitionOutput(_transitionEngine.advance(input));
+    // 交替换手：曲尾淡出窗口内让辅助实例预载/淡入下一曲；离开过渡语境的
+    // 任何状态变化都在 _maintainAuxPlayer 里统一回收辅助实例。
+    _maybeStartAuxCrossfade(input);
+    _maintainAuxPlayer(input);
+  }
+
+  /// 过渡未触发的诊断：只在「已开启且当前没有过渡」时记录，关闭时零开销。
+  void _diagnoseSongTransitionSkip(SongTransitionInput input) {
+    if (_dspPipelineActive) {
+      _transitionDiagOnce(
+        input.path,
+        'DSP 音效',
+        '音效/DSP 管线正在出声，主播放器为静音时钟，无法淡出（关闭音效后生效）',
+      );
+      return;
+    }
+    if (!input.hasNext) {
+      _transitionDiagOnce(input.path, '无下一曲', '播放模式为单曲循环或队列不足，没有可过渡的下一曲');
+    }
+  }
+
+  /// 落地一次状态机输出：写日志、下发音量、维护 ticker 生命周期。
+  void _consumeTransitionOutput(SongTransitionOutput out) {
+    final notice = out.notice;
+    if (out.writeVolume) _applyTransitionGain();
+    // 日志带上「引擎音量」=用户音量 × 过渡增益：复测时能直接看出增益是否
+    // 真被下发到引擎，而不是只在状态机里算了一遍。
+    if (notice != null) {
+      playbackChainLog(
+        '[歌曲过渡] $notice（引擎音量 ${_clockVolume().toStringAsFixed(3)}）',
+      );
+    }
+    _syncTransitionTicker();
+  }
+
+  /// ticker 只在实际过渡期间运行。
+  void _syncTransitionTicker() {
+    if (_transitionEngine.active) {
+      _transitionTicker ??= Timer.periodic(_transitionTick, (_) {
+        _checkSongTransition();
+      });
+    } else if (_transitionTicker != null) {
+      _transitionTicker!.cancel();
+      _transitionTicker = null;
+    }
+  }
+
+  /// 新曲音源已就绪、即将出声：交给状态机从静音开始淡入。
+  ///
+  /// 只在常规切歌链路（[_playAt] 加载完音源后）调用，避免「靠猜」何时换曲。
+  void _beginTransitionHeadFadeIn(String path) {
+    _consumeTransitionOutput(
+      _transitionEngine.beginHeadFadeIn(
+        path,
+        _transitionClock.elapsedMilliseconds,
+      ),
+    );
+  }
+
+  /// 曲终事件已到（淡出可能还没走完）：直接进入等切歌阶段。
+  void _finishTransitionTail() {
+    _consumeTransitionOutput(
+      _transitionEngine.finishTail(_transitionClock.elapsedMilliseconds),
+    );
+  }
+
+  /// 把当前过渡增益写到引擎（读 [_clockVolume] 保证与其他音量路径同口径）。
+  void _applyTransitionGain() {
+    unawaited(_writeClockVolume());
+  }
+
+  /// 走 [ClockVolumeWriter] 下发一次时钟音量：串行执行、旧帧自动作废，
+  /// 因此「复位写的满音量」不会再被淡出末帧的 0.0 反超。
+  Future<void> _writeClockVolume() => _clockVolumeWriter.write(_clockVolume());
+
+  /// 增益已是满值时，若引擎音量与之不符就补写一次（落地对账）。
+  void _reconcileClockVolume() {
+    if (_clockVolumeWriter.matches(_clockVolume())) return;
+    unawaited(_writeClockVolume());
+  }
+
+  /// 起播/恢复前的时钟音量校正。
+  ///
+  /// 目的有两个：
+  /// 1. 上一曲 DSP 接管期间时钟被置 0，切到不接管的源（在线流/视频桥接）
+  ///    后没人恢复音量会完全无声；
+  /// 2. 必须乘过渡增益：否则「起播淡入预留的 0 增益」会被这一行顶到满音量，
+  ///    听感上是先爆一下再被淡入第一帧砸回静音。
+  ///
+  /// 同一首曲子的管线仍在出声、或视频桥接接管画面伴音时，时钟保持静音。
+  Future<void> _restoreClockVolumeBeforeStart(String itemPath) async {
+    final keepClockMuted =
+        _videoMediaBridgeActive ||
+        (_dspPipelineActive && _dspPipelinePath == itemPath);
+    final target = keepClockMuted
+        ? 0.0
+        : _ref.read(volumeProvider).clamp(0.0, 1.0) * _transitionEngine.gain;
+    try {
+      await _clockVolumeWriter.write(target);
+    } catch (_) {
+      // 播放器正在重建：忽略，接管/淡化路径随后会再写。
+    }
+  }
+
+  /// 复位过渡增益：阶段回 idle、增益回满，并保证引擎音量落地。
+  ///
+  /// 这是所有「离开过渡语境」路径的统一出口——暂停/停止、进度跳转、用户
+  /// 上下一首、起播失败、曲终未淡出、队列播完、过渡被关闭、状态机超时。
+  /// 漏掉任何一条的后果都是增益停在低值，即「进度条在走却没有声音」。
+  void _resetTransitionGain(String reason, {bool applyVolume = true}) {
+    final out = _transitionEngine.reset(reason);
+    _consumeTransitionOutput(out);
+    // 增益本来就是满值时 reset 不产生写盘请求，但引擎仍可能停在旧值
+    // （陈旧帧、重建失败）：补一次对账，避免变量与引擎长期不一致。
+    if (!out.writeVolume && applyVolume) _reconcileClockVolume();
+    // 所有「离开过渡语境」的路径（暂停/停止、进度跳转、上下首、起播失败、
+    // 曲终未淡出、队列结束、关闭过渡）都收敛到本方法：在途交叉过渡与预载
+    // 必须随之释放，否则会留下一个还在出声或常驻的辅助实例。
+    _cancelAuxCrossfade(reason);
+  }
+
+  /// 取一个可用的辅助播放器：优先复用现存空闲实例，其次新建。
+  ///
+  /// 创建时关闭打断处理与 audio session 激活——辅助实例再申请一次音频焦点
+  /// 会触发系统焦点转移，把正在出声的主实例打断（部分机型直接掉成静音）。
+  Future<AudioPlayer?> _obtainAuxPlayer() async {
+    _auxReleaseTimer?.cancel();
+    _auxReleaseTimer = null;
+    final existing = _auxPlayer;
+    if (existing != null) {
+      playbackChainLog('[歌曲过渡] 辅助播放器复用现存实例');
+      return existing;
+    }
+    if (!_auxSupported) return null;
+    if (xyHasAuxiliaryPlayer) {
+      // 插件辅助槽被占但本端没有任何辅助对象：只有一种来源——上一次释放是
+      // 「先置空引用、再异步拆除」，拆除超时（原生请求挂起 / handler 锁被在途
+      // load 占住）后槽位记着旧 id 而实例已经没人持有。若在这里直接跳过，之后
+      // 每次过渡都会跳过，双实例过渡就此永久失效（表现为「前两首能交叉，第三
+      // 首起一直卡加载」）。因此先强制回收残留槽位，回收成功就继续建实例。
+      final reclaimed = _forceReclaimAuxSlot('新建前发现残留槽位');
+      if (!reclaimed || xyHasAuxiliaryPlayer) {
+        _auxSlotStuckHits += 1;
+        playbackChainLog(
+          '[歌曲过渡] 插件辅助槽仍被占用（自愈失败第 $_auxSlotStuckHits 次），'
+          '本次跳过多实例过渡',
+        );
+        if (_auxSlotStuckHits >= 3) {
+          // 连续三次连强制回收都清不掉：认定插件侧槽位不可用，本进程回退单实例，
+          // 避免每帧都打印同一条日志把链路日志刷爆。
+          _auxSupported = false;
+          playbackChainLog('[歌曲过渡] 插件辅助槽自愈连续失败，本进程回退单实例过渡');
+        }
+        return null;
+      }
+      playbackChainLog('[歌曲过渡] 插件辅助槽残留已回收，继续创建辅助实例');
+      _auxSlotStuckHits = 0;
+    }
+    try {
+      final player = AudioPlayer(
+        handleInterruptions: false,
+        handleAudioSessionActivation: false,
+        audioLoadConfiguration: _buildLoadConfiguration(),
+      );
+      _auxPlayer = player;
+      _auxLoadedPath = null;
+      _auxFromPath = null;
+      _auxProxyUrl = null;
+      _auxVolume = 0.0;
+      playbackChainLog('[歌曲过渡] 辅助播放器已创建（主+辅双实例）');
+      return player;
+    } catch (error) {
+      _auxSupported = false;
+      playbackChainLog('[歌曲过渡] 辅助播放器创建失败，回退单实例过渡：$error');
+      return null;
+    }
+  }
+
+  /// 释放辅助播放器（幂等）。这是「辅助实例生命周期」的唯一出口：
+  /// 所有正常/异常路径最终都必须走到这里，否则原生 player 常驻内存构成泄漏。
+  Future<void> _releaseAuxPlayer(
+    String reason, {
+    bool scheduleWhenBusy = false,
+  }) async {
+    final aux = _auxPlayer;
+    if (aux == null) {
+      // 本端已经没有辅助对象，但插件槽位可能因上一次拆除超时而残留：顺手兜一下，
+      // 否则下一次建实例又会被「槽被占用」挡住。
+      if (xyHasAuxiliaryPlayer) {
+        _forceReclaimAuxSlot('释放时本端无实例（$reason）');
+      }
+      return;
+    }
+    if (_auxCrossfading || _auxPromoting) {
+      if (scheduleWhenBusy) {
+        _auxReleaseTimer?.cancel();
+        _auxReleaseTimer = Timer(_auxIdleReleaseDelay, () {
+          _auxReleaseTimer = null;
+          if (_auxPreloading) {
+            // 预载在途：实例正在被使用，重置空闲窗口，等预载收敛后再评估。
+            _scheduleAuxIdleRelease();
+            return;
+          }
+          unawaited(_releaseAuxPlayer('空闲超时'));
+        });
+      }
+      return;
+    }
+    final generation = ++_auxReleaseGeneration;
+    _auxReleaseTimer?.cancel();
+    _auxReleaseTimer = null;
+    _stopAuxTicker();
+    _auxPlayer = null;
+    _auxLoadedPath = null;
+    _auxFromPath = null;
+    _auxTargetIndex = -1;
+    _auxFadeInStartedMs = null;
+    _auxTrackEndedAtMs = null;
+    _auxVolume = 0.0;
+    // 记下辅助路的代理任务，实例真正 dispose 之后才注销：先注销会让
+    // 实例拆除过程中的残余请求落到「未知 token」而报错。
+    final auxProxyUrl = _auxProxyUrl;
+    _auxProxyUrl = null;
+    playbackChainLog('[歌曲过渡] 辅助播放器释放（$reason）');
+    try {
+      // stop 必须带超时：`_handler.stop()` 走插件内的串行锁，锁被在途 load
+      // 占住时它会一直不返回；不设超时的话整个释放（含后面的 dispose）永远
+      // 卡在这里，插件槽位再也清不掉，双实例过渡就此永久失效。
+      await aux.stop().timeout(_auxStopTimeout);
+    } catch (error) {
+      playbackChainLog('[歌曲过渡] 辅助播放器 stop 失败（继续 dispose）：$error');
+    }
+    var disposed = false;
+    try {
+      // 插件侧 disposePlayer 会先清空槽位再拆原生 player；超时说明原生拆除
+      // 没走完，此时槽位状态不可信任，交给下面的兜底统一核查。
+      await aux.dispose().timeout(_auxDisposeTimeout);
+      disposed = true;
+    } catch (error) {
+      playbackChainLog('[歌曲过渡] 辅助播放器 dispose 失败：$error');
+    }
+    if (auxProxyUrl != null) {
+      // QMC 加密流的 token 只服务本辅助实例，退役后它再无用途；不注销会
+      // 一直占着代理的 LRU 一格，把仍在播放的主路 token 挤向淘汰线。
+      CloudPlaybackProxy.instance.releaseByUrl(auxProxyUrl, label: '辅助释放');
+    }
+    // 槽位兜底：无论 stop/dispose 成败，只要本端已无辅助对象、也没有更新的
+    // 释放/新建在途，而插件仍占着槽位，就强制回收，保证下一次过渡一定能再建
+    // 实例。
+    if (generation == _auxReleaseGeneration &&
+        _auxPlayer == null &&
+        xyHasAuxiliaryPlayer) {
+      _forceReclaimAuxSlot('释放后槽位残留（$reason）');
+    }
+    if (!disposed) {
+      playbackChainLog('[歌曲过渡] 辅助播放器拆除未确认完成（$reason），已走槽位兜底');
+    }
+  }
+
+  /// 强制回收插件侧残留的辅助槽（自愈兜底，返回是否确实回收到了槽位）。
+  ///
+  /// 只清槽位引用、异步拆除实例本体：槽位立刻可用，避免「槽被占但无对应对象」
+  /// 把后续所有过渡永久挡在单实例路径上。
+  bool _forceReclaimAuxSlot(String reason) {
+    try {
+      final reclaimed = xyForceReleaseAuxiliaryPlayer();
+      playbackChainLog(
+        '[歌曲过渡] 插件辅助槽强制回收（$reason）：'
+        '${reclaimed ? '已清空残留槽位' : '插件侧本就空闲'}',
+      );
+      return reclaimed;
+    } catch (error) {
+      playbackChainLog('[歌曲过渡] 插件辅助槽强制回收失败（$reason）：$error');
+      return false;
+    }
+  }
+
+  /// 安排一次空闲释放（过渡结束后的兜底回收）。
+  void _scheduleAuxIdleRelease() {
+    final aux = _auxPlayer;
+    if (aux == null || _auxCrossfading || _auxPromoting) return;
+    // 已预载好下一曲的实例保留到空闲窗口结束，让紧邻的下一次过渡直接复用。
+    _auxReleaseTimer?.cancel();
+    _auxReleaseTimer = Timer(_auxIdleReleaseDelay, () {
+      _auxReleaseTimer = null;
+      if (_auxPreloading) {
+        // 预载在途：实例正在被使用（音源解析可能长达十余秒），此时回收会让
+        // 预载结果作废、并在拆除窗口里把槽位搅成残留。重置窗口，等预载收敛。
+        _scheduleAuxIdleRelease();
+        return;
+      }
+      unawaited(_releaseAuxPlayer('空闲超时'));
+    });
+  }
+
+  /// 取消在途的交叉过渡（离开过渡语境时必须调用）：
+  /// 停掉辅助出声、清空预载槽，预载实例保留下来等待空闲回收。
+  void _cancelAuxCrossfade(String reason) {
+    if (!_auxCrossfading &&
+        _auxLoadedPath == null &&
+        _auxTargetIndex < 0 &&
+        _auxFadeInStartedMs == null) {
+      return;
+    }
+    final aux = _auxPlayer;
+    final wasCrossfading = _auxCrossfading;
+    _auxCrossfading = false;
+    _auxFadeInStartedMs = null;
+    _auxTrackEndedAtMs = null;
+    _auxTargetIndex = -1;
+    _auxLoadedPath = null;
+    _auxFromPath = null;
+    _stopAuxTicker();
+    if (aux != null && wasCrossfading) {
+      playbackChainLog('[歌曲过渡] 交叉过渡取消（$reason），辅助实例受控释放');
+      unawaited(_releaseAuxPlayer(reason));
+      return;
+    }
+    playbackChainLog('[歌曲过渡] 交叉过渡语境失效（$reason）');
+    _scheduleAuxIdleRelease();
+  }
+
+  /// 解析辅助实例要加载的音源。
+  ///
+  /// 刻意只覆盖「本地文件」与「插件/在线直链」两类：需要走 Rust 空间音频
+  /// 解码、QMC 回环代理、本地 HTTP 代理的音源一律返回 null 回退单实例路径，
+  /// 这些链路共用主实例的代理/缓存与 DSP 管线，双实例会互相打架。
+  Future<AudioSource?> _auxAudioSourceFor(QueueItem item) async {
+    final type = playbackSourceTypeFor(item);
+    final mediaItem = await _systemMediaItem(item);
+    switch (type) {
+      case PlaybackSourceType.localFile:
+        return AudioSource.file(item.path, tag: mediaItem);
+      case PlaybackSourceType.networkUrl:
+        final uri = Uri.tryParse(item.path);
+        if (uri == null || !uri.hasScheme) return null;
+        return AudioSource.uri(uri, tag: mediaItem);
+      case PlaybackSourceType.plugin:
+      case PlaybackSourceType.lx:
+        final pluginData = item.pluginData;
+        if (pluginData == null || pluginData.isEmpty) return null;
+        final plugins = await _ref.read(enabledMusicPluginsProvider.future);
+        final plugin = plugins
+            .where((candidate) => candidate.id == item.pluginId)
+            .firstOrNull;
+        if (plugin == null) return null;
+        final quality =
+            _ref.read(settingsProvider).valueOrNull?.onlineDefaultQuality ??
+            '320k';
+        final resolved = await _ref
+            .read(pluginRuntimeProvider)
+            .resolveMediaSource(plugin, pluginData, preferredQuality: quality);
+        final uri = Uri.tryParse(resolved.url);
+        if (uri == null || !uri.hasScheme) return null;
+        final ekey = resolved.ekey;
+        if ((ekey ?? '').isNotEmpty) {
+          // QMC 加密流（在线音源主力）必须经本地回环代理边拉边解密。代理侧
+          // 按 token 分派任务：每条任务持有自己的 ekey 与解密游标、按
+          // Content-Range 起点重新定位密钥流，两路并发互不干扰——所以
+          // 「双实例与代理通道互斥」的前提并不成立，此前若据此直接跳过，
+          // 结果就是全部在线曲目退化为曲尾淡出后静音再起播。
+          // 辅助路登记成功后，同一 token 必须在辅助实例释放时注销
+          // （见 _releaseAuxPlayer），否则会挤占主路的 LRU 名额。
+          try {
+            final proxyUrl = await CloudPlaybackProxy.instance.register(
+              resolved.url,
+              resolved.headers,
+              '辅助预载',
+              ekey: ekey,
+            );
+            _auxProxyUrl = proxyUrl;
+            return AudioSource.uri(Uri.parse(proxyUrl), tag: mediaItem);
+          } catch (error) {
+            playbackChainLog('[歌曲过渡] 辅助代理登记失败，回退单实例过渡：$error');
+            return null;
+          }
+        }
+        return AudioSource.uri(
+          uri,
+          headers: resolved.headers.isEmpty ? null : resolved.headers,
+          tag: mediaItem,
+        );
+    }
+  }
+
+  /// 预载下一曲到辅助实例（曲尾窗口内完成解码，交叉时能立即出声）。
+  Future<void> _preloadAuxFor(int index) async {
+    if (_auxPreloading || _auxPromoting) return;
+    if (index < 0 || index >= state.queue.length) return;
+    final item = state.queue[index];
+    final fromPath = state.current?.path;
+    // 同一组曲目失败过就不再重试（避免 ticker 反复建/拆辅助实例）。
+    if (_auxPreloadFailedPath == item.path &&
+        _auxPreloadFailedFrom == fromPath) {
+      return;
+    }
+    _auxPreloading = true;
+    _auxTargetIndex = index;
+    _auxPreloadAttempts += 1;
+    final stopwatch = Stopwatch()..start();
+    try {
+      final aux = await _obtainAuxPlayer();
+      if (aux == null) {
+        _auxTargetIndex = -1;
+        return;
+      }
+      final source = await _auxAudioSourceFor(item);
+      if (source == null) {
+        playbackChainLog(
+          '[歌曲过渡] 辅助预载跳过（音源类型不支持双实例）：'
+          '${p.basename(item.path)}',
+        );
+        _auxTargetIndex = -1;
+        _markAuxPreloadFailed(item.path, fromPath);
+        _scheduleAuxIdleRelease();
+        return;
+      }
+      await aux
+          .setAudioSource(source, preload: true)
+          .timeout(_auxPreloadTimeoutNow);
+      // 预载期间语境已变（用户切歌/暂停/自愈重建）：这份预载结果不能用于
+      // 交叉，但实例本身仍然健康——保留实例供下一次预载直接覆盖，别在这里
+      // 拆掉：拆建窗口正是槽位残留的高发地。
+      if (state.current?.path != fromPath || _auxPlayer != aux) {
+        playbackChainLog('[歌曲过渡] 辅助预载结果作废（语境已变）');
+        _auxLoadedPath = null;
+        _auxTargetIndex = -1;
+        return;
+      }
+      _auxLoadedPath = item.path;
+      _auxFromPath = fromPath;
+      _auxVolume = 0.0;
+      try {
+        await aux.setVolume(0.0);
+        await aux.setSpeed(_combinedEffectsSpeed());
+        await aux.setPitch(_combinedEffectsPitch());
+      } catch (_) {
+        // 归属参数下发失败不影响「预载完成」这一事实，起播时再校正。
+      }
+      playbackChainLog(
+        '[歌曲过渡] 辅助预载完成 ${stopwatch.elapsedMilliseconds}ms：'
+        '${p.basename(item.path)}',
+      );
+      _adaptAuxPreloadLead(stopwatch.elapsedMilliseconds);
+    } catch (error) {
+      playbackChainLog('[歌曲过渡] 辅助预载失败，回退单实例过渡：$error');
+      _auxTargetIndex = -1;
+      _markAuxPreloadFailed(item.path, fromPath);
+      if (_auxPlayer != null) {
+        await _releaseAuxPlayer('预载失败');
+      }
+    } finally {
+      _auxPreloading = false;
+    }
+  }
+
+  /// 记录一次预载失败：同一组曲目累计两次即本段过渡不再尝试双实例。
+  void _markAuxPreloadFailed(String nextPath, String? fromPath) {
+    _auxPreloadFailedPath = nextPath;
+    _auxPreloadFailedFrom = fromPath;
+    if (_auxPreloadAttempts >= 2) {
+      playbackChainLog('[歌曲过渡] 双实例预载连续失败，本段过渡回退单实例路径');
+    }
+  }
+
+  /// 按本次实际预载耗时自适应预载提前量。
+  ///
+  /// 提前量必须装得下「音源解析 + 代理登记 + setAudioSource 解码」整条链路，
+  /// 并留出并轨所需的淡入余量。音源解析会随会话变慢（实测 297ms → 10s+），
+  /// 固定 12s 一旦装不下，交叉就退化为单实例切歌，听感上就是「卡一下再出声」。
+  /// 变慢时立刻拉长窗口，变快时缓慢回收，避免窗口围绕临界值来回抖动。
+  void _adaptAuxPreloadLead(int elapsedMs) {
+    final needed = elapsedMs / 1000.0 + 4;
+    final target =
+        needed.clamp(_auxPreloadLeadMinSeconds, _auxPreloadLeadMaxSeconds);
+    final next = target > _auxPreloadLeadSeconds
+        ? target
+        : _auxPreloadLeadSeconds - (_auxPreloadLeadSeconds - target) * 0.2;
+    if ((next - _auxPreloadLeadSeconds).abs() < 0.5) return;
+    _auxPreloadLeadSeconds = next;
+    playbackChainLog(
+      '[歌曲过渡] 预载提前量自适应：${next.toStringAsFixed(1)}s'
+      '（本次预载 ${elapsedMs}ms）',
+    );
+  }
+
+  /// 曲尾窗口内的交叉过渡前置判断（由 [_checkSongTransition] 每 tick 驱动）。
+  void _maybeStartAuxCrossfade(SongTransitionInput input) {
+    if (!_auxSupported || _auxCrossfading || _auxPromoting) return;
+    if (!input.enabled || !input.hasNext) return;
+    if (input.paused || input.loading || input.mutedClock) return;
+    if (_dspPipelineActive || _videoMediaBridgeActive || _rebuildingPlayer) {
+      return;
+    }
+    // 预载允许在淡出窗口之前（idle 相位）就开始：预载链路实测 1.5–7s，若等到
+    // 主路真正开始淡出才启动，完成时主路早已淡出过半，并轨窗口（15%）必然错过，
+    // 最终退化成「主路淡到静音 → 下一首硬起」，听感就是根本没有过渡。
+    final phase = _transitionEngine.phase;
+    final inFadeOut = phase == SongTransitionPhase.tailFadeOut;
+    if (!inFadeOut && phase != SongTransitionPhase.idle) return;
+    if (state.queue.length < 2) return;
+    final next = _pickNextIndex();
+    if (next < 0) return;
+    final item = state.queue[next];
+    // 预载窗口：距曲尾只剩 _auxPreloadLeadSeconds 就先解码下一曲，不再等
+    // 主路开始压音量。预载链路（解析音源 → 登记代理 → setAudioSource 解码）
+    // 实测常落在 1–4s，等窗口真正打开才动手，辅路十有八九赶不上并轨。
+    final remaining = state.duration - state.position;
+    final inPreloadWindow =
+        state.duration > 0 &&
+        remaining <= _auxPreloadLeadSeconds &&
+        remaining >= -1.0;
+    if (_auxLoadedPath != item.path) {
+      if (!inPreloadWindow) return;
+      if (!_auxPreloading && _auxTargetIndex != next) {
+        unawaited(_preloadAuxFor(next));
+      }
+      return;
+    }
+    if (!inPreloadWindow) return;
+    // 并轨只发生在主路淡出窗口内：idle 阶段只做预载。
+    if (!inFadeOut) return;
+    // 并轨时机：主路淡出必须刚起步才允许加入。主路已经压到很低再加入，
+    // 辅路会以可观音量凭空弹出；宁可不并轨、退回单实例淡出。
+    final progress = _transitionEngine.crossfadeProgress;
+    if (progress != null) {
+      if (progress > _auxCrossfadeJoinLimit) return;
+    } else if (remaining > _auxFadeInSeconds || remaining < -0.5) {
+      // 拿不到引擎进度（相位切换那一帧）：退回「剩余秒数落在淡入时长内」。
+      return;
+    }
+    _beginAuxFadeIn(next);
+  }
+
+  /// 辅助实例开始从 0 淡入（此时主实例已按等功率曲线淡出）。
+  void _beginAuxFadeIn(int index) {
+    final aux = _auxPlayer;
+    if (aux == null || index < 0 || index >= state.queue.length) return;
+    final item = state.queue[index];
+    if (_auxLoadedPath != item.path) return;
+    _auxTargetIndex = index;
+    _auxFromPath = state.current?.path;
+    _auxCrossfading = true;
+    _auxFadeInStartedMs = _transitionClock.elapsedMilliseconds;
+    _auxProgressPeak = 0.0;
+    _auxTrackEndedAtMs = null;
+    // 并轨瞬间先把辅路音量摆到「主路当前进度对应的 incoming」：两路能量和
+    // 从此保证为 1，不会出现辅路从 0 起跳、主路却已压掉一半的空洞。
+    final joinProgress = _transitionEngine.crossfadeProgress;
+    if (joinProgress != null && joinProgress > 0) {
+      _auxProgressPeak = joinProgress;
+      unawaited(_writeAuxVolume(songTransitionGainsAt(joinProgress).incoming));
+    }
+    playbackChainLog('[歌曲过渡] 交叉淡入开始：${p.basename(item.path)}');
+    _startAuxTicker();
+    unawaited(() async {
+      final player = aux;
+      try {
+        await player.seek(Duration.zero);
+        // 升格往往就在这次 seek 期间完成（曲终帧的过渡进度直接是 1.0）：
+        // 此时 _auxCrossfading 已被清掉，但 player 恰恰已经是主播放器，
+        // 这一次 play() 正是「新曲自然起播」的唯一来源，绝不能跳过。
+        if (!_auxCrossfading && !identical(_player, player)) return;
+        await player.play();
+      } catch (error) {
+        // 异步起播失败时曲终事件早已返回（_onTrackEnd 已经把接棒权交给
+        // 辅助实例），此刻必须自己把常规切歌补回来，否则会停在「曲终后
+        // 无任何播放器出声」的静默态。
+        // 但若已被升格（player 现在是主播放器），接棒权已经完成交接，
+        // 这里再 _playAt 会把刚升上来的新主又切一次，直接放弃即可。
+        if (!identical(_auxPlayer, player)) {
+          playbackChainLog('[歌曲过渡] 升格后起播失败，交由常规链路重试：$error');
+          return;
+        }
+        final stillOurs = _auxCrossfading;
+        playbackChainLog('[歌曲过渡] 辅助起播失败，回退单实例过渡：$error');
+        _cancelAuxCrossfade('辅助起播失败');
+        if (stillOurs && !_manualPause && index < state.queue.length) {
+          playbackChainLog(
+            '[歌曲过渡] 辅助起播失败，回落常规切歌：'
+            '${p.basename(state.queue[index].path)}',
+          );
+          await _playAt(index);
+        }
+      }
+    }());
+  }
+
+  void _startAuxTicker() {
+    _auxTicker?.cancel();
+    _auxTicker = Timer.periodic(const Duration(milliseconds: 50), (_) {
+      _tickAuxCrossfade();
+    });
+  }
+
+  void _stopAuxTicker() {
+    _auxTicker?.cancel();
+    _auxTicker = null;
+  }
+
+  /// 交叉窗口推进：辅助从 0 升到满，满增益即完成升格。
+  void _tickAuxCrossfade() {
+    if (!_auxCrossfading) {
+      _stopAuxTicker();
+      return;
+    }
+    final startedMs = _auxFadeInStartedMs;
+    if (startedMs == null) return;
+    final elapsedMs = _transitionClock.elapsedMilliseconds - startedMs;
+    // 曲终事件已到但迟迟没完成：按截止时间强制推进到满增益，避免
+    // 「主播放器已停、辅助还停在低音量」滞留。
+    final trackEndedAt = _auxTrackEndedAtMs;
+    final forcedDone =
+        trackEndedAt != null &&
+        _transitionClock.elapsedMilliseconds - trackEndedAt >
+            _auxCrossfadeDeadline.inMilliseconds;
+    double progress;
+    if (forcedDone) {
+      progress = 1.0;
+    } else {
+      // 与主路共用同一个进度源：主路的 outgoing 与辅路的 incoming 取自同一
+      // 条等功率曲线，重叠窗口里两路能量和恒为 1，这才是「听得出」的交叉。
+      // 引擎进度缺失（相位切换那一帧、引擎复位）才退回墙钟估算。
+      final engineProgress = _transitionEngine.crossfadeProgress;
+      // 墙钟只作「主路淡出已走完 / 曲终已到」之后的兜底：早并轨时引擎进度
+      // 可能短暂缺失，若按 1.2s 墙钟直接判满，会在主路还有好几秒淡出时就
+      // 升格，两路同时满响就是一次爆音。此时宁可停在当前进度等下一帧。
+      final allowWallClock =
+          _transitionEngine.phase == SongTransitionPhase.awaitingSwitch ||
+          _transitionEngine.phase == SongTransitionPhase.headFadeIn ||
+          _auxTrackEndedAtMs != null;
+      final wallClock = (elapsedMs / 1000.0 / _auxFadeInSeconds).clamp(
+        0.0,
+        1.0,
+      );
+      final candidate = engineProgress ?? (allowWallClock ? wallClock : 0.0);
+      // 峰值锁：进度只许前进。升格前后引擎进度会重排，直接采信会让辅路
+      // 先掉回起点再跳满，听感是一次断崖加一次爆音。
+      if (candidate > _auxProgressPeak) _auxProgressPeak = candidate;
+      progress = _auxProgressPeak;
+    }
+    unawaited(_writeAuxVolume(songTransitionGainsAt(progress).incoming));
+    if (progress >= 1.0) {
+      _stopAuxTicker();
+      unawaited(_promoteAuxToPrimary(forcedDone ? '交叉超时兜底' : '交叉完成'));
+    }
+  }
+
+  Future<void> _writeAuxVolume(double gain) async {
+    final aux = _auxPlayer;
+    if (aux == null) return;
+    final target = (_effectiveClockVolume() * gain).clamp(0.0, 1.0);
+    if ((target - _auxVolume).abs() < 0.0015) return;
+    _auxVolume = target;
+    try {
+      await aux.setVolume(target);
+    } catch (_) {
+      // 实例重建中：忽略，下一帧会再写。
+    }
+  }
+
+  /// 交叉完成：辅助升为主播放器，旧主降级释放。
+  ///
+  /// 槽位对调在插件内完成（[xyPromoteAuxiliaryToMain]：辅助的原生实例换到
+  /// 主 id、均衡器/响度门面重新 bind 到它、旧主转入辅助槽），宿主侧再镜像
+  /// 字段、重挂事件流、重装媒体会话桥接，通知栏/锁屏由新主继续广播。
+  Future<void> _promoteAuxToPrimary(String reason) async {
+    if (_auxPromoting) return;
+    final aux = _auxPlayer;
+    final targetIndex = _auxTargetIndex;
+    if (aux == null || !_auxCrossfading || targetIndex < 0) return;
+    if (targetIndex >= state.queue.length) {
+      _cancelAuxCrossfade('升格目标越界');
+      return;
+    }
+    _auxPromoting = true;
+    _stopAuxTicker();
+    final item = state.queue[targetIndex];
+    final oldMain = _player;
+    var swapped = false;
+    try {
+      swapped = xyPromoteAuxiliaryToMain();
+    } catch (error) {
+      playbackChainLog('[歌曲过渡] 槽位对调异常，回退单实例过渡：$error');
+      swapped = false;
+    }
+    if (!swapped) {
+      _auxCrossfading = false;
+      _auxFadeInStartedMs = null;
+      _auxTargetIndex = -1;
+      _auxLoadedPath = null;
+      _auxFromPath = null;
+      _auxTrackEndedAtMs = null;
+      await _releaseAuxPlayer('槽位对调失败');
+      _auxPromoting = false;
+      await _playAt(targetIndex);
+      return;
+    }
+    try {
+      // ① 宿主镜像：原生句柄已经跟着对象走，字段直接交换即可。
+      _player = aux;
+      _auxPlayer = oldMain;
+      _auxLoadedPath = null;
+      _auxFromPath = null;
+      // 原辅助路的代理 token 从此由「新主」持有并持续刷新 lastUsed，归
+      // 代理 LRU 管理；不能再挂在辅助释放路径上，否则旧主退役时会把它注销，
+      // 正在出声的新主下一次 Range 续传就会落到未知 token。
+      _auxProxyUrl = null;
+      _auxCrossfading = false;
+      _auxFadeInStartedMs = null;
+      _auxTrackEndedAtMs = null;
+      _auxTargetIndex = -1;
+      _auxVolume = 0.0;
+      // ② 状态层接管：与常规切歌保持同一套账面（统计/队列下标/播放态），
+      //    否则进度条、歌词、通知栏仍停在上一曲。
+      final previous = state;
+      _flushPlaybackStats(previous);
+      _beginStatsSession(item, initialPositionMs: 0);
+      _statsPlayEventRecorded = true;
+      _skipTailHandled = false;
+      _manualPause = false;
+      _consecutivePlaybackFailures = 0;
+      _resetFailureStrategyCounters();
+      _playRequestId += 1;
+      _preparedSourceRequestId = _playRequestId;
+      state = state.copyWith(
+        queueIndex: targetIndex,
+        current: item,
+        isPlaying: true,
+        position: 0,
+        duration: item.durationMs / 1000.0,
+        isLoading: false,
+        errorMessage: null,
+      );
+      // ③ 主态事件链路重挂：旧的三条订阅指向旧主，必须摘掉后在新主上重建。
+      await _detachPlayerStreamsForSwap();
+      _attachPlayerStreams();
+      _startPositionFallbackPump();
+      // ④ 音量归位：过渡增益回满，新主按用户音量出声。
+      _resetTransitionGain('交叉过渡接管');
+      _syncTransitionTicker();
+      // 起播兜底：并轨早期（淡出刚起步就接管）时，_beginAuxFadeIn 里的
+      // seek+play 协程还没跑到 play()，升格后就没有任何人命令新主出声，
+      // 结果就是「旧主已淡到静音、新主停在 0s 不出声」。这里补一次 play，
+      // 保证升格完成即出声；已在播放时 play() 是幂等的。
+      if (!_player.playing) {
+        try {
+          await _player.play();
+          playbackChainLog('[歌曲过渡] 升格后补发起播（新主此前未开始播放）');
+        } catch (error) {
+          playbackChainLog('[歌曲过渡] 升格后补发起播失败：$error');
+        }
+      }
+      // 引擎对象换了：作废串行通道的「已落地值」记录，避免对账骗过自己。
+      _clockVolumeWriter.invalidate();
+      await _writeClockVolume();
+      _auxPreloadAttempts = 0;
+      _auxPreloadFailedPath = null;
+      _auxPreloadFailedFrom = null;
+      // ⑤ 媒体会话：桥接按 handler 身份重装，通知栏/锁屏状态与控件从此由
+      //    新主继续广播（不重装会冻结在旧主的最后一帧）。
+      _installMediaSessionBridge();
+      _mediaSessionBridge?.syncMediaItem(item);
+      // ⑥ 旧主退役：它已落在插件辅助槽，dispose 会命中辅助槽并清空原生实例。
+      //    先解除「升格中」标记，否则释放入口会把本次释放当成忙时跳过。
+      _auxPromoting = false;
+      await _releaseAuxPlayer('交叉完成，旧主退役');
+      unawaited(_addToRecentHistory(item));
+      _schedulePersistSession();
+      playbackChainLog(
+        '[歌曲过渡] 交叉过渡完成（$reason）：辅助升为主播放器，'
+        '旧主已释放；当前曲=${p.basename(item.path)}',
+      );
+    } catch (error) {
+      playbackChainLog('[歌曲过渡] 升格后续处理失败，回退单实例切歌：$error');
+      _auxCrossfading = false;
+      _auxFadeInStartedMs = null;
+      _auxTrackEndedAtMs = null;
+      await _releaseAuxPlayer('升格异常');
+      await _playAt(targetIndex);
+    } finally {
+      _auxPromoting = false;
+    }
+  }
+
+  /// 语境维护：只要主播放器离开「曲尾过渡」语境，在途交叉过渡与预载一律释放。
+  void _maintainAuxPlayer(SongTransitionInput input) {
+    // 当前曲换了人：上一组「失败即放弃」的记录随之作废，新一组重新给机会。
+    if (_auxPreloadFailedFrom != null &&
+        state.current?.path != _auxPreloadFailedFrom) {
+      _auxPreloadFailedPath = null;
+      _auxPreloadFailedFrom = null;
+      _auxPreloadAttempts = 0;
+    }
+    if (_auxPlayer == null) return;
+    if (_auxPreloading || _auxPromoting) return;
+    // 退出条件收敛在纯函数里（song_transition.dart），既能单测覆盖每一条
+    // 「离开过渡语境」的路径，也保证日志能看出是哪一条触发了释放。
+    final exitReason = auxTransitionExitReason(
+      enabled: input.enabled,
+      paused: input.paused,
+      loading: input.loading,
+      mutedClock: input.mutedClock,
+      manualPause: _manualPause,
+      rebuilding: _rebuildingPlayer,
+      dspPipelineActive: _dspPipelineActive,
+      videoBridgeActive: _videoMediaBridgeActive,
+      targetIndex: _auxTargetIndex,
+      queueLength: state.queue.length,
+      // 主播放器已换人（用户切歌/跳转）：预载与交叉都作废。
+      fromPathChanged:
+          _auxFromPath != null && state.current?.path != _auxFromPath,
+    );
+    if (exitReason != null) {
+      _cancelAuxCrossfade('离开过渡语境：$exitReason');
+    }
+  }
+
+  /// 换主前摘掉旧主的三条事件订阅（新主随后用 [_attachPlayerStreams] 重建）。
+  Future<void> _detachPlayerStreamsForSwap() async {
+    await _posSub?.cancel();
+    _posSub = null;
+    await _durSub?.cancel();
+    _durSub = null;
+    await _errorSub?.cancel();
+    _errorSub = null;
+    await _stateSub?.cancel();
+    _stateSub = null;
+  }
 
   /// 把音效页的均衡器/前级应用到播放引擎。
   ///
@@ -3842,6 +4930,10 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
           state = state.copyWith(position: positionMs / 1000.0);
           _persistPositionDebounced();
           _requestDesktopLyricsSync();
+          // 歌曲过渡：进入曲终窗口就按播放位置推进曲尾淡出，必须在跳过
+          // 尾部之前判定（跳尾同样走曲终切歌链路）。这里只压主播放器增益，
+          // 不解析下一曲、不起第二个播放器，起播时序完全不受影响。
+          _checkSongTransition();
           _checkSkipTail();
         });
   }
@@ -4007,6 +5099,11 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
           unawaited(_applySystemMediaControlToVideo(playing));
         }
       }
+      // 歌曲过渡：状态机按「播放位置 + 播放态」推进，这里用播放态事件再做
+      // 一次即时判定——真正出声或暂停的瞬间就能响应，不必等下一个 position
+      // tick。推进、放弃还是复位全由状态机决定（含「暂停或停止」路径），
+      // 本文件不再各自记账，避免出现「事件链断掉 → 增益永久停在 0」。
+      _checkSongTransition();
       if (completed && !_manualPause && !_videoMediaBridgeActive) {
         unawaited(_handleTrackEndOnce());
       }
@@ -4199,31 +5296,28 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     final delayMs = backgroundMs >= _audioSinkLongBackgroundMs
         ? _audioSinkLazyProbeDelayLongMs
         : _audioSinkLazyProbeDelayMs;
-    _audioSinkLazyProbeTimer = Timer(
-      Duration(milliseconds: delayMs),
-      () {
-        _audioSinkLazyProbeTimer = null;
-        // 探测排到队后，期间若切了后台、切了歌或停止了播放，一律作废：
-        // 对新的曲目/新的生命周期阶段做重建判断没有意义且有害。
-        if (probeToken != _audioSinkProbeToken) return;
-        if (_manualPause || _videoMediaBridgeActive) return;
-        if (_rebuildingPlayer || !state.isPlaying) return;
-        final advancedMs = _player.position.inMilliseconds - baselineMs;
-        if (advancedMs >= _audioSinkLazyProbeStallMs) {
-          playbackChainLog(
-            '[音频] 惰性检测：引擎仍在推进（${advancedMs}ms ≥ '
-            '$_audioSinkLazyProbeStallMs ms），跳过 AudioSink 重建',
-          );
-          return;
-        }
+    _audioSinkLazyProbeTimer = Timer(Duration(milliseconds: delayMs), () {
+      _audioSinkLazyProbeTimer = null;
+      // 探测排到队后，期间若切了后台、切了歌或停止了播放，一律作废：
+      // 对新的曲目/新的生命周期阶段做重建判断没有意义且有害。
+      if (probeToken != _audioSinkProbeToken) return;
+      if (_manualPause || _videoMediaBridgeActive) return;
+      if (_rebuildingPlayer || !state.isPlaying) return;
+      final advancedMs = _player.position.inMilliseconds - baselineMs;
+      if (advancedMs >= _audioSinkLazyProbeStallMs) {
         playbackChainLog(
-          '[音频] 惰性检测：引擎未推进（${advancedMs}ms < '
-          '$_audioSinkLazyProbeStallMs ms，后台停留 $backgroundMs ms），'
-          '判定 AudioSink 失活',
+          '[音频] 惰性检测：引擎仍在推进（${advancedMs}ms ≥ '
+          '$_audioSinkLazyProbeStallMs ms），跳过 AudioSink 重建',
         );
-        unawaited(_reattachAudioSink(backgroundMs, cause: '惰性检测未推进，'));
-      },
-    );
+        return;
+      }
+      playbackChainLog(
+        '[音频] 惰性检测：引擎未推进（${advancedMs}ms < '
+        '$_audioSinkLazyProbeStallMs ms，后台停留 $backgroundMs ms），'
+        '判定 AudioSink 失活',
+      );
+      unawaited(_reattachAudioSink(backgroundMs, cause: '惰性检测未推进，'));
+    });
   }
 
   @override
@@ -4850,7 +5944,8 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       _manualPause = false;
       _expectedAudioPlayingFromVideo = true;
     }
-    await _player.setVolume(0);
+    // 静音时钟让位给画面伴音：走串行通道，避免与淡化帧乱序落地。
+    await _clockVolumeWriter.write(0.0);
     await _player.seek(controller.value.position);
     if (videoPlaying) {
       unawaited(_startPlayback(_playRequestId, path));
@@ -4872,7 +5967,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       _manualPause = true;
       await _player.pause();
     }
-    await _player.setVolume(_effectiveClockVolume());
+    await _writeClockVolume();
     await _restoreSongProgressAfterVideo();
   }
 
@@ -5237,7 +6332,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
           if (restoreRequestId != _playRequestId) return;
           if (idx != state.queueIndex) return; // 期间已切歌，放弃
           _preparedSourceRequestId = restoreRequestId;
-          await _player.setVolume(_effectiveClockVolume());
+          await _writeClockVolume();
           await seek(pos);
           // 进程重新启动时只恢复队列、歌曲和进度，不自动恢复“正在播放”。
           // 自动播放会在首页首帧同时启动媒体服务、网络音源和高频 UI 更新，
@@ -5608,6 +6703,11 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     String? qualityOverride,
   }) async {
     if (index < 0 || index >= state.queue.length) return;
+    // 曲终切歌（状态机已进入「等切歌/淡入」）之外的所有切歌来源都不该继承
+    // 上一曲的淡出增益：用户点播、失败重试、跳尾、恢复会话一律复位。
+    if (!_transitionEngine.keepGainForNextTrack) {
+      _resetTransitionGain('切歌', applyVolume: false);
+    }
     // 重建窗口内不得直接 setAudioSource：[_rebuildingPlayer] 为真时旧实例
     // 正在 dispose、新实例尚未就绪，此刻赋源会在两个实例间交错，既不报错
     // 也不出声。通知栏播放键在久置场景必然撞上这个窗口（释放即发生在点按
@@ -5704,8 +6804,11 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     // 在队列引用变化时推送）。
     _mediaSessionBridge?.syncMediaItem(item);
     try {
+      // 切歌接管：无论手动点播、上下首、失败降档重试还是续播恢复，主播放器
+      // 都要重新加载音源，在途交叉过渡必须立即释放（含正在淡入的辅助实例），
+      // 否则它会带着上一首的下一曲继续出声，与新主形成双声源。
+      _cancelAuxCrossfade('切歌接管');
       await _player.stop();
-      // 内存治理 ①⑨：切歌 stop 已释放旧曲缓冲，重置长时播放累计。
       _playbackSinceRebuild = Duration.zero;
       // 【P1-1】按次数重建：本次加载计入计数，达阈值先重建实例再照常加载。
       // 用 [_releasePlayerForMemory]（等价 stop→reset→release 后新建空实例）
@@ -5734,7 +6837,17 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       _preparedSourceRequestId = requestId;
       _consecutivePlaybackFailures = 0;
       _resetFailureStrategyCounters();
-      await _player.setVolume(_effectiveClockVolume());
+      // 曲尾淡出过（或曲终事件已到）：新曲音源就绪后交给状态机从静音淡入。
+      // 淡入进度按播放位置推进，解析慢、缓冲时它保持静音等待而不是空转，
+      // 真正出声那一刻才开始推——因此不存在「进度条在走却没有声音」。
+      // 从记录进度续播（startSecs > 0）不属于切歌，不做淡入：随后的定位
+      // seek 本就离开过渡语境，先在这里复位，省掉「写 0 再写满」的抖动。
+      if (startSecs <= 0 && _transitionEngine.keepGainForNextTrack) {
+        _beginTransitionHeadFadeIn(item.path);
+      } else if (_transitionEngine.keepGainForNextTrack) {
+        _resetTransitionGain('续播定位', applyVolume: false);
+      }
+      await _writeClockVolume();
       // 换源后重放合成速度/变调（ExoPlayer 重建 PlaybackParameters 会
       // 复位为 1.0）与均衡器（fork 门面在 load 后自行重放）。
       await _player.setSpeed(_combinedEffectsSpeed());
@@ -5775,6 +6888,8 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       }
     } catch (error, stackTrace) {
       if (requestId != _playRequestId) return;
+      // 起播失败：清掉为淡入预留的零增益，否则下一次起播会从静音开始。
+      _resetTransitionGain('起播失败', applyVolume: false);
       // 真·播放失败必须进日志库（debugPrint 在 release 不可见）：与解析
       // 中间的换档/换源轨迹（INFO）区分，用户导出日志时只看到真错误。
       AppLogStore.instance.add(
@@ -8276,12 +9391,14 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     // 之前会让用户看到「转圈十几秒才出声」。改为静音时钟先以真实音量立即
     // 出声，管线后台启动、就绪后对齐进度并静音时钟完成接管；接管失败或
     // 无需接管（视频桥接/无直读源）时保持原生输出。
-    // 起播前无条件校正时钟音量：上一曲接管成功时时钟被静音（setVolume(0)），
+    // 起播前校正时钟音量：上一曲接管成功时时钟被静音（setVolume(0)），
     // 切到不接管的源（在线流/视频桥接）后没人恢复音量会完全无声；接管路径
     // 同样需要先以真实音量出声、就绪后再静音。
-    try {
-      await _player.setVolume(_ref.read(volumeProvider));
-    } catch (_) {}
+    // 必须走 [_restoreClockVolumeBeforeStart]：它既乘过渡增益（否则「起播淡入
+    // 预留的 0 增益」会被顶到满音量，听感是先爆一下再被淡入第一帧砸回静音），
+    // 又经 [ClockVolumeWriter] 串行下发（否则这里的写入与淡入第一帧并发，
+    // 落地顺序不确定，可能留下引擎静音而增益已是满值）。
+    await _restoreClockVolumeBeforeStart(itemPath);
     if (_dspWanted(itemPath)) {
       if (_dspPipelineActive &&
           _dspPipelinePath == itemPath &&
@@ -9136,7 +10253,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       _preparedSourceRequestId = requestId;
       _consecutivePlaybackFailures = 0;
       _resetFailureStrategyCounters();
-      await _player.setVolume(_effectiveClockVolume());
+      await _writeClockVolume();
       await seek(position);
       _manualPause = !wasPlaying;
       if (wasPlaying) _startPlayback(requestId, item.path);
@@ -9458,7 +10575,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
   Future<void> resumeAfterVideo() async {
     final current = state.current;
     if (current == null || state.errorMessage != null) return;
-    await _player.setVolume(_effectiveClockVolume());
+    await _writeClockVolume();
     _manualPause = false;
     unawaited(_startPlayback(_playRequestId, current.path));
   }
@@ -9486,6 +10603,9 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
   }
 
   Future<void> seek(double secs) async {
+    // 用户拖动进度意味着离开曲终位置：淡出增益立即复位，否则拖回中间
+    // 播放时会一直停在半音量。
+    _resetTransitionGain('进度跳转');
     final targetMs = max(0, (secs * 1000).round());
     _flushCurrentPlaybackStats();
     await _player.seek(Duration(milliseconds: targetMs));
@@ -9504,6 +10624,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
   }
 
   Future<void> next() async {
+    _resetTransitionGain('用户切下一首');
     if (VideoPlaybackSession.controller != null) {
       _flushCurrentPlaybackStats();
       await VideoPlaybackSession.stopForTrackAction();
@@ -9516,6 +10637,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
   Future<void> playIndex(int index) => _playAt(index);
 
   Future<void> previous() async {
+    _resetTransitionGain('用户切上一首');
     final video = VideoPlaybackSession.isFor(state.current?.path)
         ? VideoPlaybackSession.controller
         : null;
@@ -9750,6 +10872,34 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
   }
 
   Future<void> _onTrackEnd() async {
+    // 曲终事件已到：淡出若还没走完就直接进入「等切歌」；没淡过则保持满增益
+    // （没有可淡入的语义）。两种情况都交给状态机判断，曲终切歌卡住时由它
+    // 按超时把音量还回去，不再依赖额外的看门狗。
+    if (_transitionEngine.phase == SongTransitionPhase.tailFadeOut) {
+      _finishTransitionTail();
+    } else if (!_transitionEngine.keepGainForNextTrack) {
+      _resetTransitionGain('曲终（未淡出）', applyVolume: false);
+    }
+    // 交叉过渡已就绪/已开始：曲终由辅助实例接棒，主实例绝不能再走 _playAt
+    // 切歌，否则会把刚出声的下一曲 stop 掉（听感上就是交叉后突然断声）。
+    final auxIndex = _auxTargetIndex;
+    if (_auxSupported &&
+        auxIndex >= 0 &&
+        auxIndex < state.queue.length &&
+        (_auxCrossfading || _auxLoadedPath == state.queue[auxIndex].path)) {
+      if (!_auxCrossfading) {
+        _beginAuxFadeIn(auxIndex);
+        if (!_auxCrossfading) {
+          // 淡入未成立（实例状态异常）：落回常规切歌链路。
+          _cancelAuxCrossfade('曲终淡入未成立');
+        }
+      }
+      if (_auxCrossfading) {
+        _auxTrackEndedAtMs ??= _transitionClock.elapsedMilliseconds;
+        playbackChainLog('[歌曲过渡] 曲终事件到达，等待交叉过渡完成接管');
+        return;
+      }
+    }
     if (normalizePlayMode(state.playMode) == 1) {
       // 单曲循环：重播当前曲。原生 LoopMode.one 正常循环时 completed
       // 不会触发这里；走到此分支说明引擎已离开播放态（loop 失效或流
@@ -9771,6 +10921,9 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     }
     final next = _pickNextIndex();
     if (next < 0) {
+      // 队列到此为止：不会再有下一曲来消费淡入，增益必须还回去，否则这首
+      // 歌的「静音」会被带进下一次手动起播。
+      _resetTransitionGain('队列播放结束');
       await _player.pause();
       if (state.current != null) await seek(0);
       return;
@@ -9892,6 +11045,47 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     _externalResumeProbeTimer?.cancel();
     _externalResumeProbeTimer = null;
     _externalResumeProbeToken++;
+    _transitionTicker?.cancel();
+    _transitionTicker = null;
+    // 辅助播放器（双实例过渡）：dispose 期间必须同步释放，否则 Provider
+    // 容器销毁后原生 player 仍常驻（真机表现为拖后台后音频进程不退出）。
+    _stopAuxTicker();
+    _auxReleaseTimer?.cancel();
+    _auxReleaseTimer = null;
+    final auxAtDispose = _auxPlayer;
+    _auxPlayer = null;
+    _auxLoadedPath = null;
+    _auxFromPath = null;
+    final auxProxyAtDispose = _auxProxyUrl;
+    _auxProxyUrl = null;
+    _auxCrossfading = false;
+    _auxPromoting = false;
+    _auxTargetIndex = -1;
+    _auxFadeInStartedMs = null;
+    _auxTrackEndedAtMs = null;
+    if (auxAtDispose != null) {
+      playbackChainLog('[歌曲过渡] 辅助播放器释放（Provider dispose）');
+      unawaited(() async {
+        try {
+          await auxAtDispose.stop().timeout(_auxStopTimeout);
+        } catch (_) {}
+        var disposed = false;
+        try {
+          await auxAtDispose.dispose().timeout(_auxDisposeTimeout);
+          disposed = true;
+        } catch (_) {}
+        if (auxProxyAtDispose != null) {
+          CloudPlaybackProxy.instance
+              .releaseByUrl(auxProxyAtDispose, label: 'Provider dispose');
+        }
+        if (!disposed && xyHasAuxiliaryPlayer) {
+          _forceReclaimAuxSlot('Provider dispose 未确认拆除');
+        }
+      }());
+    } else if (auxProxyAtDispose != null) {
+      CloudPlaybackProxy.instance
+          .releaseByUrl(auxProxyAtDispose, label: 'Provider dispose');
+    }
     _player.dispose();
     super.dispose();
   }

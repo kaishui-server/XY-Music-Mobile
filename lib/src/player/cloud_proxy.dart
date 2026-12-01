@@ -150,6 +150,27 @@ class CloudPlaybackProxy {
         '${Uri.encodeComponent(filename)}';
   }
 
+  /// 注销一条已登记的直链（入参为 [register] 返回的本地代理 URL，按其中的
+  /// token 反查）。
+  ///
+  /// 双实例过渡会给辅助播放器额外登记一条直链：辅助实例释放后若不同步
+  /// 注销，它会一直占着 LRU 的一格，把仍在出声的主路 token 推向淘汰线——
+  /// 被淘汰的主路 token 会让后续 Range 续传落到「未知 token（本地404）」，
+  /// 听感即播到一半突然失败。文本标签不参与判定，只按 token 精确删除。
+  void releaseByUrl(String proxyUrl, {String label = '释放'}) {
+    final segs = Uri.tryParse(proxyUrl)?.pathSegments ?? const <String>[];
+    if (segs.isEmpty) return;
+    final token = segs.length > 2 ? segs[segs.length - 2] : segs.last;
+    if (token.isEmpty) return;
+    final task = _tasks.remove(token);
+    if (task == null) return;
+    playbackChainLog(
+      '[播放链路] 代理注销 $label(${task.label}) '
+      'token=…${token.length > 4 ? token.substring(token.length - 4) : token} '
+      '剩余=${_tasks.length}',
+    );
+  }
+
   Future<int> _ensureServer() async {
     final existing = _server;
     if (existing != null) return _port;

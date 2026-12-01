@@ -24,6 +24,61 @@ enum PlayerCoverStyle { classic, circle, immersive, vinyl }
 /// 淡入淡出（两页交叉淡化）。
 enum PageTransitionMode { slide, stack, fade }
 
+/// 歌曲过渡方式：曲终切歌时的衔接策略。
+///
+/// - [off]：关闭，曲终直接切歌，与原行为完全一致；
+/// - [crossfade]：淡入淡出，曲尾把上一首淡出到静音，新曲起播后淡入；
+/// - [automix]：智能过渡，按当前曲长度自动决定过渡时长，短曲短过渡、
+///   长曲长过渡，避免 30 秒试听曲被 10 秒过渡吃掉。
+///
+/// 注意：本工程受 `just_audio_background` 单播放器限制，做不到「上一首
+/// 淡出的同时下一首淡入」的真·交叉淡化（见 song_transition.dart 注释），
+/// 描述文案不要写成两路同时出声，否则与听感不符。
+enum SongTransitionMode {
+  off('关闭', '歌曲之间直接衔接，不做淡入淡出'),
+  crossfade('淡入淡出', '曲尾淡出上一首，新曲起播后淡入'),
+  automix('智能过渡', '按歌曲长度自动决定过渡长度');
+
+  const SongTransitionMode(this.label, this.description);
+
+  /// 设置页展示名。
+  final String label;
+
+  /// 设置页一行说明。
+  final String description;
+
+  bool get enabled => this != SongTransitionMode.off;
+
+  /// 持久化值解析：未知/损坏值回退关闭，避免旧版本升级后行为突变。
+  static SongTransitionMode fromName(String? raw) {
+    final name = raw?.trim() ?? '';
+    for (final mode in SongTransitionMode.values) {
+      if (mode.name == name) return mode;
+    }
+    return SongTransitionMode.off;
+  }
+}
+
+/// 歌曲过渡时长的可调范围（秒）：与 olbyine-music 的 2.5~10 秒口径一致，
+/// 显式档位放宽到 1~12 秒以覆盖「短曲快速收尾」与「长曲顺滑过渡」两端。
+const int kSongTransitionMinSeconds = 1;
+const int kSongTransitionMaxSeconds = 12;
+const int kSongTransitionDefaultSeconds = 5;
+
+/// 过渡时长的可选档位（秒）：设置页下拉直接用这份清单，取值也统一收敛到
+/// 最近的档位，避免出现「下拉框的当前值不在选项里」这类崩溃。
+const List<int> kSongTransitionSecondsOptions = [2, 3, 4, 5, 6, 8, 10];
+
+/// 把任意秒数收敛到 [kSongTransitionSecondsOptions] 中最近的一档。
+int snapSongTransitionSeconds(int raw) {
+  final value = raw.clamp(kSongTransitionMinSeconds, kSongTransitionMaxSeconds);
+  var best = kSongTransitionSecondsOptions.first;
+  for (final option in kSongTransitionSecondsOptions) {
+    if ((option - value).abs() < (best - value).abs()) best = option;
+  }
+  return best;
+}
+
 /// 自定义壁纸（图片或视频动态背景）的铺放方式。
 ///
 /// - [cover] 居中裁剪：等比放大到铺满屏幕后居中裁掉溢出的部分（默认，
@@ -363,6 +418,9 @@ class AppSettings {
     this.desktopLyricsVerticalPercent = 90.0,
     this.skipHeadSeconds = 0.0,
     this.skipTailSeconds = 0.0,
+    // 歌曲过渡（曲尾淡出 + 起播淡入）：默认关闭，保证升级后听感与旧版一致。
+    this.songTransitionMode = SongTransitionMode.off,
+    this.songTransitionSeconds = kSongTransitionDefaultSeconds,
     this.miniPlayerOverlayEnabled = false,
     this.downloadPath = '',
     this.downloadQuality = '320k',
@@ -552,6 +610,13 @@ class AppSettings {
   /// 播放跳过尾部秒数：播放到「总时长 - 该秒」时视为播放完成并切歌。
   final double skipTailSeconds;
 
+  /// 歌曲过渡方式：关闭 / 淡入淡出 / 智能过渡（见 [SongTransitionMode]）。
+  final SongTransitionMode songTransitionMode;
+
+  /// 歌曲过渡时长（秒）：[SongTransitionMode.crossfade] 下为固定淡化时长；
+  /// [SongTransitionMode.automix] 下作为上限参考，实际时长按曲长自动收敛。
+  final int songTransitionSeconds;
+
   /// 迷你播放器悬浮窗：开启后通知栏单击媒体卡片会弹出系统级浮窗，浮窗内的
   /// 封面/标题/进度条与切歌按钮均可直接操作，无需切回应用。默认关闭。
   final bool miniPlayerOverlayEnabled;
@@ -683,6 +748,8 @@ class AppSettings {
     double? desktopLyricsVerticalPercent,
     double? skipHeadSeconds,
     double? skipTailSeconds,
+    SongTransitionMode? songTransitionMode,
+    int? songTransitionSeconds,
     bool? miniPlayerOverlayEnabled,
     String? downloadPath,
     String? downloadQuality,
@@ -812,6 +879,9 @@ class AppSettings {
           desktopLyricsVerticalPercent ?? this.desktopLyricsVerticalPercent,
       skipHeadSeconds: skipHeadSeconds ?? this.skipHeadSeconds,
       skipTailSeconds: skipTailSeconds ?? this.skipTailSeconds,
+      songTransitionMode: songTransitionMode ?? this.songTransitionMode,
+      songTransitionSeconds:
+          songTransitionSeconds ?? this.songTransitionSeconds,
       miniPlayerOverlayEnabled:
           miniPlayerOverlayEnabled ?? this.miniPlayerOverlayEnabled,
       downloadPath: downloadPath ?? this.downloadPath,
@@ -1005,6 +1075,13 @@ class SettingsNotifier extends AsyncNotifier<AppSettings> {
           (prefs.getDouble('skipHeadSeconds') ?? 0.0).clamp(0.0, 3600.0).toDouble(),
       skipTailSeconds:
           (prefs.getDouble('skipTailSeconds') ?? 0.0).clamp(0.0, 3600.0).toDouble(),
+      songTransitionMode: SongTransitionMode.fromName(
+        prefs.getString('songTransitionMode'),
+      ),
+      songTransitionSeconds: snapSongTransitionSeconds(
+        prefs.getInt('songTransitionSeconds') ??
+            kSongTransitionDefaultSeconds,
+      ),
       miniPlayerOverlayEnabled:
           prefs.getBool('miniPlayerOverlayEnabled') ?? false,
       downloadPath: prefs.getString('downloadPath') ?? '',
@@ -1293,6 +1370,8 @@ class SettingsNotifier extends AsyncNotifier<AppSettings> {
       ),
       prefs.setDouble('skipHeadSeconds', next.skipHeadSeconds),
       prefs.setDouble('skipTailSeconds', next.skipTailSeconds),
+      prefs.setString('songTransitionMode', next.songTransitionMode.name),
+      prefs.setInt('songTransitionSeconds', next.songTransitionSeconds),
       prefs.setBool(
         'miniPlayerOverlayEnabled',
         next.miniPlayerOverlayEnabled,
@@ -1775,6 +1854,22 @@ class SettingsNotifier extends AsyncNotifier<AppSettings> {
     (state.valueOrNull ?? const AppSettings()).copyWith(
       skipHeadSeconds: headSeconds.clamp(0.0, 3600.0).toDouble(),
       skipTailSeconds: tailSeconds.clamp(0.0, 3600.0).toDouble(),
+    ),
+  );
+
+  /// 设置歌曲过渡方式（关闭 / 淡入淡出 / 智能过渡）。
+  Future<void> setSongTransitionMode(SongTransitionMode mode) => _save(
+    (state.valueOrNull ?? const AppSettings()).copyWith(songTransitionMode: mode),
+  );
+
+  /// 设置歌曲过渡时长（秒）：越界值收敛到 1~12 秒，避免 0 秒「过渡」
+  /// 与超过短曲长度的过渡时长。
+  Future<void> setSongTransitionSeconds(int seconds) => _save(
+    (state.valueOrNull ?? const AppSettings()).copyWith(
+      songTransitionSeconds: snapSongTransitionSeconds(seconds).clamp(
+        kSongTransitionMinSeconds,
+        kSongTransitionMaxSeconds,
+      ),
     ),
   );
 

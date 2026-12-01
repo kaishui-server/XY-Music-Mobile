@@ -128,22 +128,19 @@ class XyTabBarView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final tab = controller ?? DefaultTabController.of(context);
-    final progress = tab.animation;
+    // 分页固定走原生水平滑动，不再套 [XyPagedPage] 的「原位交叉淡化 /
+    // 层叠」：TabBarView 本身就是横向滑动容器，套上淡化后两页会在同一
+    // 位置同时半透明叠在一起，且与 TabBar 指示条的横向滑动方向相反，
+    // 真机录屏表现为切页重影、内容错位、以及两边透明度都偏低时露出
+    // 页面底色的白闪（2026-12 反馈「页面切换有点乱，还有闪烁」）。
+    // 全局「页面切换动画」设置因此只作用于页面路由（push/pop）。
     return TabBarView(
       controller: tab,
       physics: physics,
       dragStartBehavior: dragStartBehavior,
       viewportFraction: viewportFraction,
       clipBehavior: clipBehavior,
-      children: [
-        for (var index = 0; index < children.length; index++)
-          XyPagedPage(
-            index: index,
-            animation: progress,
-            pageValue: () => progress?.value,
-            child: children[index],
-          ),
-      ],
+      children: children,
     );
   }
 }

@@ -52,14 +52,20 @@ import 'shell.dart';
 /// 常规页面工厂：转场统一由全局「页面切换动画」设置决定
 /// （[xyPageTransition] 按平移 / 层叠 / 淡入淡出分发）。除「设置根页 → 设置
 /// 详情页」这一层用展开转场外，其余层级（含设置详情页的下一级）都走这里。
-Page<void> _instantPage(GoRouterState state, Widget child) =>
-    CustomTransitionPage<void>(
-      key: state.pageKey,
-      transitionDuration: xyPageTransitionDuration,
-      reverseTransitionDuration: xyPageReverseTransitionDuration,
-      transitionsBuilder: xyPageTransition,
-      child: child,
-    );
+///
+/// 若本次导航正好落在本页（叶子页），顺手丢弃没被消费的展开起点：这种
+/// 落点没有展开页去接这个矩形，留着会在快照有效期（1.5 秒）内被下一次
+/// 无关导航误用。
+Page<void> _instantPage(GoRouterState state, Widget child) {
+  SettingsExpandOriginRegistry.discardPendingForNavigation(state);
+  return CustomTransitionPage<void>(
+    key: state.pageKey,
+    transitionDuration: xyPageTransitionDuration,
+    reverseTransitionDuration: xyPageReverseTransitionDuration,
+    transitionsBuilder: xyPageTransition,
+    child: child,
+  );
+}
 
 /// 一级页（设置根页 / 账号根页）专用页面工厂，兼顾两个方向：
 ///
@@ -70,12 +76,17 @@ Page<void> _instantPage(GoRouterState state, Widget child) =>
 /// 2. 被下级展开页覆盖时**不再播放二级全局转场**，而是按同一矩形做挖洞互补
 ///    裁剪（见 [xySettingsRootCoverTransition]）——矩形之外绘制本页，矩形之内
 ///    留给详情页，矩形缩到哪本页就露出到哪，两层不会文字叠加。
+///
+/// 起点只在**本次导航落点就是本页**时才消费：点「账号编辑 / 云同步 / 平台账号 /
+/// 云绑定」时 go_router 会连带重跑本页（账号根页）的 pageBuilder，若本页先
+/// 把起点取走，真正的子页就只能退化成全局转场，同时本页还按展开矩形挖洞，
+/// 两层叠加。父页只做被覆盖方，不参与入场动画。
 Page<void> _expandPage(
   GoRouterState state,
   Widget child, {
   bool hideUnderPlainCover = false,
 }) {
-  final origin = SettingsExpandOriginRegistry.take();
+  final origin = SettingsExpandOriginRegistry.claimForNavigation(state);
   final expanded = origin != null;
   return CustomTransitionPage<void>(
     key: state.pageKey,
@@ -171,8 +182,14 @@ Page<void> _playerSheetPage(GoRouterState state, Widget child) =>
 ///
 /// 该工厂只用于设置根页的直接下一级（含从设置进入的账号页）。设置详情页
 /// 再往下的路由（如任务详情、关于页里的第三方许可）一律 [_instantPage]。
+///
+/// 与 [_expandPage] 同理，起点只由**本次导航落点页**消费：账号根页下的
+/// 「账号编辑 / 云同步 / 平台账号 / 云绑定」被 push 时，账号根页也会被重跑，
+/// 不能让它先把起点吃掉，否则这几个子页会退回全局「页面切换动画」并与根页
+/// 的挖洞裁剪叠加。这样这些子页的转场与「设置根页 → 设置详情页」完全一致：
+/// 只播展开 / 收起动画，全局过渡动画不参与。
 Page<void> _settingsExpandPage(GoRouterState state, Widget child) {
-  final origin = SettingsExpandOriginRegistry.take();
+  final origin = SettingsExpandOriginRegistry.claimForNavigation(state);
   // 没有设置行起点：不属于「设置根页 → 详情页」这一层，按全局转场处理。
   if (origin == null) return _instantPage(state, child);
   // 详情页本体保持透明（与根页共底壳层壁纸），页面直接参与矩形生长 /
@@ -194,6 +211,24 @@ Page<void> _settingsExpandPage(GoRouterState state, Widget child) {
     child: child,
   );
 }
+
+/// 测试专用入口：直接复用生产的三个页面工厂，供路由级测试验证
+/// 「展开起点只由本次导航落点页消费」的口径（见
+/// [SettingsExpandOriginRegistry.claimForNavigation]）。
+@visibleForTesting
+Page<void> debugInstantPageFor(GoRouterState state, Widget child) =>
+    _instantPage(state, child);
+
+@visibleForTesting
+Page<void> debugExpandPageFor(
+  GoRouterState state,
+  Widget child, {
+  bool hideUnderPlainCover = false,
+}) => _expandPage(state, child, hideUnderPlainCover: hideUnderPlainCover);
+
+@visibleForTesting
+Page<void> debugSettingsExpandPageFor(GoRouterState state, Widget child) =>
+    _settingsExpandPage(state, child);
 
 /// 主路由：使用 StatefulShellRoute 保持各一级页面状态。
 ///

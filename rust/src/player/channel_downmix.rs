@@ -107,8 +107,9 @@ mod tests {
         let frame = [1.0, 0.0, 0.5, 0.4, 0.6, 0.8];
         let (l, r) = downmix_frame(&frame);
         let s = std::f32::consts::FRAC_1_SQRT_2;
-        assert!((l - (1.0 + 0.5 * s + 0.6 * s + 0.2)).abs() < 1e-6);
-        assert!((r - (0.0 + 0.5 * s + 0.8 * s + 0.2)).abs() < 1e-6);
+        // 系数正确性：断言与软膝限幅组合后的值（下混和超过 0.9 会进软膝）
+        assert!((l - saturate(1.0 + 0.5 * s + 0.6 * s + 0.2)).abs() < 1e-6);
+        assert!((r - saturate(0.0 + 0.5 * s + 0.8 * s + 0.2)).abs() < 1e-6);
     }
 
     #[test]
