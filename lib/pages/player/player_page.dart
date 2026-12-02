@@ -2479,9 +2479,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         }
       } catch (_) {}
     }
-    if (!cached) XyNotice.show(context, message: '正在读取插件支持的音质…');
     final qualities = await _discoverQualityOptions(item, preferred: current);
     if (!mounted) return;
+    if (!cached) XyNotice.show(context, message: '正在读取插件支持的音质…');
     // 音质菜单右侧文件大小：有损档位先用码率×时长估算占位，无损/未知
     // 档位随后异步探测真实直链大小（成功无 ≈ 前缀，探测中显示进度圈）。
     final qualitySizes = <String, _QualitySize?>{};
@@ -10225,7 +10225,8 @@ class _TimedLyricTextState extends ConsumerState<_TimedLyricText>
     // TickerMode 关闭时不该 start：那时 start 只能得到一个 muted 的
     // 「假 active」Ticker（isActive=true 但永不 tick），反而让上面的
     // 幂等判断失效；恢复可见后由 build 重新调用本方法重启。
-    if (!TickerMode.of(context)) {
+    final _tm = TickerMode.valuesOf(context);
+    if (!_tm.enabled) {
       // 已经 active 的 Ticker 被 TickerMode mute 后会长期停在
       // 「isActive=true 但零 tick」的假活状态：既白占探针的活跃计数
       // （act(tickers) 虚高、与 frames 不成比例），又让上面的幂等短路
