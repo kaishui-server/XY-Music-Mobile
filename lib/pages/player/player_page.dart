@@ -6635,7 +6635,14 @@ class _MorphAwareBackdrop extends StatefulWidget {
 }
 
 class _MorphAwareBackdropState extends State<_MorphAwareBackdrop> {
-  static const _restoreDelay = Duration(milliseconds: 160);
+  /// 落定后延迟一小段再启动「完整背景淡入」：完整背景要新建封面（在线
+  /// 封面还要走 Rust 代理 + base64 全量解码）并做一次全屏 sigma 32 模糊的
+  /// 首帧栅格化，放在落定帧会和「转场结束」叠成一次新的卡顿。
+  ///
+  /// 160ms → 60ms：切回完整背景现在由 [_BackdropCrossfade] 用 340ms 的
+  /// 交叉淡化完成，延迟只为错开那一帧的首栅格化，不必再留这么长的空白
+  /// （否则落定后近半秒背景仍是纯色，观感同样像「分两段」）。
+  static const _restoreDelay = Duration(milliseconds: 60);
 
   bool _lite = xyPlayerSheetMorphing.value;
   Timer? _restoreTimer;
@@ -6710,32 +6717,56 @@ class PlayerDetailBackground extends ConsumerWidget {
       _ => BoxFit.cover,
     };
 
-    final backdrop = switch (mode) {
-      // 封面模糊背景已移除：统一回退为氛围背景。
-      PlayerDetailBackgroundMode.coverBlur => _ambientBackdrop(current),
-      PlayerDetailBackgroundMode.wallpaperBlur =>
-        wallpaperPath.isEmpty
-            ? _ambientBackdrop(current)
-            // 轻量模式下去掉壁纸模糊（转场期每帧重栅格化太贵），
-            // 图片本体保留，落定后再叠回模糊。
-            : _wallpaperBackdrop(
-                wallpaperPath,
-                wallpaperBlur,
-                blurred: !lite,
-                fit: wallpaperFit,
-              ),
-      PlayerDetailBackgroundMode.flowingLight => _ambientBackdrop(current),
-      PlayerDetailBackgroundMode.customImage =>
-        detailImagePath.isEmpty
-            ? _ambientBackdrop(current)
-            : _wallpaperBackdrop(
-                detailImagePath,
-                wallpaperBlur,
-                blurred: false,
-              ),
-      // 粒子动效已移除：持久化旧值归一化为氛围背景。
-      PlayerDetailBackgroundMode.particle => _ambientBackdrop(current),
-    };
+    // 背景本体分「轻量 / 完整」两版构建，交给 [_BackdropCrossfade] 交叉
+    // 淡化。此前是按 lite 布尔直接换 widget：展开转场落定（lite→false）
+    // 那一帧纯色底会硬切成封面模糊背景、收起起步（lite→true）那一帧又
+    // 硬切回纯色底，两端都没有过渡，观感就是「颜色突然变成播放页背景」。
+    Widget buildBackdrop(bool light) {
+      final blurred = !light;
+      return switch (mode) {
+        // 封面模糊背景已移除：统一回退为氛围背景。
+        PlayerDetailBackgroundMode.coverBlur => _ambientBackdrop(
+          current,
+          light,
+        ),
+        PlayerDetailBackgroundMode.wallpaperBlur =>
+          wallpaperPath.isEmpty
+              ? _ambientBackdrop(current, light)
+              // 轻量模式下去掉壁纸模糊（转场期每帧重栅格化太贵），
+              // 图片本体保留，落定后再叠回模糊。
+              : _wallpaperBackdrop(
+                  wallpaperPath,
+                  wallpaperBlur,
+                  blurred: blurred,
+                  fit: wallpaperFit,
+                ),
+        PlayerDetailBackgroundMode.flowingLight => _ambientBackdrop(
+          current,
+          light,
+        ),
+        PlayerDetailBackgroundMode.customImage =>
+          detailImagePath.isEmpty
+              ? _ambientBackdrop(current, light)
+              : _wallpaperBackdrop(
+                  detailImagePath,
+                  wallpaperBlur,
+                  blurred: false,
+                ),
+        // 粒子动效已移除：持久化旧值归一化为氛围背景。
+        PlayerDetailBackgroundMode.particle => _ambientBackdrop(
+          current,
+          light,
+        ),
+      };
+    }
+
+    // 完整版只在淡化进度 > 0 时才真正挂载（见 [_BackdropCrossfade]），
+    // 转场期间不会多出一份全屏 sigma-32 模糊栅格化。
+    final backdrop = _BackdropCrossfade(
+      lite: lite,
+      liteChild: buildBackdrop(true),
+      fullChild: buildBackdrop(false),
+    );
 
     // 氛围背景模式：底色是不透明封面模糊，亮色封面本身就很亮，再叠加
     // plus 混合的彩色 blob 后极易整屏过曝。保留深色压暗遮罩 + 底部
@@ -6830,8 +6861,107 @@ class PlayerDetailBackground extends ConsumerWidget {
     return image;
   }
 
-  Widget _ambientBackdrop(QueueItem? item) =>
-      _AmbientBackground(item: item, lite: lite);
+  /// 氛围背景。lite / full 两版会被同时构造（交叉淡化用），为了不让两份
+  /// 实例互相抢 Element，按 lite 打 key。
+  Widget _ambientBackdrop(QueueItem? item, bool lite) => _AmbientBackground(
+    key: ValueKey<bool>(lite),
+    item: item,
+    lite: lite,
+  );
+}
+
+/// 轻量背景 ↔ 完整背景的交叉淡化。
+///
+/// 形变转场期间详情页背景会降级为「不透明兜底色 + 氛围 blob」（见
+/// [PlayerDetailBackground.lite]），落定后再切回完整背景（封面重度模糊 /
+/// 模糊壁纸）。这个切换原先是一个布尔直接换 widget，落定那一帧纯色底会
+/// 一步跨到封面模糊背景、收起起步那一帧再一步跨回纯色底，两端都没有任何
+/// 中间态——用户看到的就是「动画中途颜色突然变成播放页背景」。
+///
+/// 这里让完整版按动画淡入淡出：轻量版常驻底层（成本只是一块纯色 + 一次已
+/// 缓存的 CustomPaint），完整版只在淡化进度 > 0 时挂载——转场期间仍只渲染
+/// 轻量那一份，不会多出一次全屏 sigma-32 模糊栅格化（这正是当初做 lite
+/// 降级的原因）；落定后从 0 渐显，收起时逐帧淡出，两端都连续。
+class _BackdropCrossfade extends StatefulWidget {
+  const _BackdropCrossfade({
+    required this.lite,
+    required this.liteChild,
+    required this.fullChild,
+  });
+
+  final bool lite;
+  final Widget liteChild;
+  final Widget fullChild;
+
+  /// 淡化时长：略长于展开转场的 420ms 尾段能在视觉上衔接，又不至于让
+  /// 落定后的背景显形拖沓。
+  static const Duration duration = Duration(milliseconds: 340);
+
+  @override
+  State<_BackdropCrossfade> createState() => _BackdropCrossfadeState();
+}
+
+class _BackdropCrossfadeState extends State<_BackdropCrossfade>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _blend;
+
+  @override
+  void initState() {
+    super.initState();
+    _blend = AnimationController(
+      vsync: this,
+      duration: _BackdropCrossfade.duration,
+      // 初值直接对齐当前状态：非转场进入详情页（morphing 为假）时首帧就是
+      // 完整背景，不额外播一次淡入。
+      value: widget.lite ? 0 : 1,
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant _BackdropCrossfade oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.lite == widget.lite) return;
+    if (widget.lite) {
+      // 收起起步：完整版逐帧淡出，交出纯色轻量底。
+      _blend.animateBack(
+        0,
+        duration: _BackdropCrossfade.duration,
+        curve: Curves.easeInCubic,
+      );
+    } else {
+      // 转场落定：完整版逐帧淡入。
+      _blend.animateTo(
+        1,
+        duration: _BackdropCrossfade.duration,
+        curve: Curves.easeOutCubic,
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _blend.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _blend,
+      builder: (context, _) {
+        final v = _blend.value;
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            // 轻量版常驻到淡化结束：它保证任何中间态都有一层不透明底，
+            // 不会因两层都不满而透出 Scaffold 底色。
+            if (v < 1) widget.liteChild,
+            if (v > 0) Opacity(opacity: v, child: widget.fullChild),
+          ],
+        );
+      },
+    );
+  }
 }
 
 /// 氛围背景取色未就绪或无封面时的回退色板。
@@ -6855,7 +6985,7 @@ Color? _parseHslColor(dynamic value) {
 }
 
 class _AmbientBackground extends ConsumerStatefulWidget {
-  const _AmbientBackground({required this.item, this.lite = false});
+  const _AmbientBackground({super.key, required this.item, this.lite = false});
 
   final QueueItem? item;
   final bool lite;
