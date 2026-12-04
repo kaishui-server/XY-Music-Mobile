@@ -67,7 +67,22 @@ void main() {
     ]) {
       expect(source.contains(group), isTrue, reason: '缺少能力分组 $group');
     }
-    // 能力为空时不裁剪（部分订阅源不带 capabilities 字段）。
-    expect(source.contains('!state.capabilities.length ||'), isTrue);
+    // 能力为空时不裁剪（部分订阅源不带 capabilities 字段）：该兜底已从
+    // 门面内的 `!state.capabilities.length ||` 前移到 deriveCapabilities，
+    // 由 handlers 反推可用能力，断言同步跟到新实现。
+    expect(source.contains('if (!usable.length)'), isTrue);
+  });
+
+  test('自带 media.resolve 的 provider 不再要求外部解密器', () {
+    final source = adapter.readAsStringSync();
+    // 自解密源（Baka[T] 系列，如 QQ音乐[T]）虽然也声明 media.prepare，
+    // 但取流/解密都在自家 media.resolve 里完成。若仍回传 needsResolver，
+    // 宿主会去插件目录找一个不存在的 resolver，播放链路上误报
+    // 「未绑定解密器：音源「QQ音乐[T]」需要 sourceId=qq.v1 的 resolver」。
+    expect(source.contains("!has('media.resolve')"), isTrue);
+    final guards = RegExp(
+      r"!digHandler\(state\.handlers,\s*'media\.resolve'\)",
+    ).allMatches(source).length;
+    expect(guards, 2, reason: 'needsResolver 的两处出口都要排除自带 resolve 的源');
   });
 }

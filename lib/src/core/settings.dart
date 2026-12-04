@@ -377,6 +377,9 @@ class AppSettings {
     this.playerCoverStyle = PlayerCoverStyle.classic,
     this.vinylTonearm = true,
     this.pageTransitionMode = PageTransitionMode.fade,
+    // 预测性返回手势（Android 14+）：系统左缘侧滑时，页面跟手后退并预览
+    // 上一页，松手后再提交或回弹。关闭后侧滑退回系统默认的直接返回。
+    this.predictiveBack = true,
     this.landscapeImmersiveLyrics = false,
     this.portraitImmersiveLyrics = true,
     this.homeModules = kDefaultHomeModules,
@@ -527,6 +530,10 @@ class AppSettings {
   /// 黑胶唱片封面是否显示唱针（复刻 BakaMusic 经典款唱针）。
   final bool vinylTonearm;
   final PageTransitionMode pageTransitionMode;
+
+  /// 预测性返回手势：系统侧滑时页面是否跟手后退并预览上一页
+  /// （仅 Android 14 / API 34 及以上生效）。
+  final bool predictiveBack;
 
   /// 横屏播放页沉浸式歌词：开启后右侧仅显示歌词，点按弹出播放栏。
   final bool landscapeImmersiveLyrics;
@@ -713,6 +720,7 @@ class AppSettings {
     PlayerCoverStyle? playerCoverStyle,
     bool? vinylTonearm,
     PageTransitionMode? pageTransitionMode,
+    bool? predictiveBack,
     bool? landscapeImmersiveLyrics,
     bool? portraitImmersiveLyrics,
     List<String>? homeModules,
@@ -823,6 +831,7 @@ class AppSettings {
       playerCoverStyle: playerCoverStyle ?? this.playerCoverStyle,
     vinylTonearm: vinylTonearm ?? this.vinylTonearm,
     pageTransitionMode: pageTransitionMode ?? this.pageTransitionMode,
+      predictiveBack: predictiveBack ?? this.predictiveBack,
       landscapeImmersiveLyrics:
           landscapeImmersiveLyrics ?? this.landscapeImmersiveLyrics,
       portraitImmersiveLyrics:
@@ -1006,6 +1015,7 @@ class SettingsNotifier extends AsyncNotifier<AppSettings> {
       pageTransitionMode: _pageTransitionModeFromInt(
         prefs.getInt('pageTransitionMode') ?? PageTransitionMode.fade.index,
       ),
+      predictiveBack: prefs.getBool('predictiveBack') ?? true,
       landscapeImmersiveLyrics:
           prefs.getBool('landscapeImmersiveLyrics') ?? false,
       portraitImmersiveLyrics:
@@ -1302,6 +1312,7 @@ class SettingsNotifier extends AsyncNotifier<AppSettings> {
       prefs.setInt('playerCoverStyle', next.playerCoverStyle.index),
       prefs.setBool('vinylTonearm', next.vinylTonearm),
       prefs.setInt('pageTransitionMode', next.pageTransitionMode.index),
+      prefs.setBool('predictiveBack', next.predictiveBack),
       prefs.setBool(
         'landscapeImmersiveLyrics',
         next.landscapeImmersiveLyrics,
@@ -1637,6 +1648,9 @@ class SettingsNotifier extends AsyncNotifier<AppSettings> {
     (state.valueOrNull ?? const AppSettings()).copyWith(
       pageTransitionMode: mode,
     ),
+  );
+  Future<void> setPredictiveBack(bool value) => _save(
+    (state.valueOrNull ?? const AppSettings()).copyWith(predictiveBack: value),
   );
   Future<void> setLandscapeImmersiveLyrics(bool value) => _save(
     (state.valueOrNull ?? const AppSettings()).copyWith(

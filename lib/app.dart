@@ -15,6 +15,7 @@ import 'src/deeplink/deep_link_handler.dart';
 import 'src/core/settings.dart';
 import 'src/logging/app_log_store.dart';
 import 'src/navigation/animated_page_route.dart';
+import 'src/navigation/predictive_back.dart';
 import 'src/library/library_provider.dart';
 import 'src/plugins/plugin_runtime.dart';
 import 'src/player/mini_player_overlay.dart';
@@ -410,6 +411,8 @@ class _XyMusicAppState extends ConsumerState<XyMusicApp>
     // 同步页面切换模式到路由层（transitionsBuilder 无法访问 ref）。
     xyPageTransitionMode =
         settings?.pageTransitionMode ?? PageTransitionMode.fade;
+    // 同步预测性返回开关到路由层（同上，路由层拿不到 ref）。
+    xyPredictiveBackEnabled = settings?.predictiveBack ?? true;
     final startup = widget.startupBackground;
     final backgroundPath =
         settings?.customBackgroundPath.trim() ?? startup?.path ?? '';

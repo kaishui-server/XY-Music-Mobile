@@ -233,6 +233,7 @@ class PluginMediaSource {
     this.headers = const {},
     this.lyrics = '',
     this.ekey,
+    this.cek,
   });
   final String url;
   final Map<String, String> headers;
@@ -241,6 +242,13 @@ class PluginMediaSource {
   /// QQ 音乐 QMC ekey（base64）：MusicFree 插件（L1/L2）的 getMediaSource
   /// 返回 *.mflac 加密流时携带；由回环代理边拉边解密（qmc_crypto.dart）。
   final String? ekey;
+
+  /// v2 契约的 CENC 内容密钥（16 字节内容密钥按 32 位小写 hex 表示，
+  /// 不带 0x 前缀）：上游给出 m4a 系加密流（media.prepare/resolve 返回
+  /// 顶层 cek）时由适配层透传。播放主链路目前按 QMC（ekey）逐块解密，
+  /// cek 在此保留完整通道，避免插件层已经拿到密钥却在跨 isolate 或
+  /// 结果整形时被丢掉。
+  final String? cek;
 }
 
 /// 播放源缓存的条目：inFlight 非空表示解析正在进行（并发调用直接
@@ -933,6 +941,11 @@ bool _looksLikeLxPlugin(String source) {
   // BakaMusic/MusicFree/LX）只在兼容判断里读取 globalThis.lx，主导出
   // 仍是 MusicFree 对象，若判为 LX 会用错误的契约驱动插件。
   if (PluginMetadata.looksLikeMusicFreeContract(source)) return false;
+  // 商业化装载器源（ikun/惜梦/HK）正文是 gzip 字节数组，扫不出任何契约
+  // 字面量，只能靠头部 loader 常量指纹归入 LX。规则与 PluginMetadata 共用
+  // 同一实现，避免分类分栏与运行期路由判断漂移（漂移会让插件进得了洛雪
+  // 分栏却在加载时被当成 MusicFree 解析而失败）。
+  if (PluginMetadata.looksLikeLxLoaderTemplate(source)) return true;
   final lower = source.toLowerCase();
   return lower.contains('lx.event.request') ||
       lower.contains('lx.event.on') ||
@@ -987,6 +1000,38 @@ const kHostLxSearchSources = [
 /// 汽水只做了单曲搜索，歌单侧未实现，单独成表以免选到汽水歌单时
 /// 触发 Rust 的 `Unknown lx source: qs`。
 const kHostLxPlaylistSources = ['kw', 'kg', 'tx', 'wy', 'mg'];
+
+/// 官方 `user-api-preload.js` 的 `allSources`：洛雪插件**声明层**的合法平台
+/// 全集。插件 `inited` 上报的 sources 只有落在这张表里才成立（`xm` 虽在
+/// 官方 `supportActions` 中但不在 `allSources`，永不生效）。
+///
+/// 与 [kHostLxSearchSources] 分工：
+///  - 本表 = 契约层，插件能声明什么；
+///  - [kHostLxSearchSources] = 宿主能力层，本机能搜什么（多出 `qs`/`jo`/
+///    `bili` 三个宿主直连平台，官方契约里没有，插件侧只能靠宿主能力兜底）。
+const kLxOfficialSources = ['kw', 'kg', 'tx', 'wy', 'mg', 'local'];
+
+/// 官方 `supportActions`：逐源动作白名单。插件自报 actions 与之求交集，
+/// 交集外的动作一律丢弃（`assets/lx_plugin_runtime.js` 侧执行同一张表）。
+const Map<String, List<String>> kLxSupportActions = {
+  'kw': ['musicUrl'],
+  'kg': ['musicUrl'],
+  'tx': ['musicUrl'],
+  'wy': ['musicUrl'],
+  'mg': ['musicUrl'],
+  'xm': ['musicUrl'],
+  'local': ['musicUrl', 'lyric', 'pic'],
+};
+
+/// 官方 `supportQualitys`：逐源音质白名单。五源四档，`local` 为空。
+const Map<String, List<String>> kLxSupportQualitys = {
+  'kw': ['128k', '320k', 'flac', 'flac24bit'],
+  'kg': ['128k', '320k', 'flac', 'flac24bit'],
+  'tx': ['128k', '320k', 'flac', 'flac24bit'],
+  'wy': ['128k', '320k', 'flac', 'flac24bit'],
+  'mg': ['128k', '320k', 'flac', 'flac24bit'],
+  'local': <String>[],
+};
 
 /// 订阅源平台代号 → 宿主码的别名归一化。
 ///
@@ -1101,6 +1146,12 @@ List<String> _extractLxQualitySourceKeys(String source) {
 List<String> debugDetectLxSources(String source, {String? name}) =>
     _detectLxSources(source, name: name);
 
+/// 纯静态的洛雪平台探测——**只在运行时拿不到 `inited` 时作降级兜底**
+/// （见 [PluginRuntimeService.resolveLxSearchSources]）。
+///
+/// 判定权已改为「运行时 inited 优先」：静态正则只是脚本里能看到的线索，
+/// 不能替代插件真正上报的 `lx.send('inited', { sources })`。`name` 参数
+/// 保留仅为兼容测试入口，不再参与推断（按显示名猜平台的分支已移除）。
 List<String> _detectLxSources(String source, {String? name}) {
   const supported = kHostLxSearchSources;
   // 优先取插件自报的音源：LX 插件通过
@@ -1131,22 +1182,13 @@ List<String> _detectLxSources(String source, {String? name}) {
     }
   }
   if (found.isNotEmpty) return found;
-  // 脚本里完全没有平台 key 时按插件名兜底推断（酷我/酷狗/QQ/网易/咪咕），
-  // 对齐 XianYu 的 lxPlatformCodeOf。
-  final byName = _lxPlatformCodeByName(name ?? '');
-  if (byName != null) return [byName];
+  // 静态探测到此为止：脚本里既没有 inited.sources 字面量，也没有
+  // MUSIC_QUALITY 这类平台→音质映射，也没有任何平台 key。
+  // 这里**不再按插件显示名猜平台**（原 XianYu `lxPlatformCodeOf` 等价实现
+  // 已移除）：插件名与实际支持平台无契约关系（同名聚合源可能只实现一个
+  // 平台，改名后猜错会把平台硬塞给插件），判定权归运行时 `inited`；
+  // 静态全部落空时返回宿主能力表，交由搜索阶段按宿主实现降级。
   return supported;
-}
-
-/// 按插件显示名推断 LX 平台码（XianYu `lxPlatformCodeOf` 的等价实现）。
-String? _lxPlatformCodeByName(String name) {
-  final lower = name.toLowerCase();
-  if (lower.contains('酷我') || lower.contains('kuwo')) return 'kw';
-  if (lower.contains('酷狗') || lower.contains('kugou')) return 'kg';
-  if (lower.contains('qq') || lower.contains('企鹅')) return 'tx';
-  if (lower.contains('网易') || lower.contains('netease')) return 'wy';
-  if (lower.contains('咪咕') || lower.contains('migu')) return 'mg';
-  return null;
 }
 
 /// 从 LX 插件脚本里静态提取 `sources: { ... }` 对象的顶层 key（音源名）。
@@ -1608,6 +1650,9 @@ class PluginRuntimeService {
   final Set<String> _loaded = {};
   final Set<String> _loadedLx = {};
   final Set<String> _loadedV2 = {};
+  /// 已按 sourceId 做过「找解密器」扫描的 provider：目录扫描 + 逐个求值
+  /// manifest 有明显开销，同一 provider 同一 sourceId 在运行时只做一次。
+  final Set<String> _resolverLookups = {};
   final Map<String, Future<void>> _loadTasks = {};
   final Map<String, Future<String>> _pluginSourceTasks = {};
   final Map<String, _NeteaseTrackMeta> _neteaseTrackMetaCache = {};
@@ -2162,8 +2207,94 @@ class PluginRuntimeService {
             throw Exception('插件「${plugin.name}」初始化失败：$detail');
           }
           _loadedV2.add(plugin.id);
+          // provider 只声明 media.prepare 时，真正产出播放地址的是另一个
+          // resolver 脚本；把同目录里能承接该 sourceId 的解密器一并装载，
+          // 适配层的绑定层才能完成 prepare → resolve 的接线。
+          if (decoded['needsResolver'] == true &&
+              '${decoded['resolverId'] ?? ''}'.trim().isEmpty) {
+            await _ensureV2Resolver(
+              plugin,
+              '${decoded['sourceId'] ?? ''}'.trim(),
+            );
+          }
         })
         .whenComplete(() => _loadTasks.remove('${plugin.id}:v2'));
+  }
+
+  /// 为只声明 `media.prepare` 的 v2 provider 找到并加载解密器（resolver）。
+  ///
+  /// v2 契约把加密源的播放拆成两个实体：provider 产播放上下文，resolver
+  /// 用 `media.resolve` 把上下文换成真实地址，两者的配对依据是
+  /// `provider.manifest.sourceId` ∈ `resolver.manifest.sources`。宿主只加载
+  /// 用户启用的那一个脚本，于是只启用 provider 时既没有 `media.resolve`
+  /// 也没有播放门面，Baka[T] 这类源必然「无声」。这里在插件目录内按
+  /// sourceId 找可承接的解密器，找到即装入同一运行时（不改变用户的启用
+  /// 列表，仅补齐依赖）。
+  Future<void> _ensureV2Resolver(
+    EnabledMusicPlugin provider,
+    String sourceId,
+  ) async {
+    if (sourceId.isEmpty) return;
+    if (!_resolverLookups.add('${provider.id}|$sourceId')) return;
+    final directory = Directory(p.dirname(provider.path));
+    if (!directory.existsSync()) return;
+    Map<String, Map<String, String>> savedVariables = const {};
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      savedVariables = readPluginUserVariables(prefs);
+    } catch (_) {
+      // 读不到用户变量时按空变量加载：解密器一般不需要配置。
+    }
+    final files = directory.listSync().whereType<File>().toList();
+    for (final file in files) {
+      if (p.extension(file.path).toLowerCase() != '.js') continue;
+      final id = p.basenameWithoutExtension(file.path);
+      if (id == provider.id) continue;
+      String source;
+      try {
+        source = await file.readAsString();
+      } catch (_) {
+        continue;
+      }
+      // 静态快筛：目录里可能有几十个插件，只用正则判断契约类型，
+      // 命中后才进 QuickJS 求值 manifest。
+      if (!PluginMetadata.parse(source).isBakaV2) continue;
+      final inspected = _inspectV2Plugin(id, source);
+      if (inspected == null) continue;
+      if (inspected['kind'] != 'resolver') continue;
+      final sources = inspected['sources'];
+      if (sources is! List) continue;
+      if (!sources.map((item) => '$item').contains(sourceId)) continue;
+      // 用户本就启用了这个解密器（只是加载顺序排在 provider 之后）：
+      // 绑定层是运行时动态查找，无需重复装载。
+      if (_loadedV2.contains(id)) return;
+      final result = _runtime!.evaluate(
+        '__xyLoadV2Plugin(${jsonEncode(id)},'
+        '${jsonEncode(source)},'
+        '${jsonEncode(jsonEncode(savedVariables[id] ?? const <String, String>{}))})',
+        sourceUrl: p.basename(file.path),
+      );
+      if (result.isError) continue;
+      final info = _decodeResult(result.stringResult);
+      if (info is! Map || info['ok'] != true) continue;
+      _loadedV2.add(id);
+      return;
+    }
+  }
+
+  /// 求值单个脚本的 manifest（不注册门面、不建 SDK 会话），用于在加载前
+  /// 判断某个插件是不是能承接指定 sourceId 的 resolver。
+  Map<String, dynamic>? _inspectV2Plugin(String id, String source) {
+    final runtime = _runtime;
+    if (runtime == null) return null;
+    final result = runtime.evaluate(
+      '__xyV2InspectPlugin(${jsonEncode(id)},${jsonEncode(source)})',
+      sourceUrl: '$id.inspect.js',
+    );
+    if (result.isError) return null;
+    final decoded = _decodeResult(result.stringResult);
+    if (decoded is! Map || decoded['ok'] != true) return null;
+    return Map<String, dynamic>.from(decoded);
   }
 
   Future<String> _loadPluginSource(EnabledMusicPlugin plugin) {
@@ -2185,6 +2316,107 @@ class PluginRuntimeService {
         return file.readAsString();
       },
     );
+  }
+
+  /// 运行时 `inited` 上报的平台清单（插件 id → 声明平台），进程内只探测一次。
+  final Map<String, List<String>> _lxRuntimeDeclared = {};
+  final Set<String> _lxRuntimeDeclaredProbed = {};
+
+  /// 解析洛雪插件**实际支持**的搜索平台：判定权归运行时 `inited`。
+  ///
+  /// 分层规则：
+  ///  - 官方六源（[kLxOfficialSources]）以内：以运行时 `inited.sources` 为
+  ///    准——插件没上报的平台即视为不支持。静态正则推断常常把「脚本里
+  ///    出现过的常量名」误当成平台，判定权交给脚本自报才与官方 preload
+  ///    的 `handleInit` 一致；
+  ///  - 官方六源以外（`qs`/`jo`/`bili`）：官方契约里没有这三家，插件侧
+  ///    只能靠宿主能力，仍按静态声明 + [kHostLxSearchSources] 兜底；
+  ///  - 运行时拿不到 `inited`（脚本初始化失败/超时/引擎不可用）：整体退回
+  ///    静态探测结果 [EnabledMusicPlugin.lxSources]，再退回宿主能力表。
+  Future<List<String>> resolveLxSearchSources(EnabledMusicPlugin plugin) async {
+    final staticSources = plugin.lxSources.isEmpty
+        ? kHostLxSearchSources
+        : plugin.lxSources;
+    final runtime = await _probeLxRuntimeDeclared(plugin);
+    // 拿不到声明，或脚本上报的平台被官方白名单全部裁掉（非官方契约写法）：
+    // 都视为「运行时没有可用判定」，整体退回静态/宿主能力。
+    if (runtime == null || runtime.isEmpty) return staticSources;
+    final hostExtras = [
+      for (final id in staticSources)
+        if (!kLxOfficialSources.contains(id)) id,
+    ];
+    final declared = [
+      for (final id in kHostLxSearchSources)
+        if (runtime.contains(id)) id,
+    ];
+    final merged = <String>[...declared, ...hostExtras];
+    return merged.isEmpty ? staticSources : merged;
+  }
+
+  /// 探测（并缓存）插件运行时 `inited` 声明的平台；返回 null 表示拿不到。
+  Future<List<String>?> _probeLxRuntimeDeclared(
+    EnabledMusicPlugin plugin,
+  ) async {
+    if (!plugin.isLx) return null;
+    if (_lxRuntimeDeclaredProbed.contains(plugin.id)) {
+      return _lxRuntimeDeclared[plugin.id];
+    }
+    _lxRuntimeDeclaredProbed.add(plugin.id);
+    try {
+      // 3s 上限：插件脚本首执行可能触发远端配置请求，不能让「读声明」
+      // 把搜索入口拖住；超时即按拿不到处理，走静态兜底。
+      await _ensureLxPlugin(plugin).timeout(const Duration(seconds: 3));
+    } catch (error) {
+      AppLogStore.instance.add(
+        '[LX声明] ${plugin.name} 运行时初始化失败，平台判定退回静态探测：$error',
+        level: AppLogLevel.warning,
+      );
+      return null;
+    }
+    final declared = await _readLxInitedSourceIds(plugin);
+    if (declared != null) _lxRuntimeDeclared[plugin.id] = declared;
+    return declared;
+  }
+
+  /// 读 `inited.sources` 的平台 key；`inited` 尚未到达时短等一次。
+  Future<List<String>?> _readLxInitedSourceIds(
+    EnabledMusicPlugin plugin,
+  ) async {
+    final id = jsonEncode(plugin.id);
+    final runtime = _runtime;
+    if (runtime == null) return null;
+    try {
+      final info = runtime.evaluate('__xyLxPluginInfo($id)');
+      if (!info.isError) {
+        final decoded = _decodeResult(info.stringResult);
+        if (decoded is Map) {
+          final ids = decoded['sourceIds'];
+          if (ids is List && ids.isNotEmpty) {
+            return [for (final item in ids) item.toString()];
+          }
+        }
+      }
+      // inited 是异步事件（聚合源要先拉远端配置），给一次短等；仍拿不到
+      // 就按「无声明」处理交给静态兜底，避免搜索入口被插件初始化拖住。
+      final promise = runtime.evaluate('__xyLxWaitInited($id,1500)');
+      if (promise.isError) return null;
+      final waited = await runtime.handlePromise(
+        promise,
+        timeout: const Duration(seconds: 2),
+      );
+      if (waited.isError) return null;
+      final payload = _decodeResult(waited.stringResult);
+      if (payload is! Map) return null;
+      final sources = payload['sources'];
+      if (sources is! Map) return const <String>[];
+      return [for (final key in sources.keys) key.toString()];
+    } catch (error) {
+      AppLogStore.instance.add(
+        '[LX声明] ${plugin.name} 读取 inited 失败：$error',
+        level: AppLogLevel.warning,
+      );
+      return null;
+    }
   }
 
   Future<void> _ensureLxPlugin(EnabledMusicPlugin plugin) {
@@ -3837,13 +4069,22 @@ class PluginRuntimeService {
     String keyword, {
     String? onlySource,
   }) async {
-    var sources = plugin.lxSources.isEmpty
-        ? kHostLxSearchSources
-        : plugin.lxSources
-              .where(kHostLxSearchSources.contains)
-              .toList(growable: false);
+    // 判定权归运行时 inited（见 [resolveLxSearchSources]）：只有插件真正
+    // 上报的平台才参与搜索。静态探测（含 MUSIC_QUALITY 反查）退为兜底，
+    // 只在运行时拿不到声明时生效，避免把脚本里出现过的常量名当成平台。
+    var sources = (await resolveLxSearchSources(plugin))
+        .where(kHostLxSearchSources.contains)
+        .toList(growable: false);
     if (onlySource != null && onlySource.isNotEmpty) {
-      sources = sources.contains(onlySource) ? [onlySource] : const [];
+      if (!sources.contains(onlySource)) {
+        // 运行时判定插件没有该平台（或该平台不在宿主能力内）：直接说清楚，
+        // 不要退回空搜索让界面显示「无结果」。
+        throw Exception(
+          '${plugin.name} 未声明 $onlySource 平台，'
+          '当前可用：${sources.isEmpty ? '无' : sources.join('/')}',
+        );
+      }
+      sources = [onlySource];
     }
     // 宿主内置搜索（Rust `lx_search`）只实现了 kHostLxSearchSources 内的
     // 平台，其余平台（ikun 的 git、lx-cit 的 bd 等）只在取播放
@@ -8077,11 +8318,17 @@ class PluginRuntimeService {
       }
     }
     final ekey = value['ekey']?.toString().trim() ?? '';
+    // v2 契约的 cek 是 32 位 hex 内容密钥（可能带 0x 前缀）。格式不符说明
+    // 上游给的不是有效密钥，按无 cek 处理，不把非法值透传到播放层。
+    final rawCek = value['cek']?.toString().trim().toLowerCase() ?? '';
+    final cekHex = rawCek.startsWith('0x') ? rawCek.substring(2) : rawCek;
+    final validCek = RegExp(r'^[0-9a-f]{32}$').hasMatch(cekHex) ? cekHex : '';
     return PluginMediaSource(
       url: _normalizeMediaUrl(url),
       headers: headers,
       lyrics: _extractLyricsWithTranslation(value),
       ekey: ekey.isEmpty ? null : ekey,
+      cek: validCek.isEmpty ? null : validCek,
     );
   }
 
@@ -9441,6 +9688,9 @@ class PluginRuntimeService {
           // 加密流时，代理层靠它做 QMC 逐块解密（此前仅序列化
           // url/headers/lyrics，真机上 ekey 恒为 null → Source error）。
           'ekey': source.ekey,
+          // cek 同理：v2 加密源（CENC/m4a 系）的密钥若不回传，主 isolate
+          // 侧的 PluginMediaSource 会重建为 null，播放层永远拿不到。
+          'cek': source.cek,
         };
         break;
       case 'probeMediaSource':
@@ -9592,6 +9842,9 @@ class PluginRuntimeService {
     _disposeRequested = false;
     _loaded.clear();
     _loadedLx.clear();
+    // 运行时回收后 inited 声明失效，下次搜索重新探测。
+    _lxRuntimeDeclared.clear();
+    _lxRuntimeDeclaredProbed.clear();
     _loadedV2.clear();
     _loadTasks.clear();
     _lxCallQueue.clear();
@@ -9626,6 +9879,9 @@ class PluginRuntimeService {
     _initializing = null;
     _loaded.clear();
     _loadedLx.clear();
+    // 运行时回收后 inited 声明失效，下次搜索重新探测。
+    _lxRuntimeDeclared.clear();
+    _lxRuntimeDeclaredProbed.clear();
     _loadedV2.clear();
     _loadTasks.clear();
     _lxCallQueue.clear();

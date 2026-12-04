@@ -68,6 +68,13 @@ class WebdavClient {
 
   static const Duration _timeout = Duration(seconds: 30);
 
+  /// 上传超时单独放宽。
+  ///
+  /// 备份文件含插件源码与歌单，体积可达数 MB；弱网下 30 秒会先触发
+  /// 超时，而服务器此时往往已经收完请求体并落盘，于是出现「文件其实
+  /// 已上传成功，界面却提示网络异常」的误判。上传因此单独给足时间。
+  static const Duration _uploadTimeout = Duration(seconds: 120);
+
   /// 只取目录/条目自身的属性，Depth 由调用方指定。
   static const String _propfindBody =
       '<?xml version="1.0" encoding="utf-8"?>'
@@ -130,6 +137,7 @@ class WebdavClient {
     String relativePath, {
     Map<String, String> headers = const {},
     String? body,
+    Duration? timeout,
   }) async {
     if (!isConfigured) {
       throw const WebdavException('请先填写服务器地址与账号');
@@ -138,9 +146,24 @@ class WebdavClient {
       ..headers.addAll(_authHeaders)
       ..headers.addAll(headers);
     if (body != null) request.bodyBytes = utf8.encode(body);
+    final deadline = timeout ?? _timeout;
     try {
-      final streamed = await _http.send(request).timeout(_timeout);
-      return await http.Response.fromStream(streamed);
+      final streamed = await _http.send(request).timeout(deadline);
+      final statusCode = streamed.statusCode;
+      // 状态行已经拿到，说明请求已被服务端受理并返回了结果；此后读响应体
+      // 失败（服务端提前关连接、keep-alive 被重置等）不该把这次请求判成
+      // 网络故障。GET 与 PROPFIND 的响应体承载业务数据，读取失败仍需如实
+      // 报错；PUT/MKCOL/DELETE 的响应体没有意义，退化为空响应体即可。
+      final bodyCritical = method == 'GET' || method == 'PROPFIND';
+      try {
+        return await http.Response.fromStream(streamed).timeout(deadline);
+      } on TimeoutException {
+        if (bodyCritical) rethrow;
+        return http.Response('', statusCode);
+      } on http.ClientException {
+        if (bodyCritical) rethrow;
+        return http.Response('', statusCode);
+      }
     } on TimeoutException {
       throw const WebdavException('连接超时，请检查网络或服务器地址');
     } on SocketException {
@@ -225,18 +248,71 @@ class WebdavClient {
   }
 
   /// 上传文件（UTF-8 JSON 文本）。
+  ///
+  /// 网络在中途断掉 / 请求超时并不代表服务器没收到内容——只要请求体被
+  /// 服务端完整接收并落盘，文件就在服务器上了。此时若直接把底层网络错误
+  /// 抛给界面，用户会看到「网络异常」，而实际上备份已经成功。因此在上传
+  /// 失败时先复核远端：文件存在且字节数一致，就按上传成功返回。
   Future<void> uploadFile(
     String remotePath,
     String content, {
     String contentType = 'application/json; charset=utf-8',
   }) async {
-    final response = await _send(
-      'PUT',
-      remotePath,
-      headers: {'Content-Type': contentType},
-      body: content,
-    );
-    _ensureSuccess(response, '上传备份');
+    final payload = utf8.encode(content);
+    try {
+      final response = await _send(
+        'PUT',
+        remotePath,
+        headers: {'Content-Type': contentType},
+        body: content,
+        timeout: _uploadTimeout,
+      );
+      _ensureSuccess(response, '上传备份');
+    } on WebdavException catch (error) {
+      // 401/403/404/507 是服务端明确拒绝（鉴权、路径、容量），文件不可能
+      // 落盘，直接原样抛出；其余情况（断连、超时、网关 5xx）都值得复核：
+      // 反向代理在上传超时后回 502，文件往往已经写进去了。
+      final code = error.statusCode;
+      final definitiveRejection =
+          code == 401 || code == 403 || code == 404 || code == 507;
+      if (definitiveRejection) rethrow;
+      if (await _isUploadedComplete(remotePath, payload.length)) return;
+      rethrow;
+    }
+  }
+
+  /// 复核远端文件是否已完整落盘（上传中断后的兜底判定）。
+  ///
+  /// 判定标准：条目存在且 `getcontentlength` 与本次上传的字节数一致。
+  /// 部分服务端对单文件 PROPFIND 不返回长度，此时只能按「存在」认定；
+  /// 这种情况宁可认为成功，也不要让用户误以为备份丢了。
+  Future<bool> _isUploadedComplete(String remotePath, int expectedBytes) async {
+    for (var attempt = 0; attempt < 2; attempt++) {
+      // 超时发生时服务端可能仍在写盘，稍等再查一次，避免误判失败。
+      if (attempt > 0) {
+        await Future<void>.delayed(const Duration(seconds: 2));
+      }
+      try {
+        final response = await _send(
+          'PROPFIND',
+          remotePath,
+          headers: const {
+            'Depth': '0',
+            'Content-Type': 'application/xml; charset=utf-8',
+          },
+          body: _propfindBody,
+        );
+        if (response.statusCode < 200 || response.statusCode >= 300) continue;
+        final text = utf8.decode(response.bodyBytes, allowMalformed: true);
+        final lengthText = _contentLengthTag.firstMatch(text)?.group(1)?.trim();
+        final length = int.tryParse(lengthText ?? '');
+        if (length == null) return true;
+        if (length == expectedBytes) return true;
+      } catch (_) {
+        // 复核本身失败时保持沉默，最终仍抛出原始上传错误。
+      }
+    }
+    return false;
   }
 
   /// 下载文件，按 UTF-8 解码返回文本。

@@ -359,6 +359,29 @@ class PluginMetadata {
     return hasExport && lower.contains('getmediasource');
   }
 
+  /// 洛雪「商业化装载器」模板指纹（不执行脚本）。
+  ///
+  /// ikun / 惜梦 / HK 等付费洛雪源并不是手写的 LX 脚本，而是把真正的
+  /// 业务逻辑打包成字节数组（`S = [31,139,...]` 的 gzip 负载）再在尾部
+  /// 解压重建，正文里既没有 `lx.send`、`lx.on`、`globalThis.lx`，也没有
+  /// `EVENT_NAMES` / `event_names` / `SERVER_SCRIPT_CONFIG` /
+  /// `getMediaSource` 等任何契约字面量，字符串扫描必然 0 命中，于是会被
+  /// 静默兜底成 MusicFree，进错插件分栏且加载即失败。
+  ///
+  /// 这类脚本的头部元数据由装载器模板固定生成，始终带一对 loader 常量：
+  /// `API_URL` / `API_KEY` / `SCRIPT_MD5` / `SCRIPT_VERSION`。其中
+  /// `SCRIPT_MD5` + `SCRIPT_VERSION` + `API_URL` 三件套同现，是模板的
+  /// 稳定指纹 —— 手写 MusicFree/LX 插件不会同时声明这三者（`API_URL`
+  /// 单独出现很常见，故必须三者齐全才成立，避免把普通插件误判成洛雪）。
+  ///
+  /// 本判定只负责「归入 LX 分栏」，真实平台与音质仍由运行期
+  /// `__bakaLxInitialize` / `inited.sources` 裁决，误放行的代价可控。
+  static bool looksLikeLxLoaderTemplate(String script) {
+    return script.contains('SCRIPT_MD5') &&
+        script.contains('SCRIPT_VERSION') &&
+        script.contains('API_URL');
+  }
+
   /// LX（洛雪）插件静态识别（不执行脚本），与 plugin_runtime 的
   /// _looksLikeLxPlugin 规则保持一致；压缩/混淆后的脚本可能写成
   /// globalThis['lx']，不能只认点号形式。
@@ -370,7 +393,8 @@ class PluginMetadata {
   static bool _detectLx(String script) {
     if (looksLikeMusicFreeContract(script)) return false;
     final lower = script.toLowerCase();
-    return lower.contains('lx.event.request') ||
+    return looksLikeLxLoaderTemplate(script) ||
+        lower.contains('lx.event.request') ||
         lower.contains('lx.event.on') ||
         lower.contains('globalthis.lx') ||
         RegExp(r'''globalthis\s*\[\s*['"]lx['"]\s*\]''').hasMatch(lower) ||
@@ -618,6 +642,12 @@ class PluginMetadata {
     'discovery.charts': const ['getTopLists'],
     'discovery.daily': const ['getDailyRecommendations'],
     'media.resolve': const ['getMediaSource'],
+    // v2 把加密源的播放拆成 provider（media.prepare 产 context）+
+    // resolver（media.resolve 出地址），宿主侧入口始终是 getMediaSource：
+    // 适配层的绑定层会在 provider 门面里做 prepare → resolve 接线。这里若
+    // 不映射，只声明 media.prepare 的加密源（Baka[T] 等）会被门控判成
+    // 「无播放能力」而根本不会被调用。
+    'media.prepare': const ['getMediaSource'],
     'media.video': const ['getMvSource'],
     'lyrics.get': lyricMethodNames,
     'comments.list': const ['getMusicComments'],

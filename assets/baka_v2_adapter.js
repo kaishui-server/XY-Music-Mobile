@@ -623,6 +623,21 @@
     };
   }
 
+  // 契约里 sdk.settings 是宿主 env 的只读副本（键值平铺 + 冻结）。此前
+  // 这里只给 {userVariables}，插件按 sdk.settings.apiKey / sdk.settings.token
+  // 直接取值时恒为 undefined，配置项等于失效。两种写法都支持：平铺键优先，
+  // 同时保留 userVariables 视图给按旧口径写的插件。
+  function buildSettingsView(vars) {
+    var view = {};
+    Object.keys(vars || {}).forEach(function (key) {
+      view[key] = vars[key];
+    });
+    if (!Object.prototype.hasOwnProperty.call(view, 'userVariables')) {
+      view.userVariables = vars || {};
+    }
+    return Object.freeze(view);
+  }
+
   function createSdk(userVariables) {
     var vars = {};
     Object.keys(userVariables || {}).forEach(function (key) {
@@ -726,7 +741,7 @@
       },
       crypto: cryptoBridge,
       log: logFn,
-      settings: { userVariables: vars },
+      settings: buildSettingsView(vars),
       storage: {
         get: function (key) {
           return Promise.resolve(storage.has(String(key))
@@ -756,7 +771,11 @@
       if (name === 'pako' && pakoDep) return pakoDep;
       throw new Error('v2 插件依赖暂不支持: ' + String(name));
     };
-    var factory = new Function(
+    // 必须走宿主捕获的原生构造器：洛雪兼容层会把 globalThis.Function 换成
+    // 拒绝函数（伪装官方客户端的反 eval 特征），loader 若直接 `new Function`
+    // 就会把伪装作用到自己身上，v2 插件在初始化阶段统一抛
+    // "Dynamic code execution is not allowed."。
+    var factory = new (globalThis.__xyRealFunction || Function)(
       'require',
       'module',
       'exports',
@@ -1035,6 +1054,43 @@
         delete manifest[name];
       }
     });
+    // 身份字段语义校验（references/contract.md）：kind 只取 provider /
+    // resolver；provider 必须声明 sourceId 且禁止 sources，resolver 必须
+    // 声明 sources 且禁止 sourceId。现网插件存在历史写法，这里只告警不
+    // 阻断——把「能出声但字段不严谨」的插件挡在门外代价更大。
+    var notes = [];
+    var declaredKind = String(manifest.kind || '').toLowerCase();
+    if (declaredKind && declaredKind !== 'provider' && declaredKind !== 'resolver') {
+      notes.push('kind 只能是 provider / resolver，实际为 ' + JSON.stringify(manifest.kind));
+    }
+    if (declaredKind === 'provider') {
+      if (!providerSourceId(manifest)) notes.push('provider 缺少 sourceId');
+      if (manifest.sources != null) notes.push('provider 不得声明 sources');
+    }
+    if (declaredKind === 'resolver') {
+      if (!resolverSources(manifest).length) notes.push('resolver 缺少 sources');
+      if (manifest.sourceId != null) notes.push('resolver 不得声明 sourceId');
+    }
+    var manifestId = manifest.id == null ? '' : String(manifest.id);
+    if (!manifestId) {
+      notes.push('缺少 id');
+    } else {
+      if (manifestId.length > 128) notes.push('id 超过 128 字节');
+      if (manifestId.split('.').length < 2) {
+        notes.push('id 至少两段（如 com.example.source）');
+      }
+    }
+    if (providerSourceId(manifest).length > 64) {
+      notes.push('sourceId 超过 64 字节');
+    }
+    if (notes.length) {
+      try {
+        console.log(
+          '[baka_v2] manifest 不规范（已容错加载，建议按契约修正）：' +
+            notes.join('；'),
+        );
+      } catch (_) {}
+    }
   }
 
   // capabilities 与 handlers 必须一致：声明了却没实现的能力会让宿主调用到
@@ -1079,6 +1135,162 @@
       throw new Error('v2 插件没有可用能力：capabilities 与 handlers 无法对应');
     }
     return usable;
+  }
+
+  // ---------------------------------------------------------------------------
+  // P0：provider ↔ resolver 绑定层
+  //
+  // v2 契约把「加密源」拆成两个实体：
+  //   provider（如 Baka[T]）只声明 media.prepare，产出播放上下文（context）；
+  //   resolver（解密器）只声明 media.resolve，吃 context 产出真实播放地址。
+  // 而宿主只认「一个音源一个 getMediaSource」，所以缺了这一层时 provider 既
+  // 没有 media.resolve 也没有门面方法，播放链路直接判「未提供 getMediaSource」。
+  // 本层负责：prepare → 查绑定 → 把 context 注入 resolver 的 media.resolve。
+  // ---------------------------------------------------------------------------
+
+  var bindings = new Map(); // providerId -> resolverPluginId（显式绑定）
+
+  // 契约前的插件没有 kind：provider 必带 sourceId 且禁止 sources，
+  // resolver 必带 sources 且禁止 sourceId，据此可安全推断。
+  function manifestKind(manifest) {
+    var kind = String((manifest && manifest.kind) || '').toLowerCase();
+    if (kind === 'provider' || kind === 'resolver') return kind;
+    var sources = manifest && manifest.sources;
+    if (Array.isArray(sources) && sources.length) return 'resolver';
+    return 'provider';
+  }
+
+  function providerSourceId(manifest) {
+    if (!manifest || manifest.sourceId == null) return '';
+    return String(manifest.sourceId).trim();
+  }
+
+  function resolverSources(manifest) {
+    if (!manifest || !Array.isArray(manifest.sources)) return [];
+    var out = [];
+    for (var i = 0; i < manifest.sources.length; i++) {
+      var text = manifest.sources[i] == null ? '' : String(manifest.sources[i]).trim();
+      if (text) out.push(text);
+    }
+    return out;
+  }
+
+  // 查找能承接该 provider 的解析器：显式绑定优先，其次按 sources 命中
+  // provider.sourceId 自动配对（后加载者胜出：订阅更新后通常是新实现）。
+  function findResolverState(providerState) {
+    var manifest = providerState.manifest || {};
+    var providerId = manifest.id == null ? '' : String(manifest.id);
+    var explicit = bindings.get(providerId);
+    if (explicit) {
+      var bound = states.get(String(explicit));
+      if (bound) return bound;
+    }
+    var sourceId = providerSourceId(manifest);
+    if (!sourceId) return null;
+    var matched = null;
+    states.forEach(function (other) {
+      if (!other || other === providerState) return;
+      if (other.kind !== 'resolver') return;
+      if (resolverSources(other.manifest).indexOf(sourceId) < 0) return;
+      matched = other;
+    });
+    return matched;
+  }
+
+  // 播放结果归一：契约要求 url/headers/quality 平铺，ekey（QMC2）与 cek
+  // （CENC，16 字节内容密钥按 32 位 hex 表示）同为顶层字段，不得嵌套。
+  function normalizeMediaResult(result) {
+    if (result == null) return null;
+    if (typeof result === 'string') {
+      var text = String(result).trim();
+      return text ? { url: text } : null;
+    }
+    if (typeof result !== 'object') return null;
+    var url = result.url == null ? '' : String(result.url).trim();
+    if (!url) return null;
+    var shaped = {};
+    Object.keys(result).forEach(function (name) {
+      shaped[name] = result[name];
+    });
+    shaped.url = url;
+    var ekey = result.ekey == null ? '' : String(result.ekey);
+    if (ekey) {
+      if (ekey.length > 16384) {
+        throw new Error(
+          '[temporary_unavailable] ekey 长度异常（' +
+            ekey.length + ' 字符，契约上限 16384）',
+        );
+      }
+      shaped.ekey = ekey;
+    } else {
+      delete shaped.ekey;
+    }
+    var cek = result.cek == null ? '' : String(result.cek).trim();
+    if (cek) {
+      var hex = cek.replace(/^0x/i, '');
+      if (!/^[0-9a-fA-F]{32}$/.test(hex)) {
+        throw new Error(
+          '[temporary_unavailable] cek 必须为 16 字节内容密钥（32 位 hex），' +
+            '实际为 ' + hex.length + ' 位',
+        );
+      }
+      shaped.cek = hex.toLowerCase();
+    } else {
+      delete shaped.cek;
+    }
+    return shaped;
+  }
+
+  // provider 侧播放解析：prepare 出 context → 交给绑定解析器 resolve。
+  function resolveProviderMedia(state, musicItem, quality) {
+    var entity = withProviderId(state, musicItem);
+    var requested = String(quality || '320k');
+    var prepare = digHandler(state.handlers, 'media.prepare');
+    if (!prepare) return Promise.resolve(null);
+    return Promise.resolve()
+      .then(function () {
+        return prepare({ entity: entity, quality: requested }, state.sdk);
+      })
+      .then(function (prepared) {
+        // 未拆分解密器的源可能在 prepare 里直接给地址，按结果透传。
+        var direct = normalizeMediaResult(
+          prepared && prepared.url ? prepared : null,
+        );
+        if (direct) return direct;
+        // null / 无 context：该音质不可用，交由宿主按降档候选继续尝试。
+        if (prepared == null) return null;
+        var context =
+          prepared && prepared.context !== undefined
+            ? prepared.context
+            : prepared;
+        if (context == null) return null;
+        var resolver = findResolverState(state);
+        if (!resolver) {
+          var sourceId = providerSourceId(state.manifest || {});
+          throw new Error(
+            '[temporary_unavailable] 未绑定解密器：音源「' +
+              (state.manifest.name || state.manifest.id) +
+              '」需要 sourceId=' +
+              (sourceId || '（未声明）') +
+              ' 的 resolver 插件，请到 设置 → 插件 启用对应的解密器后重试',
+          );
+        }
+        var resolveHandler = digHandler(resolver.handlers, 'media.resolve');
+        if (!resolveHandler) {
+          throw new Error(
+            '[temporary_unavailable] 解密器「' +
+              (resolver.manifest.name || resolver.manifest.id) +
+              '」未实现 media.resolve',
+          );
+        }
+        var request = { entity: entity, quality: requested, context: context };
+        if (prepared && prepared.format) {
+          request.format = String(prepared.format);
+        }
+        return Promise.resolve(resolveHandler(request, resolver.sdk)).then(
+          normalizeMediaResult,
+        );
+      });
   }
 
   function buildFacade(state) {
@@ -1224,8 +1436,24 @@
       methods.push('getTopLists');
     }
 
-    if (has('media.resolve')) {
+    // 播放门面两条来源都注册：
+    //   1) 只有 prepare、自身不出流的 provider → prepare 产 context 后交给
+    //      绑定解析器；
+    //   2) 自身实现 media.resolve 的源（resolver，或 T 系列这类自解密
+    //      provider）→ 直接 resolve，作为独立音源时的兼容路径。
+    if (has('media.resolve') || has('media.prepare')) {
+      // provider 自带 media.resolve 时它是「自解密源」（如 QQ音乐[T] 这类
+      // Baka[T] 系列：prepare 只吐瘦 context，真正的取流与解密都在自家
+      // resolve 里完成），此时必须走直连分支，不能硬拆成
+      // prepare → 外部 resolver，否则会误报「未绑定解密器」。
+      var providerRole =
+        state.kind === 'provider' &&
+        has('media.prepare') &&
+        !has('media.resolve');
       facade.getMediaSource = function (musicItem, quality) {
+        if (providerRole) {
+          return resolveProviderMedia(state, musicItem, quality);
+        }
         return Promise.resolve()
           .then(function () {
             return digHandler(state.handlers, 'media.resolve')(
@@ -1237,9 +1465,9 @@
             );
           })
           .then(function (result) {
-            // resolve 返回 {url, ekey?} 或 null（音质不支持/上游无结果），
-            // null 交由宿主按降档候选继续尝试。
-            return result == null ? null : result;
+            // resolve 返回 {url, headers?, quality?, ekey?, cek?} 或 null
+            //（音质不支持/上游无结果），null 交由宿主按降档继续尝试。
+            return normalizeMediaResult(result);
           });
       };
       methods.push('getMediaSource');
@@ -1453,6 +1681,7 @@
       var state = {
         id: key,
         manifest: manifest,
+        kind: manifestKind(manifest),
         capabilities: capabilities,
         handlers: handlers,
         sdk: createSdk(userVariables),
@@ -1484,6 +1713,8 @@
       if (info && info.ok === false) {
         throw new Error(errorMessage(info.error));
       }
+      var boundResolver =
+        state.kind === 'provider' ? findResolverState(state) : null;
       return safeJson({
         ok: true,
         adapter: ADAPTER_VERSION,
@@ -1495,6 +1726,18 @@
         // v2 契约废止了 platform 字段：宿主仍按 platform 做展示名/图标回落，
         // 这里用 name 兜底，避免出现空平台名。
         platform: manifest.name || manifest.id || '',
+        // 绑定信息回传宿主：只有「只声明 media.prepare、自身不实现
+        // media.resolve」的 provider 才需要外部解密器；自带 resolve 的
+        // 自解密源（如 QQ音乐[T]）不能回传 needsResolver，否则宿主会去
+        // 插件目录里找一个根本不存在的 resolver，最终在播放链路上误报。
+        kind: state.kind,
+        sourceId: providerSourceId(manifest),
+        sources: resolverSources(manifest),
+        needsResolver:
+          state.kind === 'provider' &&
+          capabilities.indexOf('media.prepare') >= 0 &&
+          !digHandler(state.handlers, 'media.resolve'),
+        resolverId: boundResolver ? boundResolver.id : '',
         capabilities: capabilities,
         methods: state.methods,
       });
@@ -1541,14 +1784,90 @@
   globalThis.__xyV2PluginInfo = function (id) {
     var state = states.get(String(id));
     if (!state) return safeJson({ ok: false, error: 'v2 插件尚未加载' });
+    var resolver = state.kind === 'provider' ? findResolverState(state) : null;
     return safeJson({
       ok: true,
       adapter: ADAPTER_VERSION,
       pluginId: state.id,
       apiVersion: Number(state.manifest.apiVersion) || 2,
+      kind: state.kind,
+      sourceId: providerSourceId(state.manifest),
+      sources: resolverSources(state.manifest),
+      resolverId: resolver ? resolver.id : '',
       capabilities: state.capabilities,
       methods: state.methods,
       pages: Array.from(state.cursorChains.keys()).length,
     });
+  };
+
+  // 绑定管理：宿主/诊断用。provider 与 resolver 分属两个脚本文件时，
+  // 自动配对靠 manifest.sourceId ↔ manifest.sources，显式绑定可覆盖。
+  globalThis.__xyV2Bind = function (providerId, resolverId) {
+    var provider = states.get(String(providerId));
+    var resolver = states.get(String(resolverId));
+    if (!provider) return safeJson({ ok: false, error: 'provider 未加载' });
+    if (!resolver) return safeJson({ ok: false, error: 'resolver 未加载' });
+    bindings.set(String(providerId), String(resolverId));
+    return safeJson({
+      ok: true,
+      providerId: String(providerId),
+      resolverId: String(resolverId),
+    });
+  };
+
+  globalThis.__xyV2Bindings = function () {
+    var list = [];
+    states.forEach(function (state) {
+      if (state.kind !== 'provider') return;
+      var resolver = findResolverState(state);
+      list.push({
+        providerId: state.manifest.id || state.id,
+        pluginId: state.id,
+        sourceId: providerSourceId(state.manifest),
+        resolverId: resolver ? resolver.id : '',
+        explicit: bindings.has(String(state.manifest.id || state.id)),
+        needsResolver:
+          state.capabilities.indexOf('media.prepare') >= 0 &&
+          !digHandler(state.handlers, 'media.resolve'),
+      });
+    });
+    return safeJson({ ok: true, providers: list });
+  };
+
+  // 轻量探测：只求值 manifest、不注册门面。宿主在加载 provider 后据此
+  // 找到同目录里能承接它的解密器脚本（resolver），再按需加载。
+  globalThis.__xyV2InspectPlugin = function (id, source) {
+    try {
+      var deps = ensureDeps();
+      var moduleExports = evaluateModule(source, String(id), deps.pako);
+      var manifest =
+        moduleExports && moduleExports.manifest ? moduleExports.manifest : {};
+      var handlers =
+        moduleExports && moduleExports.handlers ? moduleExports.handlers : {};
+      var kind = manifestKind(manifest);
+      return safeJson({
+        ok: true,
+        pluginId: String(id),
+        kind: kind,
+        sourceId: providerSourceId(manifest),
+        sources: resolverSources(manifest),
+        id: manifest.id == null ? '' : String(manifest.id),
+        name: manifest.name || '',
+        apiVersion: Number(manifest.apiVersion) || 0,
+        capabilities: Array.isArray(manifest.capabilities)
+          ? manifest.capabilities.map(function (item) {
+              return String(item);
+            })
+          : [],
+        hasResolveHandler: !!digHandler(handlers, 'media.resolve'),
+        hasPrepareHandler: !!digHandler(handlers, 'media.prepare'),
+      });
+    } catch (error) {
+      return safeJson({
+        ok: false,
+        pluginId: String(id),
+        error: errorMessage(error),
+      });
+    }
   };
 })();

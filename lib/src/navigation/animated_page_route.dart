@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../core/settings.dart';
 import 'player_sheet_morph.dart';
+import 'predictive_back.dart';
 
 const xyPageTransitionDuration = Duration(milliseconds: 300);
 const xyPageReverseTransitionDuration = Duration(milliseconds: 260);
@@ -88,41 +89,87 @@ Widget xyPageTransition(
   Animation<double> secondaryAnimation,
   Widget child,
 ) {
-  return AnimatedBuilder(
+  final route = ModalRoute.of(context);
+  final page = AnimatedBuilder(
     animation: Listenable.merge([animation, secondaryAnimation]),
     child: child,
     builder: (context, child) {
       final settled = animation.value >= 1 && secondaryAnimation.value <= 0;
       if (settled) return child!;
+      // 预测性返回跟手（系统侧滑正在推着本页往后退）：与页面切换模式
+      // 无关，统一走「随手指线性右移、露出下一层页面」的跟手形态，松手
+      // 后由路由控制器补间（撤销回到原位 / 提交完成 pop）。
+      if (_xyBackGestureDriving(route)) {
+        return _XyBackGestureTransition(
+          animation: animation,
+          child: RepaintBoundary(child: child!),
+        );
+      }
       // 播放详情页转场期间冻结本页的二级转场（壳层保持静止）。
       if (xySecondaryTransitionFrozen) return child!;
       // 过渡期间把页面内容圈成独立重绘边界：页面本体（长列表、毛玻璃、
       // 封面模糊、着色器）只需光栅化一次，动画每帧仅更新外层变换与不透明
       // 度，避免整页在 300ms 过渡里逐帧重绘造成切换掉帧。落定后不保留该
       // 边界（走上面的裸返回），不产生常驻图层。
-      final page = RepaintBoundary(child: child!);
+      final inner = RepaintBoundary(child: child!);
       switch (xyPageTransitionMode) {
         case PageTransitionMode.slide:
           return _XySlidePageTransition(
             animation: animation,
             secondaryAnimation: secondaryAnimation,
-            child: page,
+            child: inner,
           );
         case PageTransitionMode.stack:
           return _XyStackPageTransition(
             animation: animation,
             secondaryAnimation: secondaryAnimation,
-            child: page,
+            child: inner,
           );
         case PageTransitionMode.fade:
           return _XyFadePageTransition(
             animation: animation,
             secondaryAnimation: secondaryAnimation,
-            child: page,
+            child: inner,
           );
       }
     },
   );
+  // 预测性返回接入：关闭时零开销直接返回，不引入任何额外包装层。
+  if (!xyPredictiveBackEnabled || !xyPredictiveBackSupported) return page;
+  if (route is! PageRoute<dynamic>) return page;
+  return XyPredictiveBackScope(child: page);
+}
+
+/// 系统侧滑跟手是否正在驱动该路由的转场。
+///
+/// [Route.popGestureInProgress] 是「系统级用户手势进行中」的标记：预测性
+/// 返回的 start/update 阶段由 [TransitionRoute.handleStartBackGesture]
+/// 打开，cancel/commit 时关闭，正是需要跟手的那段时间。
+bool _xyBackGestureDriving(Route<dynamic>? route) =>
+    route is PageRoute<dynamic> && route.popGestureInProgress;
+
+/// 预测性返回跟手形态：本页随手指横向右移，露出下一层页面。
+///
+/// 与 [PageTransitionMode.slide] 的区别在于**位移直接取动画值、不加缓动
+/// 曲线**：缓冲曲线会让页面滞后于手指，跟手预览就失去了「贴手」的观感。
+/// 位移用 [FractionalTranslation]（按自身宽度折算），不触发子树重绘。
+class _XyBackGestureTransition extends StatelessWidget {
+  const _XyBackGestureTransition({
+    required this.animation,
+    required this.child,
+  });
+
+  final Animation<double> animation;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = animation.value.clamp(0.0, 1.0);
+    return FractionalTranslation(
+      translation: Offset(1 - t, 0),
+      child: child,
+    );
+  }
 }
 
 /// 平移：前后两页同步水平推移，边界始终相接。
@@ -280,7 +327,8 @@ Widget xyPlayerSheetTransition(
   Animation<double> secondaryAnimation,
   Widget child,
 ) {
-  return AnimatedBuilder(
+  final route = ModalRoute.of(context);
+  final page = AnimatedBuilder(
     animation: Listenable.merge([animation, secondaryAnimation]),
     child: child,
     builder: (context, child) {
@@ -320,6 +368,12 @@ Widget xyPlayerSheetTransition(
       return XyPlayerSheetMorph(animation: animation, child: child);
     },
   );
+  // 预测性返回接入：详情页面板的形变同样由路由动画值驱动，侧滑跟手时
+  // 面板随手指连续收回、壳层同步解冻显形，与下滑收起手势共用同一套
+  // 转场（参考桌面端 CurrentMusicX 的 PlayerSheetTransition）。
+  if (!xyPredictiveBackEnabled || !xyPredictiveBackSupported) return page;
+  if (route is! PageRoute<dynamic>) return page;
+  return XyPredictiveBackScope(child: page);
 }
 
 /// 把「转场未落定」写入 [xyPlayerSheetMorphing]：值未变时零开销，值变化

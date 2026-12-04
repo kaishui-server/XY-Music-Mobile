@@ -1298,6 +1298,16 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             ),
           ),
         ),
+        _switchTile(
+          context,
+          icon: Icons.swipe_right_alt,
+          title: '预测性返回手势',
+          subtitle: '系统侧滑时页面跟手后退、预览上一页（Android 14 及以上）',
+          value: settings?.predictiveBack ?? true,
+          onChanged: (value) => unawaited(
+            ref.read(settingsProvider.notifier).setPredictiveBack(value),
+          ),
+        ),
         _dynamicColorTile(
           context,
           settings: settings,
