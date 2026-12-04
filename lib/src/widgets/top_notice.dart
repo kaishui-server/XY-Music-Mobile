@@ -297,3 +297,116 @@ _noticeColors(ColorScheme scheme, XyNoticeType type) {
     ),
   };
 }
+
+/// 顶部更新提示，支持上划忽略并保持统一的玻璃白卡样式。
+Future<bool?> showTopUpdateNotice(
+  BuildContext context, {
+  required String title,
+  required String content,
+  required String publishedAt,
+  required String primaryLabel,
+  required VoidCallback onPrimary,
+}) {
+  return showGeneralDialog<bool>(
+    context: context,
+    barrierDismissible: true,
+    barrierLabel: '忽略更新提示',
+    barrierColor: Colors.transparent,
+    transitionDuration: const Duration(milliseconds: 360),
+    pageBuilder: (dialogContext, _, __) => _TopUpdateCard(
+      title: title,
+      content: content,
+      publishedAt: publishedAt,
+      primaryLabel: primaryLabel,
+      onPrimary: () {
+        onPrimary();
+        Navigator.of(dialogContext).pop(true);
+      },
+    ),
+    transitionBuilder: (_, animation, __, child) => SlideTransition(
+      position: Tween<Offset>(begin: const Offset(0, -1), end: Offset.zero)
+          .chain(CurveTween(curve: Curves.easeOutCubic))
+          .animate(animation),
+      child: FadeTransition(opacity: animation, child: child),
+    ),
+  );
+}
+
+class _TopUpdateCard extends StatefulWidget {
+  const _TopUpdateCard({
+    required this.title,
+    required this.content,
+    required this.publishedAt,
+    required this.primaryLabel,
+    required this.onPrimary,
+  });
+  final String title;
+  final String content;
+  final String publishedAt;
+  final String primaryLabel;
+  final VoidCallback onPrimary;
+
+  @override
+  State<_TopUpdateCard> createState() => _TopUpdateCardState();
+}
+
+class _TopUpdateCardState extends State<_TopUpdateCard> {
+  double _dragOffset = 0;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return SafeArea(
+      bottom: false,
+      child: Align(
+        alignment: Alignment.topCenter,
+        child: GestureDetector(
+          onVerticalDragUpdate: (details) {
+            if (details.delta.dy < 0) {
+              setState(() => _dragOffset += details.delta.dy);
+            }
+          },
+          onVerticalDragEnd: (_) {
+            if (_dragOffset < -56 && mounted) Navigator.of(context).pop(false);
+            if (_dragOffset >= -56 && mounted) setState(() => _dragOffset = 0);
+          },
+          child: Transform.translate(
+            offset: Offset(0, _dragOffset),
+            child: Container(
+              margin: const EdgeInsets.fromLTRB(14, 12, 14, 0),
+              constraints: const BoxConstraints(maxWidth: 560),
+              padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
+              decoration: BoxDecoration(
+                color: Colors.white.withValues(alpha: .78),
+                borderRadius: BorderRadius.circular(18),
+                boxShadow: const [
+                  BoxShadow(color: Color(0x33000000), blurRadius: 18, offset: Offset(0, 8)),
+                ],
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(widget.title, style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800, color: Colors.black87)),
+                  const SizedBox(height: 8),
+                  Text(widget.content, maxLines: 2, overflow: TextOverflow.ellipsis, style: theme.textTheme.bodyMedium?.copyWith(color: Colors.black87, height: 1.35)),
+                  const SizedBox(height: 5),
+                  Text('更新发布时间：${widget.publishedAt.isEmpty ? '未知' : widget.publishedAt}', style: theme.textTheme.bodySmall?.copyWith(color: Colors.black54)),
+                  const SizedBox(height: 10),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.end,
+                    children: [
+                      FilledButton(onPressed: widget.onPrimary, child: Text(widget.primaryLabel)),
+                      const SizedBox(width: 8),
+                      OutlinedButton(onPressed: () => Navigator.of(context).pop(false), child: const Text('忽略')),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

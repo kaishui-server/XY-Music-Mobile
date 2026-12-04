@@ -155,6 +155,23 @@ class _HomePageState extends ConsumerState<HomePage> {
       }
       if (!mounted) return;
 
+      final updateChoice = await showTopUpdateNotice(
+        context,
+        title: '软件有新版本 ${release.version}',
+        content: release.content,
+        publishedAt: release.publishedAt,
+        primaryLabel: '查看详情/下载',
+        onPrimary: () => unawaited(downloadAndInstallRelease(context, release)),
+      );
+      if (updateChoice != true) {
+        await prefs.setString(
+          'xy_music_update_suppressed_version',
+          release.version,
+        );
+      }
+      return;
+
+      // 保留旧逻辑作为兼容参考，更新提示已由顶部卡片处理。
       var suppress = false;
       final shouldUpdate = await showDialog<bool>(
         context: context,

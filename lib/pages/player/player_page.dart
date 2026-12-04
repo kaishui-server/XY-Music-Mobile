@@ -3770,6 +3770,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                   offsetTenths: _lyricsOffsetTenths,
                   // 封面页在前时歌词页不可见：停活动行逐字 Ticker。
                   showLyrics: _showLyrics,
+                  immersive:
+                      ref.read(settingsProvider).valueOrNull?.portraitImmersiveLyrics ??
+                      false,
                   onLinkLyrics: () => unawaited(_linkLyrics(current)),
                 ),
               ),
@@ -3865,6 +3868,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
           key: ValueKey('lyrics:${current.path}'),
           item: current,
           offsetTenths: _lyricsOffsetTenths,
+          immersive: landscapeImmersive,
           onLinkLyrics: () => unawaited(_linkLyrics(current)),
         ),
       );
@@ -9290,6 +9294,7 @@ class _LyricsView extends ConsumerStatefulWidget {
     required this.offsetTenths,
     this.onLinkLyrics,
     this.showLyrics = true,
+    this.immersive = false,
   });
   final QueueItem item;
   final int offsetTenths;
@@ -9297,6 +9302,7 @@ class _LyricsView extends ConsumerStatefulWidget {
   /// 歌词页是否当前展示页（PageView 第二页）：封面页在前时歌词页被盖住
   /// 但仍常驻树上，活动行逐字 Ticker 不可见空转——传 false 停 Ticker。
   final bool showLyrics;
+  final bool immersive;
 
   /// 歌词页“暂无歌词”空态下的快捷关联歌词回调。
   final VoidCallback? onLinkLyrics;
@@ -9314,6 +9320,7 @@ class _LyricsViewState extends ConsumerState<_LyricsView>
   bool _scrollScheduled = false;
   int _pendingScrollTarget = -1;
   bool _userScrolling = false;
+  bool _showReturnToActive = false;
   Timer? _resumeAutoScrollTimer;
   List<LyricLine> _latestLines = const [];
 
@@ -9381,6 +9388,7 @@ class _LyricsViewState extends ConsumerState<_LyricsView>
     if (oldWidget.item.path != widget.item.path) {
       _pendingScrollTarget = -1;
       _userScrolling = false;
+      _showReturnToActive = false;
       _alignRetry = 0;
       _skipAnimationOnce = false;
       _lastScrolledActive = -1;
@@ -9532,7 +9540,41 @@ class _LyricsViewState extends ConsumerState<_LyricsView>
         ),
       );
     }
-    return content;
+    return Stack(
+      children: [
+        content,
+        if (_showReturnToActive)
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: widget.immersive ? 76 : 104,
+            child: Center(
+              child: Material(
+                color: Colors.transparent,
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(22),
+                  onTap: _returnToActiveLine,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
+                    decoration: BoxDecoration(
+                      color: Colors.white.withValues(alpha: .72),
+                      borderRadius: BorderRadius.circular(22),
+                    ),
+                    child: const Text(
+                      '回到当前歌词',
+                      style: TextStyle(
+                        color: Color(0xFF252525),
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
   }
 
   Widget _buildLines(
@@ -9982,17 +10024,34 @@ class _LyricsViewState extends ConsumerState<_LyricsView>
   }
 
   /// 用户手动拖动歌词：拖动期间停掉拽动跟随，松手 1.8s 后自动滚回活动行。
+  void _returnToActiveLine() {
+    if (!mounted) return;
+    _resumeAutoScrollTimer?.cancel();
+    _userScrolling = false;
+    setState(() => _showReturnToActive = false);
+    final active = _pendingScrollTarget;
+    if (active >= 0 && active < _latestLines.length) {
+      _scrollToActiveLine(active);
+    }
+  }
+
   bool _handleScrollNotification(ScrollNotification notification) {
     if (notification is ScrollStartNotification &&
         notification.dragDetails != null) {
       _resumeAutoScrollTimer?.cancel();
       _cancelPull();
       _userScrolling = true;
+      if (!_showReturnToActive && mounted) {
+        setState(() => _showReturnToActive = true);
+      }
     } else if (notification is ScrollEndNotification && _userScrolling) {
       _resumeAutoScrollTimer?.cancel();
-      _resumeAutoScrollTimer = Timer(const Duration(milliseconds: 1800), () {
+      _resumeAutoScrollTimer = Timer(const Duration(minutes: 10), () {
         if (!mounted) return;
         _userScrolling = false;
+        if (_showReturnToActive) {
+          setState(() => _showReturnToActive = false);
+        }
         final active = _pendingScrollTarget;
         if (active >= 0 && active < _latestLines.length) {
           // 走换行滚动入口（而非 _syncScroll）：此时不重新落位，

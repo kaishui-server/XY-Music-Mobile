@@ -241,6 +241,7 @@ class BackendRelease {
     required this.downloadUrl,
     required this.content,
     required this.status,
+    this.publishedAt = '',
   });
 
   final int id;
@@ -248,6 +249,7 @@ class BackendRelease {
   final String downloadUrl;
   final String content;
   final String status;
+  final String publishedAt;
 }
 
 /// 将服务端返回的相对安装包路径转换为可下载的完整地址。
@@ -496,6 +498,10 @@ class AuthNotifier extends SafeStateNotifier<AuthState> {
       downloadUrl: data['download_url']?.toString() ?? '',
       content: data['content']?.toString() ?? '',
       status: data['status']?.toString() ?? '',
+      publishedAt: data['published_at']?.toString() ??
+          data['updated_at']?.toString() ??
+          data['created_at']?.toString() ??
+          '',
     );
   }
 

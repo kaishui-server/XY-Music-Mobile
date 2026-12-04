@@ -2789,50 +2789,17 @@ Future<void> autoCheckSourceUpdates(
   final dialogContext = await _waitDialogContext(contextOf);
   if (dialogContext == null || !dialogContext.mounted) return;
 
-  final choice = await showDialog<_AutoUpdateChoice>(
-    context: dialogContext,
-    builder: (popContext) => AlertDialog(
-      title: const Text('发现音源更新'),
-      content: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              pending.length == 1
-                  ? '检测到 1 个音源有新版本，是否立即更新？'
-                  : '检测到 ${pending.length} 个音源有新版本，是否立即更新？',
-            ),
-            const SizedBox(height: 12),
-            for (final update in pending)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 6),
-                child: Text(
-                  update.description,
-                  style: const TextStyle(fontSize: 13),
-                ),
-              ),
-          ],
-        ),
-      ),
-      actions: [
-        TextButton(
-          // 「下次再说」不写忽略表：未更新则下次启动继续提醒。
-          onPressed: () => Navigator.of(popContext).pop(_AutoUpdateChoice.later),
-          child: const Text('下次再说'),
-        ),
-        TextButton(
-          onPressed: () =>
-              Navigator.of(popContext).pop(_AutoUpdateChoice.ignore),
-          child: const Text('忽略此版本'),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.of(popContext).pop(_AutoUpdateChoice.update),
-          child: const Text('更新'),
-        ),
-      ],
-    ),
+  final topChoice = await showTopUpdateNotice(
+    dialogContext,
+    title: pending.length == 1
+        ? '插件有新版本 ${pending.first.remoteVersion}'
+        : '插件有新版本',
+    content: pending.map((update) => update.description).join('；'),
+    publishedAt: '',
+    primaryLabel: '更新',
+    onPrimary: () {},
   );
+  final choice = topChoice == true ? _AutoUpdateChoice.update : _AutoUpdateChoice.ignore;
 
   if (choice == _AutoUpdateChoice.ignore) {
     for (final update in pending) {
