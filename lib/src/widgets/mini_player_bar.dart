@@ -162,16 +162,25 @@ class _MiniPlayerBarState extends ConsumerState<MiniPlayerBar> {
     final startDy = _dragStartDy;
     if (startDy == null) return;
     final dy = startDy - details.globalPosition.dy; // 上滑为正
-    if (dy <= 14) return;
+    if (dy <= 2) return;
     if (!_dragPushed) {
       _dragPushed = true;
       _openPlayer(); // 内部先测量并写入 xyPlayerSheetOrigin。
     }
     // 面板顶边跟随手指：进度 = 上滑距离 / 栏顶边到屏幕顶的距离。
-    final route = xyPlayerSheetRouteRef;
-    if (route == null) return;
     final top = math.max(xyPlayerSheetOrigin?.barRect.top ?? 1, 1);
-    route.dragValue = (dy / top).clamp(0.0, 1.0);
+    final value = (dy / top).clamp(0.0, 1.0);
+    final route = xyPlayerSheetRouteRef;
+    if (route != null) {
+      route.dragValue = value;
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final pending = xyPlayerSheetRouteRef;
+      if (mounted && _dragPushed && pending != null) {
+        pending.dragValue = value;
+      }
+    });
   }
 
   void _onDragEnd(DragEndDetails details) {

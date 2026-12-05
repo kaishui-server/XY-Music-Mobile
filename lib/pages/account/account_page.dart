@@ -924,8 +924,8 @@ class _Avatar extends StatelessWidget {
     // 竖图/横图会按自身尺寸参与布局，导致圆形框四周留白不一致。
     // 外层白色圆环固定为 3px，内层再单独裁成圆形，保证上下左右一致。
     return Container(
-      width: 96,
-      height: 96,
+      width: 88,
+      height: 88,
       padding: const EdgeInsets.all(3),
       decoration: BoxDecoration(
         shape: BoxShape.circle,
@@ -1105,10 +1105,7 @@ class _ProfileIdentityCard extends StatelessWidget {
               children: [
                 Expanded(
                   child: Center(
-                    child: _ProfileStatText(
-                      label: '喜欢',
-                      value: '$likedCount',
-                    ),
+                    child: _ProfileStatText(label: '喜欢', value: '$likedCount'),
                   ),
                 ),
                 Expanded(

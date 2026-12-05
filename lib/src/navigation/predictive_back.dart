@@ -58,7 +58,9 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
   bool get _canTakeOver {
     final route = _route;
     if (route == null) return false;
-    return route.isCurrent && route.popGestureEnabled;
+    // 系统可能在快速侧滑时还没来得及更新 popGestureEnabled。只要当前路由
+    // 仍在栈顶且存在上一页，就提前接管，保证快速返回也能进入跟手动画。
+    return route.isCurrent && route.navigator?.canPop() == true;
   }
 
   @override

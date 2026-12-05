@@ -517,6 +517,13 @@ final appRouter = GoRouter(
                   ),
                 ),
                 GoRoute(
+                  path: 'debug',
+                  pageBuilder: (context, state) => _settingsExpandPage(
+                    state,
+                    const SettingsPage(section: SettingsSection.debug),
+                  ),
+                ),
+                GoRoute(
                   path: 'backup',
                   pageBuilder: (context, state) => _settingsExpandPage(
                     state,

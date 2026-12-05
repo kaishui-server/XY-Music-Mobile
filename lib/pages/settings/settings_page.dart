@@ -51,6 +51,7 @@ enum SettingsSection {
   download,
   backup,
   other,
+  debug,
   feedback,
 }
 
@@ -723,6 +724,13 @@ const settingsSearchEntries = <SettingsSearchEntry>[
     route: '/settings/other',
     icon: Icons.battery_saver_outlined,
     keywords: '电池优化 省电 白名单 华为 荣耀 后台被杀 中断播放',
+  ),
+  SettingsSearchEntry(
+    title: '调试',
+    path: ['其他', '调试'],
+    route: '/settings/debug',
+    icon: Icons.bug_report_outlined,
+    keywords: '调试 模拟 软件更新 插件更新 提示弹窗',
   ),
   // 扫描文件夹/扫描格式/排除短音频已并入「音乐库 → 本地音乐」右上角的
   // 扫描目录设置页，搜索直达该页。
@@ -2115,6 +2123,29 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           onTap: () => context.push('/settings/statistics'),
         ),
         _batteryOptimizationTile(context),
+        _tile(
+          context,
+          icon: Icons.bug_report_outlined,
+          title: '调试',
+          trailing: const Text(''),
+          onTap: () => context.push('/settings/debug'),
+        ),
+      ],
+      SettingsSection.debug => [
+        _tile(
+          context,
+          icon: Icons.system_update_alt_rounded,
+          title: '模拟软件更新提示',
+          trailing: const Text(''),
+          onTap: () => _showDebugAppUpdateNotice(context),
+        ),
+        _tile(
+          context,
+          icon: Icons.extension_outlined,
+          title: '模拟插件更新提示',
+          trailing: const Text(''),
+          onTap: () => _showDebugPluginUpdateNotice(context),
+        ),
       ],
       SettingsSection.feedback => const [],
     };
@@ -2238,7 +2269,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       _entryRow(
         context,
         title: '其他',
-        subtitle: '听歌统计与后台播放保活',
+        subtitle: '听歌统计、后台播放保活与调试工具',
         route: '/settings/other',
       ),
       _entryRow(
@@ -2520,6 +2551,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     SettingsSection.download => '下载',
     SettingsSection.backup => '备份与恢复',
     SettingsSection.other => '其他',
+    SettingsSection.debug => '调试',
     SettingsSection.feedback => '问题反馈',
   };
 
@@ -3988,6 +4020,36 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     if (action == null) return;
     final path = action == 'default' ? '' : action as String;
     await ref.read(settingsProvider.notifier).setDownloadPath(path);
+  }
+
+  Future<void> _showDebugAppUpdateNotice(BuildContext context) async {
+    await showTopUpdateNotice(
+      context,
+      title: '软件有新版本 9.9.9',
+      content: '这是用于检查更新提示样式和交互的模拟内容。',
+      publishedAt: '2026-12-06 12:00',
+      primaryLabel: '查看详情/下载',
+      onPrimary: () => XyNotice.show(
+        context,
+        message: '模拟软件更新操作已触发',
+        type: XyNoticeType.success,
+      ),
+    );
+  }
+
+  Future<void> _showDebugPluginUpdateNotice(BuildContext context) async {
+    await showTopUpdateNotice(
+      context,
+      title: '插件有新版本 9.9.9',
+      content: '这是用于检查插件更新提示样式和交互的模拟内容。',
+      publishedAt: '2026-12-06 12:00',
+      primaryLabel: '更新',
+      onPrimary: () => XyNotice.show(
+        context,
+        message: '模拟插件更新操作已触发',
+        type: XyNoticeType.success,
+      ),
+    );
   }
 
   Widget _choiceSheet(
