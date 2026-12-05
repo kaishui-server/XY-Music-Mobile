@@ -3771,7 +3771,10 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                   // 封面页在前时歌词页不可见：停活动行逐字 Ticker。
                   showLyrics: _showLyrics,
                   immersive:
-                      ref.read(settingsProvider).valueOrNull?.portraitImmersiveLyrics ??
+                      ref
+                          .read(settingsProvider)
+                          .valueOrNull
+                          ?.portraitImmersiveLyrics ??
                       false,
                   onLinkLyrics: () => unawaited(_linkLyrics(current)),
                 ),
@@ -3935,10 +3938,13 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
             ),
           ),
           if (!barVisible)
-            // 播放栏隐藏时叠加透明点按层：任意单击弹出播放栏。
-            Positioned.fill(
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              height: 72,
               child: GestureDetector(
-                behavior: HitTestBehavior.translucent,
+                behavior: HitTestBehavior.opaque,
                 onTap: showBar,
               ),
             ),
@@ -4038,7 +4044,11 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                 ),
                 // 隐藏时原播放栏区域为点按热区：单击弹出播放栏。
                 if (!barVisible)
-                  Positioned.fill(
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    bottom: 0,
+                    height: 72,
                     child: GestureDetector(
                       behavior: HitTestBehavior.opaque,
                       onTap: showBar,
@@ -6757,10 +6767,7 @@ class PlayerDetailBackground extends ConsumerWidget {
                   blurred: false,
                 ),
         // 粒子动效已移除：持久化旧值归一化为氛围背景。
-        PlayerDetailBackgroundMode.particle => _ambientBackdrop(
-          current,
-          light,
-        ),
+        PlayerDetailBackgroundMode.particle => _ambientBackdrop(current, light),
       };
     }
 
@@ -6867,11 +6874,8 @@ class PlayerDetailBackground extends ConsumerWidget {
 
   /// 氛围背景。lite / full 两版会被同时构造（交叉淡化用），为了不让两份
   /// 实例互相抢 Element，按 lite 打 key。
-  Widget _ambientBackdrop(QueueItem? item, bool lite) => _AmbientBackground(
-    key: ValueKey<bool>(lite),
-    item: item,
-    lite: lite,
-  );
+  Widget _ambientBackdrop(QueueItem? item, bool lite) =>
+      _AmbientBackground(key: ValueKey<bool>(lite), item: item, lite: lite);
 }
 
 /// 轻量背景 ↔ 完整背景的交叉淡化。
@@ -9547,7 +9551,7 @@ class _LyricsViewState extends ConsumerState<_LyricsView>
           Positioned(
             left: 0,
             right: 0,
-            bottom: widget.immersive ? 76 : 104,
+            bottom: widget.immersive ? 76 : 12,
             child: Center(
               child: Material(
                 color: Colors.transparent,
@@ -9555,7 +9559,10 @@ class _LyricsViewState extends ConsumerState<_LyricsView>
                   borderRadius: BorderRadius.circular(22),
                   onTap: _returnToActiveLine,
                   child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 9,
+                    ),
                     decoration: BoxDecoration(
                       color: Colors.white.withValues(alpha: .72),
                       borderRadius: BorderRadius.circular(22),

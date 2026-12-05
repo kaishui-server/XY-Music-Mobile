@@ -324,9 +324,10 @@ Future<bool?> showTopUpdateNotice(
       },
     ),
     transitionBuilder: (_, animation, __, child) => SlideTransition(
-      position: Tween<Offset>(begin: const Offset(0, -1), end: Offset.zero)
-          .chain(CurveTween(curve: Curves.easeOutCubic))
-          .animate(animation),
+      position: Tween<Offset>(
+        begin: const Offset(0, -1),
+        end: Offset.zero,
+      ).chain(CurveTween(curve: Curves.easeOutCubic)).animate(animation),
       child: FadeTransition(opacity: animation, child: child),
     ),
   );
@@ -378,27 +379,75 @@ class _TopUpdateCardState extends State<_TopUpdateCard> {
               padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
               decoration: BoxDecoration(
                 color: Colors.white.withValues(alpha: .78),
-                borderRadius: BorderRadius.circular(18),
+                borderRadius: BorderRadius.circular(24),
                 boxShadow: const [
-                  BoxShadow(color: Color(0x33000000), blurRadius: 18, offset: Offset(0, 8)),
+                  BoxShadow(
+                    color: Color(0x33000000),
+                    blurRadius: 18,
+                    offset: Offset(0, 8),
+                  ),
                 ],
               ),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(widget.title, style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800, color: Colors.black87)),
+                  Text(
+                    widget.title,
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w800,
+                      color: Colors.black87,
+                    ),
+                  ),
                   const SizedBox(height: 8),
-                  Text(widget.content, maxLines: 2, overflow: TextOverflow.ellipsis, style: theme.textTheme.bodyMedium?.copyWith(color: Colors.black87, height: 1.35)),
+                  Text(
+                    widget.content,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      color: Colors.black87,
+                      height: 1.35,
+                    ),
+                  ),
                   const SizedBox(height: 5),
-                  Text('更新发布时间：${widget.publishedAt.isEmpty ? '未知' : widget.publishedAt}', style: theme.textTheme.bodySmall?.copyWith(color: Colors.black54)),
+                  Text(
+                    '更新发布时间：${widget.publishedAt.isEmpty ? '未知' : widget.publishedAt}',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: Colors.black54,
+                    ),
+                  ),
                   const SizedBox(height: 10),
                   Row(
-                    mainAxisAlignment: MainAxisAlignment.end,
                     children: [
-                      FilledButton(onPressed: widget.onPrimary, child: Text(widget.primaryLabel)),
-                      const SizedBox(width: 8),
-                      OutlinedButton(onPressed: () => Navigator.of(context).pop(false), child: const Text('忽略')),
+                      Expanded(
+                        child: SizedBox(
+                          height: 40,
+                          child: FilledButton(
+                            onPressed: widget.onPrimary,
+                            style: FilledButton.styleFrom(
+                              shape: const StadiumBorder(),
+                              padding: EdgeInsets.zero,
+                            ),
+                            child: Text(widget.primaryLabel),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: SizedBox(
+                          height: 40,
+                          child: OutlinedButton(
+                            onPressed: () => Navigator.of(context).pop(false),
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: Colors.black87,
+                              side: const BorderSide(color: Color(0x33000000)),
+                              shape: const StadiumBorder(),
+                              padding: EdgeInsets.zero,
+                            ),
+                            child: const Text('忽略'),
+                          ),
+                        ),
+                      ),
                     ],
                   ),
                 ],

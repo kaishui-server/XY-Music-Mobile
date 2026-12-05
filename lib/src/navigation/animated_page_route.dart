@@ -165,10 +165,7 @@ class _XyBackGestureTransition extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = animation.value.clamp(0.0, 1.0);
-    return FractionalTranslation(
-      translation: Offset(1 - t, 0),
-      child: child,
-    );
+    return FractionalTranslation(translation: Offset(1 - t, 0), child: child);
   }
 }
 
@@ -590,13 +587,15 @@ class XyPlayerSheetRoute<T> extends PageRouteBuilder<T> {
     // （拖到 50% 松手收起：easeInCubic(0.5)=0.125，面板首帧骤缩 37.5%
     // 屏），即松手瞬间“卡一下”。将视觉位置反解回曲线坐标作为动画
     // 起点，raw 用线性驱动，松手瞬间视觉位置连续、速度不骤变。
-    final start = xySheetCurveInverse(xyPlayerSheetCloseCurve, visual);
-    controller.value = start;
+    // 手势中途取消时保持线性跟手坐标，避免切换到 close 曲线的首帧把面板
+    // 瞬间推到手指位置之外，再回落时产生闪动。
+    xyPlayerSheetGestureDriving = true;
+    controller.value = visual;
     _startCollapse(
       controller: controller,
       duration: Duration(
         milliseconds:
-            (xyPlayerSheetReverseTransitionDuration.inMilliseconds * start)
+            (xyPlayerSheetReverseTransitionDuration.inMilliseconds * visual)
                 .round(),
       ),
       curve: Curves.linear,
