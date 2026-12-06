@@ -7095,6 +7095,10 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
           await submitResolved(source);
         } catch (error) {
           if (requestId != null && requestId != _playRequestId) rethrow;
+          // 取流层可播放性校验判定「该档只能给无密钥 QMC 密文」：这不是地址
+          // 过期，失效缓存重解析必然复现同一结果（同一首歌同一档位），直接上
+          // 抛交给换源，别让用户白等一次完整取流。
+          if (error is PluginUnplayableCipherException) rethrow;
           // 短时缓存（预取/切歌回切）的地址可能已过 CDN 时效：失效缓存
           // 并绕过缓存强制重新解析一次，避免把地址过期误判为不可播。
           runtime.invalidateMediaSourceCache(
@@ -7200,10 +7204,16 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
           // 请求同一 URL 正常。统一走本地回环代理转发，播放器只连
           // 127.0.0.1，真实 CDN 请求由 Dart 网络栈发起并流式转发。
           Future<void> submitOwnedUrl(_RecognizedAudioSource resolved) async {
+            // QMC 加密流（IKUN/墨澜等聚合源 QQ/酷我加密档）必须把 ekey 交给
+            // 代理逐块解密：此前 lx-owned 链漏传 ekey，代理对密文原样转发，
+            // 播放器嗅探密文直接 (0) Source error（日志佐证：失败场景
+            // 没有「QMC 解密启动」行，而 plugin 链带 ekey 时正常）。
+            final ekey = resolved.ekey?.trim() ?? '';
             final proxyUrl = await CloudPlaybackProxy.instance.register(
               resolved.url,
               resolved.headers,
               'lx:${item.path.hashCode}',
+              ekey: ekey.isEmpty ? null : ekey,
             );
             await _setPlayerUrl(
               proxyUrl,

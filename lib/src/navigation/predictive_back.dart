@@ -41,9 +41,53 @@ class XyPredictiveBackScope extends StatefulWidget {
   State<XyPredictiveBackScope> createState() => _XyPredictiveBackScopeState();
 }
 
+/// 系统上报进度的抖动抑制器。
+///
+/// 系统侧滑的 progress 由触摸采样换算而来，实测带两类噪声：
+/// 1. 偶发单帧回退（手指微撤、采样重排），会让控制器值往回跳，画面上
+///    就是「页面弹一下又退回去」的毛刺；
+/// 2. 亚像素抖动（相邻帧差值 < 0.2%），写进控制器只会白白触发一次
+///    build + 光栅化。
+///
+/// 前者按比例衰减后写入（保留真实回撤的手感，只压毛刺），后者直接丢弃。
+class XyBackProgressFilter {
+  /// 有效变化阈值：小于该值的帧视为抖动，不写入控制器。
+  static const double _kNoiseFloor = 0.002;
+
+  /// 回退帧的保留比例：真实回撤保留 35%，其余视为采样噪声吃掉。
+  static const double _kReversalKeep = 0.35;
+
+  double _value = 0;
+
+  /// 当前已采纳的进度（0 = 起始，1 = 完全退出）。
+  double get value => _value;
+
+  void reset() => _value = 0;
+
+  double apply(double raw) {
+    var next = raw.clamp(0.0, 1.0);
+    if (next < _value) {
+      final rewind = _value - next;
+      next = _value - rewind * _kReversalKeep;
+    }
+    if ((next - _value).abs() < _kNoiseFloor) return _value;
+    _value = next;
+    return _value;
+  }
+}
+
 class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
     with WidgetsBindingObserver {
   PageRoute<dynamic>? _route;
+
+  /// 本次手势的进度平滑器。
+  final XyBackProgressFilter _filter = XyBackProgressFilter();
+
+  /// 是否已把本路由的 overlay 条目降级为非不透明。
+  bool _opaqueLowered = false;
+
+  /// 各 overlay 条目在手势开始前的原始不透明性，用于精确还原。
+  List<bool>? _originalOpaque;
 
   @override
   void didChangeDependencies() {
@@ -67,7 +111,17 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
   bool handleStartBackGesture(PredictiveBackEvent backEvent) {
     // 按钮触发的返回（导航栏返回键、Android 13 及以下的侧滑）不参与跟手。
     if (backEvent.isButtonEvent || !_canTakeOver) return false;
-    _route!.handleStartBackGesture(progress: 1 - backEvent.progress);
+    final route = _route!;
+    if (route.popGestureInProgress) return false;
+    _filter
+      ..reset()
+      ..apply(backEvent.progress);
+    // 参照 CurrentMusicX「源页面永不离场」的做法：跟手期间把本路由的
+    // overlay 条目临时降级为非不透明，让下一层页面真正参与绘制。
+    // 不这么做的话，本页往右让出的缝隙里没有内容——铺的是导航器底色，
+    // 这就是「返回时没有背景」的根因（普通页面路由是不透明的）。
+    _lowerOverlayOpaque();
+    route.handleStartBackGesture(progress: 1 - backEvent.progress);
     return true;
   }
 
@@ -75,7 +129,8 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
   void handleUpdateBackGestureProgress(PredictiveBackEvent backEvent) {
     final route = _route;
     if (route == null || !route.popGestureInProgress) return;
-    route.handleUpdateBackGestureProgress(progress: 1 - backEvent.progress);
+    final progress = _filter.apply(backEvent.progress);
+    route.handleUpdateBackGestureProgress(progress: 1 - progress);
   }
 
   @override
@@ -83,6 +138,9 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
     final route = _route;
     if (route == null || !route.popGestureInProgress) return;
     route.handleCancelBackGesture();
+    // 回弹期间仍需看到下一层页面（本页正从半途滑回全屏），落定后再还原
+    // 不透明性，避免常驻的双层绘制。
+    _restoreOverlayOpaqueWhenSettled();
   }
 
   @override
@@ -90,6 +148,56 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
     final route = _route;
     if (route == null || !route.popGestureInProgress) return;
     route.handleCommitBackGesture();
+    // 提交后路由随即出栈，overlay 条目随路由销毁一并移除，无需还原。
+  }
+
+  /// 把本路由的 overlay 条目暂时降级为非不透明，让下一层页面加入绘制。
+  ///
+  /// [OverlayEntry.opaque] 只影响 Overlay 的绘制裁剪，不改变任何布局，
+  /// 手势开始时改一次即可。这里先记录原始值：播放详情页路由本身就是
+  /// `opaque: false`（要持续采样其下的壳层做毛玻璃），交还时不能一律
+  /// 恢复成 true，否则详情页背景会永久失去采样源。
+  void _lowerOverlayOpaque() {
+    final route = _route;
+    if (route == null || _opaqueLowered) return;
+    _originalOpaque = <bool>[for (final entry in route.overlayEntries) entry.opaque];
+    for (final entry in route.overlayEntries) {
+      if (entry.opaque) entry.opaque = false;
+    }
+    _opaqueLowered = true;
+  }
+
+  /// 按手势开始前记录的原状还原各 overlay 条目的不透明性。
+  void _restoreOverlayOpaque() {
+    final route = _route;
+    final original = _originalOpaque;
+    _originalOpaque = null;
+    _opaqueLowered = false;
+    if (route == null || original == null) return;
+    final entries = route.overlayEntries;
+    final count = entries.length < original.length
+        ? entries.length
+        : original.length;
+    for (var i = 0; i < count; i++) {
+      if (entries[i].opaque != original[i]) entries[i].opaque = original[i];
+    }
+  }
+
+  /// 取消手势后，等回弹动画落定再还原不透明性。
+  void _restoreOverlayOpaqueWhenSettled() {
+    final anim = _route?.animation;
+    if (anim == null) return;
+    void listener(AnimationStatus status) {
+      if (status != AnimationStatus.completed) return;
+      anim.removeStatusListener(listener);
+      _restoreOverlayOpaque();
+    }
+
+    if (anim.status == AnimationStatus.completed) {
+      _restoreOverlayOpaque();
+      return;
+    }
+    anim.addStatusListener(listener);
   }
 
   @override
@@ -101,6 +209,9 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    // 兜底：手势被异常中断（路由重建、父级销毁）时还原不透明性，
+    // 避免该路由此后一直以双层方式绘制。
+    _restoreOverlayOpaque();
     super.dispose();
   }
 

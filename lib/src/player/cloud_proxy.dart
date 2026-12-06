@@ -353,14 +353,23 @@ class CloudPlaybackProxy {
     HttpClientResponse first,
     int startOffset,
   ) async {
-    final decoder = task.ekey != null
-        ? QmcDecoder.fromRawKey(task.resolveRawKey())
-        : null;
-    if (decoder != null) {
-      playbackChainLog(
-        '[播放链路] QMC 解密启动 offset=$startOffset '
-        'keyLen=${task.resolveRawKey().length}',
-      );
+    // ekey 解密失败（上游返回非 QMC 格式的异常 ekey）不应把整条转发流
+    // 打断：记日志后按明文转发，行为与无密钥一致——播放器能否出声交给
+    // 它的格式嗅探，错误归因从日志一眼可辨。
+    QmcDecoder? decoder;
+    if (task.ekey != null) {
+      try {
+        decoder = QmcDecoder.fromRawKey(task.resolveRawKey());
+        playbackChainLog(
+          '[播放链路] QMC 解密启动 offset=$startOffset '
+          'keyLen=${task.resolveRawKey().length}',
+        );
+      } catch (e) {
+        playbackChainLog(
+          '[播放链路] QMC ekey 解密失败（${e.runtimeType}），按明文转发: $e',
+        );
+        decoder = null;
+      }
     }
     // 本段目标长度：首个响应声明的 Content-Length（206 时为剩余段长，
     // 200 为全量；chunked 为 -1，仅靠正常 EOF 判断）。

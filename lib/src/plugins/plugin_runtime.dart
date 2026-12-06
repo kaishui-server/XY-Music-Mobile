@@ -17,6 +17,7 @@ import '../core/db_path.dart';
 import '../logging/app_log_store.dart';
 import '../rust/api.dart';
 import '../player/lx_lyrics_builder.dart';
+import 'ikun_api.dart';
 import 'lx_playlist_import.dart';
 import 'plugin_metadata.dart';
 import 'qq_source_api.dart';
@@ -2031,6 +2032,103 @@ class PluginRuntimeService {
     }
   }
 
+  /// 直链可达性探测（死链拦截）。
+  ///
+  /// 背景：墨澜等聚合源的落月后端直链池不稳定（有时返回腾讯官方 CDN，
+  /// 有时返回无响应的裸 IP），死链会安然通过假音质嗅探（[_verifyLxQualityReal]
+  /// 把连接失败当「通过」），直到 setUrl 15s 超时才报错，用户看到的只有
+  /// 一句含糊的 TimeoutException。这里在解析层对明文直链做一次快速
+  /// connect+Range 探测：连不上（TCP/超时级失败）即判死链。HTTP 4xx/5xx
+  /// 算可达——服务器活着，鉴权/时效类错误由既有错误链处理。
+  /// 探测成本：正常 CDN connect 几十毫秒，仅明文直链执行一次。
+  Future<bool> _probeUrlReachable(String url) async {
+    final uri = Uri.tryParse(url);
+    if (uri == null || !uri.hasScheme) return true;
+    if (uri.host == '127.0.0.1' || uri.host == 'localhost') return true;
+    HttpClient? client;
+    try {
+      client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 4)
+        ..autoUncompress = false;
+      final request = await client.getUrl(uri)
+        ..headers.set(HttpHeaders.rangeHeader, 'bytes=0-31')
+        ..headers.set(HttpHeaders.userAgentHeader, 'xyplayer');
+      final response =
+          await request.close().timeout(const Duration(seconds: 6));
+      // 拿到响应头即可，立即销毁连接，不读 body。
+      response.detachSocket().then<void>(
+        (socket) => socket.destroy(),
+        onError: (_) {},
+      );
+      return true;
+    } catch (_) {
+      return false;
+    } finally {
+      client?.close(force: true);
+    }
+  }
+
+  /// 死链 host 短名单：探测失败的 host 记入，TTL 内同 host 直链直接按
+  /// 死链处理（跳过重复探测的 4s 等待），过期自动移出。
+  static const Duration _deadLinkHostTtl = Duration(minutes: 30);
+  static const int _deadLinkHostLimit = 16;
+  final Map<String, DateTime> _deadLinkHosts = {};
+
+  bool _isDeadLinkHost(String url) {
+    final uri = Uri.tryParse(url);
+    final host = uri?.host ?? '';
+    if (host.isEmpty) return false;
+    final at = _deadLinkHosts[host];
+    if (at == null) return false;
+    if (DateTime.now().difference(at) > _deadLinkHostTtl) {
+      _deadLinkHosts.remove(host);
+      return false;
+    }
+    return true;
+  }
+
+  void _markDeadLinkHost(String url) {
+    final uri = Uri.tryParse(url);
+    final host = uri?.host ?? '';
+    if (host.isEmpty) return;
+    _deadLinkHosts[host] = DateTime.now();
+    while (_deadLinkHosts.length > _deadLinkHostLimit) {
+      _deadLinkHosts.remove(_deadLinkHosts.keys.first);
+    }
+  }
+
+  /// 死链重试时屏蔽的后端端点：baimusic 的取流接口。实测（2026-12）它
+  /// 返回的直链指向无响应的裸 IP（106.0.55.102:80），是聚合源死链的
+  /// 实际来源；屏蔽后插件回退到落月 v3（直链池为腾讯官方 CDN，可达）。
+  /// 注意屏蔽列表不能加落月 v3：其直链池主体健康，屏蔽只会误伤。
+  /// 按路径匹配，不影响其他后端。
+  static const List<String> _deadLinkBackendBlockList = [
+    'baimusic/qqhoturl.php',
+  ];
+
+  /// 重载 LX 插件实例：销毁运行时内的旧实例（脚本内存的 URL 缓存与
+  /// 后端轮换状态一并清空）后重新装载。脚本缓存如墨澜的 20 分钟 URL
+  /// 缓存会吞掉 blockUrls 屏蔽重试（实测第二次调用 0 请求原样返回死链），
+  /// 唯有重建实例才能让屏蔽真正生效。
+  Future<void> _reloadLxPluginInstance(EnabledMusicPlugin plugin) async {
+    final id = jsonEncode(plugin.id);
+    _runtime?.evaluate('__xyDisposeLxPlugin($id)');
+    _loadedLx.remove(plugin.id);
+    final source = await _loadPluginSource(plugin);
+    final result = _runtime!.evaluate(
+      '__xyLoadLxPlugin($id,${jsonEncode(source)},null,true)',
+      sourceUrl: p.basename(plugin.path),
+    );
+    if (result.isError) {
+      throw Exception(_friendlyError(result.stringResult));
+    }
+    final decoded = _decodeResult(result.stringResult);
+    if (decoded is! Map || decoded['ok'] != true) {
+      throw Exception('LX 插件重载失败');
+    }
+    _loadedLx.add(plugin.id);
+  }
+
   /// 上述两张表都按歌曲/插件维度常驻，长时间在线播放会持续累积；
   /// 加硬上限并按插入顺序淘汰最旧条目，避免常驻内存随播放时长攀升。
   static const int _neteaseTrackMetaCacheLimit = 256;
@@ -2443,14 +2541,19 @@ class PluginRuntimeService {
 
   Future<dynamic> _callLxOnCurrentIsolate(
     EnabledMusicPlugin plugin,
-    Map<String, dynamic> request,
-  ) {
+    Map<String, dynamic> request, {
+    List<String> blockUrls = const <String>[],
+  }) {
     // 按 plugin.id 排队：LX 桥通过全局 globalThis.lx 切换当前插件，并发
     // 调用互踩全局状态（观测到第二首解析原样等待第一首 ~13.5s）；队列
     // 只把既有的隐式排队显式化，同时保证不同 LX 插件调用不交叉执行。
     final previous = _lxCallQueue[plugin.id] ?? Future<void>.value();
     final task = previous.then(
-      (_) => _callLxOnCurrentIsolateLocked(plugin, request),
+      (_) => _callLxOnCurrentIsolateLocked(
+        plugin,
+        request,
+        blockUrls: blockUrls,
+      ),
     );
     _lxCallQueue[plugin.id] = task.then(
       (_) {},
@@ -2461,8 +2564,9 @@ class PluginRuntimeService {
 
   Future<dynamic> _callLxOnCurrentIsolateLocked(
     EnabledMusicPlugin plugin,
-    Map<String, dynamic> request,
-  ) async {
+    Map<String, dynamic> request, {
+    List<String> blockUrls = const <String>[],
+  }) async {
     // 出队后真正执行前复查熔断：排队期间同插件前一个调用已失败并建立
     // 熔断时（观测到第二个调用排队 13s 后又白等 20s 超时），这里直接
     // 抛错让上层立即换源，不再白撞死服务器。
@@ -2485,7 +2589,8 @@ class PluginRuntimeService {
       }
       final expression =
           '__xyCallLxPlugin(${jsonEncode(plugin.id)},'
-          '${jsonEncode(request)})';
+          '${jsonEncode(request)},'
+          '${jsonEncode(blockUrls)})';
       final promise = _runtime!.evaluate(expression);
       if (promise.isError) {
         throw Exception(_friendlyError(promise.stringResult));
@@ -5965,8 +6070,50 @@ class PluginRuntimeService {
     );
     entry.inFlight = future;
     _trimMediaSourceCache(cacheKey);
+    // 命中「密文流无密钥」闸门：标记后不再走底部的 320k 兜底重试（同一结果）。
+    var cipherBlocked = false;
     try {
       final source = await future;
+      // 【取流层可播放性闸门】任何分支（LX 脚本/公共解析/IKUN 直连/静默插件/
+      // 动画源）拿到的密文流（.mgg/.mflac 系列 QMCv2）都必须带 ekey 或 cek 才
+      // 能边拉边解密；缺密钥时下发的是一串随机字节，播放器把它当损坏容器，
+      // 起播即失败。这类地址绝不能当成功返回、更不能入缓存——一旦入缓存，同一
+      // 首歌在 TTL 内每次点播都拿同一个死链，表现为「点了就报错/不出声」，用户
+      // 无从自救。命中即自动降级到最兼容的明文档重解析一次；仍拿不到可播地址
+      // 就抛带原因的明确错误，交给上层失败策略换源/换歌。
+      if (_isCipherStreamWithoutKey(source)) {
+        cipherBlocked = true;
+        entry.inFlight = null;
+        AppLogStore.instance.add(
+          '[播放链路] ${plugin.name} 音质${preferredQuality ?? ''} 取到无密钥 '
+          'QMC 密文流（${_qmcCipherExtension(source.url)}），不可播放：'
+          '不入缓存，降档到 $_plaintextFallbackQuality 重解析',
+          level: AppLogLevel.warning,
+        );
+        final preferred = preferredQuality?.trim().toLowerCase() ?? '';
+        if (preferred == _plaintextFallbackQuality) {
+          throw PluginUnplayableCipherException(
+            '音源「${plugin.name}」返回 QMC 加密流但缺少 ekey/cek，'
+            '无法解密播放（已降到 $_plaintextFallbackQuality 仍不可播）',
+          );
+        }
+        final fallback = await resolve(_plaintextFallbackQuality);
+        if (_isCipherStreamWithoutKey(fallback)) {
+          throw PluginUnplayableCipherException(
+            '音源「${plugin.name}」返回 QMC 加密流但缺少 ekey/cek，'
+            '无法解密播放（已降到 $_plaintextFallbackQuality 仍不可播）',
+          );
+        }
+        AppLogStore.instance.add(
+          '[播放链路] ${plugin.name} 降档 $_plaintextFallbackQuality 取得可播直链'
+          '（${_isQmcCipherUrl(fallback.url) ? "密文流已带密钥" : "明文流"}）',
+        );
+        entry
+          ..source = fallback
+          ..cachedAt = DateTime.now()
+          ..inFlight = null;
+        return fallback;
+      }
       entry
         ..source = source
         ..cachedAt = DateTime.now()
@@ -5978,6 +6125,8 @@ class PluginRuntimeService {
       if (identical(_mediaSourceCache[cacheKey], entry)) {
         _mediaSourceCache.remove(cacheKey);
       }
+      // 密文闸门已给出定论：再跑一遍 320k 兜底只会重复撞同一结果。
+      if (cipherBlocked) rethrow;
       // 连接级错误（LX 音源服务器不可达）与音质无关：用 320k 兜底重试
       // 只会对同一台不可达服务器把整条音质链再撞一遍（多花数秒），直接
       // 上抛，交给 fallback 链换源与熔断处理。
@@ -6426,9 +6575,20 @@ class PluginRuntimeService {
   ) async {
     final value = rawData['lx'];
     if (value is! Map) return false;
+    final songInfo = Map<String, dynamic>.from(value);
+    // 【IKUN 新址】IKUN 洛雪音源改用官方客户端专用接口探测：老入口
+    // POST /music/url 对任何请求返回 410「外部接口已停用」，逐档探测
+    // 脚本只会白等 8×5s 超时；新接口的六档返回即权威结论。必须排在下面
+    // 的熔断检查之前——熔断记的是脚本通道（410）的账，与直连无关。
+    final ikunChannel = IkunLxChannel.detect(
+      sourceUrl: plugin.sourceUrl,
+      lxSource: songInfo['source']?.toString() ?? '',
+      songInfo: songInfo,
+      userVariables: plugin.userVariables,
+    );
+    if (ikunChannel != null) return ikunChannel.probe(quality);
     // 熔断中的插件跳过探测：服务器不可达时每档 5s 超时×8 档是纯后台负载。
     if (_lxCircuitOpen(plugin)) return false;
-    final songInfo = Map<String, dynamic>.from(value);
     // tx 歌曲配置了 Source API 卡密时直接探测 Source API：洛雪脚本对 tx
     // 全档失效时逐档脚本探测是 8×5s 纯浪费，且 Source API 档位权威。
     if (songInfo['source']?.toString().trim() == 'tx') {
@@ -6452,7 +6612,8 @@ class PluginRuntimeService {
         'source': songInfo['source']?.toString() ?? '',
         'info': {'type': quality, 'musicInfo': songInfo},
       }).timeout(const Duration(seconds: 5));
-      final url = response?.toString().trim() ?? '';
+      // 对象契约（{ url, ekey, ... }）同样算「该档有货」，只认里面的直链。
+      final url = _toMediaSource(response)?.url ?? '';
       if (_isHttpUrl(url)) return true;
     } catch (_) {}
     return false;
@@ -6569,6 +6730,93 @@ class PluginRuntimeService {
     };
   }
 
+  /// IKUN 洛雪音源的专属取流：直连官方 `POST /app/getUrl` 逐档取直链。
+  ///
+  /// 刻意不经过脚本通道：IKUN 的 `/music/url` 已停用（对任何请求返回 410
+  /// 「外部接口已停用」），跑一遍只会白等超时，还会把整曲判死账本、连接
+  /// 熔断、上游冷却写成脏数据，反过来拦掉后续直连。返回的 QQ QMC 加密流
+  /// 带 ekey，由回环代理边拉边解密（与 Source API 同一条通路）。
+  Future<PluginMediaSource> _resolveIkunMediaSource(
+    EnabledMusicPlugin plugin,
+    IkunLxChannel channel,
+    Map<String, dynamic> rawData, {
+    String? preferredQuality,
+  }) async {
+    // 档位顺序：用户首选 → 项目通用档位（高→低）→ 订阅源声明档位 →
+    // IKUN 原生六档。订阅源声明的档位顺序是 128k/320k/... （低→高），
+    // 放在通用档位前面会在未指定首选时直接掉到 128k 起播，所以顺序上
+    // 让通用档位优先。全部按 IKUN 原生档位去重，避免 320k/high、
+    // lossless/flac 这类别名对同一档重复请求。
+    final preferred = preferredQuality?.trim() ?? '';
+    final ordered = <String>[
+      if (preferred.isNotEmpty) preferred,
+      ...pluginQualityCandidates(null),
+      ..._qualityTokensFromRaw(rawData),
+      ...IkunApi.supportedQualities,
+    ];
+    final tried = <String>{};
+    Object? lastError;
+    for (final quality in ordered) {
+      if (channel.exhausted) break;
+      final mapped = IkunApi.mapQuality(quality);
+      if (mapped == null || !tried.add(mapped)) continue;
+      final stopwatch = Stopwatch()..start();
+      try {
+        final direct = await channel.fetch(quality);
+        if (direct == null) continue;
+        // 服务端把 QMC 密文档（.mflac/.mgg）当普通直链下发、而 ekey 为空时，
+        // 这个地址是解不开的（isEncrypted 只看 ekey 是否非空，识别不出来）。
+        // 直接跳过该档，换下一档明文，避免把密文丢给播放器（起播即报错）。
+        if (!direct.isEncrypted && _isQmcCipherUrl(direct.url)) {
+          AppLogStore.instance.add(
+            '[播放链路] IKUN直链为 QMC 密文流但未携带 ekey ${plugin.name} '
+            '音质$quality（服务端声明 ${direct.quality}），跳过该档',
+            level: AppLogLevel.info,
+          );
+          continue;
+        }
+        // 服务端对无货档位也会返回 code=200 的直链（实测 QQ flac24bit
+        // 给的是 404 死链），明文流先探一次再交给播放器，加密流跳过。
+        if (!await channel.probePlayable(direct)) {
+          AppLogStore.instance.add(
+            '[播放链路] IKUN直链不可播 ${plugin.name} 音质$quality（服务端声明 '
+            '${direct.quality}），降档重试',
+            level: AppLogLevel.info,
+          );
+          continue;
+        }
+        _lxConnectivityFailures.remove(plugin.id);
+        _lxResolveFailureStreak = 0;
+        _lxCircuitCooldownUntil.remove(plugin.id);
+        _lxAuthCooldownUntil.remove(plugin.id);
+        AppLogStore.instance.add(
+          '[播放链路] IKUN解析成功 ${plugin.name} 音质${direct.quality} '
+          '${direct.isEncrypted ? 'QMC加密' : '明文'} '
+          '${stopwatch.elapsedMilliseconds}ms',
+        );
+        // 直链原样返回，不做 http→https 升级：IKUN 下发的 CDN 段
+        //（如 car-er.kuwo.cn）只保证 http 可播，升级会破坏可播性。
+        // 也不做假音质嗅探：服务端已声明 quality，且 QMC 加密流按明文
+        // Range 探测必然被误判成「诈音质」。
+        return PluginMediaSource(
+          url: direct.url,
+          ekey: direct.isEncrypted ? direct.ekey : null,
+        );
+      } on IkunApiException catch (error) {
+        lastError = error;
+        AppLogStore.instance.add(
+          '[播放链路] IKUN解析失败 ${plugin.name} 音质$quality '
+          '${stopwatch.elapsedMilliseconds}ms ${error.message}',
+          level: AppLogLevel.info,
+        );
+        // 卡密验证失败、入口停用：换档/换歌都不会恢复，立即停止。
+        if (error.isCardRejected || error.isEndpointRetired) break;
+      }
+    }
+    throw lastError ??
+        Exception('音源「${plugin.name}」未取到可用播放地址（IKUN 接口无返回）');
+  }
+
   Future<PluginMediaSource> _resolveLxMediaSource(
     EnabledMusicPlugin plugin,
     Map<String, dynamic> rawData, {
@@ -6577,6 +6825,26 @@ class PluginRuntimeService {
     final value = rawData['lx'];
     if (value is! Map) throw Exception('LX 歌曲缺少音源元数据');
     final songInfo = Map<String, dynamic>.from(value);
+    // 【IKUN 新址】洛雪-IKUN 订阅源的播放地址接口已从 POST /music/url 迁到
+    // 客户端专用 POST /app/getUrl，老入口对任何请求一律返回 410「外部接口
+    // 已停用」，而订阅脚本是整段字节码 + 自解压 VM，宿主无法改其内部请求。
+    // 因此该源的取流整体改由宿主直连新接口：必须在下面的熔断/上游冷却/
+    // 整曲判死之前分流——那三道拦截记的都是脚本通道（410）的账，一旦
+    // 先拦下，直连永远走不到。非 IKUN 源 ikunChannel 为 null，行为不变。
+    final ikunChannel = IkunLxChannel.detect(
+      sourceUrl: plugin.sourceUrl,
+      lxSource: songInfo['source']?.toString() ?? '',
+      songInfo: songInfo,
+      userVariables: plugin.userVariables,
+    );
+    if (ikunChannel != null) {
+      return _resolveIkunMediaSource(
+        plugin,
+        ikunChannel,
+        rawData,
+        preferredQuality: preferredQuality,
+      );
+    }
     if (_lxCircuitOpen(plugin)) {
       throw Exception(
         '音源「${plugin.name}」近期解析失败（连接/鉴权类），已临时跳过（稍后自动重试）',
@@ -6707,28 +6975,134 @@ class PluginRuntimeService {
       }
       final attemptStopwatch = Stopwatch()..start();
       try {
-        final response = await _callLxOnCurrentIsolate(plugin, {
+        final lxMusicUrlRequest = <String, dynamic>{
           'action': 'musicUrl',
           'source': songInfo['source']?.toString() ?? '',
           'info': {'type': quality, 'musicInfo': songInfo},
-        });
-        final pluginUrl = response?.toString().trim() ?? '';
-        final looksHttp = pluginUrl.startsWith('http://') ||
-            pluginUrl.startsWith('https://');
+        };
+        final response =
+            await _callLxOnCurrentIsolate(plugin, lxMusicUrlRequest);
+        // 洛雪脚本的 musicUrl 有两种返回契约：裸字符串（多数订阅源）与对象
+        // （对齐桌面端 getMusicUrl：{ url, ekey, qmc2_ekey, headers }）。
+        // 对象契约专用于 QMCv2/CENC 加密流，密钥必须随直链一起交给播放层，
+        // 否则 .mgg/.mflac 只有地址没有 ekey，播放必然失败（墨澜 v2.4 的
+        // QQ 源整源不可用即此原因）。runtime 侧已把对象整形为 JSON 字符串，
+        // 这里按 Map 解析回直链 + 请求头 + 密钥。
+        var resolved = _toMediaSource(response);
+        if (_isCipherStreamWithoutKey(resolved)) {
+          // 宿主实测：密文头无 fLaC/OggS 魔数，缺 ekey 时播放器必然起播失败
+          // 或秒报错。屏蔽「只产密文不产密钥」的后端重试一次，让插件自己
+          // 回退到明文后端（墨澜 v2.4 会退到落月 v3 返回明文 mp3/flac）；
+          // 仍拿不到可播直链就按该档失败处理，走降档/换源而不是把密文丢给
+          // 播放器。
+          AppLogStore.instance.add(
+            '[播放链路] ${plugin.name} 音质$quality 返回无密钥 QMC 密文流，'
+            '屏蔽密文端点后重试（${_cipherOnlyEndpointBlockList.join('/')}）',
+            level: AppLogLevel.info,
+          );
+          try {
+            final retryResponse = await _callLxOnCurrentIsolate(
+              plugin,
+              lxMusicUrlRequest,
+              blockUrls: _cipherOnlyEndpointBlockList,
+            );
+            final retryResolved = _toMediaSource(retryResponse);
+            if (retryResolved != null &&
+                !_isCipherStreamWithoutKey(retryResolved)) {
+              resolved = retryResolved;
+              AppLogStore.instance.add(
+                '[播放链路] ${plugin.name} 音质$quality 屏蔽密文端点后取得'
+                '可播直链 ${_hasUrlPath(retryResolved.url) ? "（含路径）" : ""}',
+                level: AppLogLevel.info,
+              );
+            }
+          } catch (retryError) {
+            AppLogStore.instance.add(
+              '[播放链路] ${plugin.name} 音质$quality 屏蔽密文端点重试失败 '
+              '${_friendlyError(retryError.toString())}',
+              level: AppLogLevel.info,
+            );
+          }
+          if (_isCipherStreamWithoutKey(resolved)) {
+            throw Exception(
+                'LX返回QMC加密流但未携带ekey（音质$quality 无法解密播放）');
+          }
+        }
+        final pluginUrl = resolved?.url ?? '';
+        final looksHttp = _isHttpUrl(pluginUrl);
         if (looksHttp && !_hasUrlPath(pluginUrl)) {
           // 假直链（仅域名无路径）= 该档音质无货：抛错走统一降级重试。
           throw Exception(
               'LX返回假直链（仅域名无路径，上游无该档音质）音质$quality');
         }
         if (looksHttp) {
+          // 加密流（QMCv2 的 .mgg/.mflac、CENC 的 m4a）跳过假音质嗅探：
+          // 密文按明文 Range 探测必然判假，会把手上有 ekey/cek 的可播档
+          // 误杀成「假音质」。
+          final encrypted = (resolved?.ekey?.isNotEmpty ?? false) ||
+              (resolved?.cek?.isNotEmpty ?? false);
+          // 死链拦截：聚合源后端直链池不稳定（落月 v3 间歇返回无响应裸
+          // IP），死链此前会通过嗅探直到 setUrl 15s 超时。这里先探测，
+          // 不可达则重载插件实例（清脚本 20 分钟 URL 缓存——实测它会
+          // 吞掉 blockUrls 屏蔽重试）并屏蔽产出死链的后端重新取流；
+          // 仍拿不到可达直链就报明确错误，交给降档/换源链。
+          if (!encrypted &&
+              (_isDeadLinkHost(pluginUrl) ||
+                  !await _probeUrlReachable(pluginUrl))) {
+            _markDeadLinkHost(pluginUrl);
+            AppLogStore.instance.add(
+              '[播放链路] ${plugin.name} 音质$quality 直链不可达'
+              '（${Uri.tryParse(pluginUrl)?.host ?? ''}），'
+              '重载插件并屏蔽死链后端重试',
+              level: AppLogLevel.info,
+            );
+            try {
+              await _reloadLxPluginInstance(plugin);
+              final deadLinkRetry = await _callLxOnCurrentIsolate(
+                plugin,
+                lxMusicUrlRequest,
+                blockUrls: _deadLinkBackendBlockList,
+              );
+              final retrySource = _toMediaSource(deadLinkRetry);
+              final retryUrl = retrySource?.url ?? '';
+              if (_isHttpUrl(retryUrl) &&
+                  !_isCipherStreamWithoutKey(retrySource) &&
+                  await _probeUrlReachable(retryUrl)) {
+                resolved = retrySource;
+                AppLogStore.instance.add(
+                  '[播放链路] ${plugin.name} 音质$quality 死链重试成功，'
+                  '改用可达直链',
+                  level: AppLogLevel.info,
+                );
+              } else {
+                _markDeadLinkHost(retryUrl);
+                throw Exception(
+                  'LX直链服务器无法连接（上游后端失效），'
+                  '音质$quality 暂不可播',
+                );
+              }
+            } catch (reloadError) {
+              // 重载/重试本身失败：原死链错误优先抛出（保留死链语义），
+              // 否则抛重试错误，都交给上层降档/换源。
+              if (reloadError is Exception &&
+                  reloadError.toString().contains('直链服务器无法连接')) {
+                rethrow;
+              }
+              throw Exception(
+                'LX直链不可达且重试失败：'
+                '${_friendlyError(reloadError.toString())}',
+              );
+            }
+          }
           // 假音质嗅探：URL 可播但实际下发低音质文件（要 flac 给 mp3、
           // 要 320k 给 128k）同样视为该档失败，走降级重试。
-          if (!await _verifyLxQualityReal(
-              pluginUrl,
-              quality,
-              intervalMs,
-              source: songInfo['source']?.toString(),
-            )) {
+          if (!encrypted &&
+              !await _verifyLxQualityReal(
+                pluginUrl,
+                quality,
+                intervalMs,
+                source: songInfo['source']?.toString(),
+              )) {
             throw Exception('LX返回假音质（$quality 实际下发内容不符）');
           }
           _lxConnectivityFailures.remove(plugin.id);
@@ -6745,7 +7119,12 @@ class PluginRuntimeService {
               '${attemptStopwatch.elapsedMilliseconds}ms（>3s）',
             );
           }
-          return PluginMediaSource(url: _normalizeMediaUrl(pluginUrl));
+          return PluginMediaSource(
+            url: _normalizeMediaUrl(pluginUrl),
+            headers: resolved?.headers ?? const {},
+            ekey: resolved?.ekey,
+            cek: resolved?.cek,
+          );
         }
         sameErrorStreak = 0;
         lastErrorMessage = null;
@@ -6818,9 +7197,11 @@ class PluginRuntimeService {
           quality: quality,
         ).timeout(const Duration(seconds: 8));
         final decoded = jsonDecode(response);
-        final url = decoded is Map
-            ? decoded['url']?.toString().trim() ?? ''
-            : '';
+        // 公共解析同样可能有对象契约（{ url, ekey, ... }）：QQ 的 QMCv2
+        // 加密流只有直链没有 ekey 是播不出来的，密钥必须一起往下传。
+        final publicSource =
+            decoded is Map ? _toMediaSource(Map<String, dynamic>.from(decoded)) : null;
+        final url = publicSource?.url ?? '';
         if (url.isNotEmpty && !_hasUrlPath(url)) {
           // 公共解析同样会出现 host-only 假直链：按该档失败降级重试。
           AppLogStore.instance.add(
@@ -6831,14 +7212,29 @@ class PluginRuntimeService {
           lastError ??= Exception('LX公共解析返回假直链（仅域名无路径）');
           continue;
         }
+        if (url.isNotEmpty && _isCipherStreamWithoutKey(publicSource)) {
+          // 密文直链但无 ekey/cek：与插件脚本通路同理，不能把密文交给
+          // 播放器，按该档失败降级重试（公共解析侧无屏蔽重试通道）。
+          AppLogStore.instance.add(
+            '[播放链路] LX公共解析返回无密钥QMC密文流'
+            '${plugin.name} 音质$quality',
+            level: AppLogLevel.info,
+          );
+          lastError ??= Exception('LX公共解析返回无密钥QMC加密流（$quality）');
+          continue;
+        }
         if (url.isNotEmpty) {
-          // 公共解析同样做假音质嗅探（要 flac 给 mp3 / 要 320k 给 128k）。
-          if (!await _verifyLxQualityReal(
-              url,
-              quality,
-              intervalMs,
-              source: songInfo['source']?.toString(),
-            )) {
+          // 公共解析同样做假音质嗅探（要 flac 给 mp3 / 要 320k 给 128k）；
+          // 带 ekey 的加密流跳过嗅探，密文按明文探测必然误判。
+          final encrypted = (publicSource?.ekey?.isNotEmpty ?? false) ||
+              (publicSource?.cek?.isNotEmpty ?? false);
+          if (!encrypted &&
+              !await _verifyLxQualityReal(
+                url,
+                quality,
+                intervalMs,
+                source: songInfo['source']?.toString(),
+              )) {
             AppLogStore.instance.add(
               '[播放链路] LX公共解析返回假音质（$quality 实际下发内容不符）'
               '${plugin.name}',
@@ -6861,7 +7257,12 @@ class PluginRuntimeService {
               '${attemptStopwatch.elapsedMilliseconds}ms（>3s）',
             );
           }
-          return PluginMediaSource(url: _normalizeMediaUrl(url));
+          return PluginMediaSource(
+            url: _normalizeMediaUrl(url),
+            headers: publicSource?.headers ?? const {},
+            ekey: publicSource?.ekey,
+            cek: publicSource?.cek,
+          );
         }
       } catch (error) {
         lastError = error;
@@ -8302,6 +8703,48 @@ class PluginRuntimeService {
     }
     return response;
   }
+
+  /// QMCv2 密文流的扩展名（.mgg/.mflac 系列）：只有配合 ekey 才能边拉边
+  /// 解密播放，缺密钥时拿到的就是一串随机字节（实测 aqqmusic.tc.qq.com
+  /// 的 .mgg/.mflac 响应头十六进制无 fLaC/OggS 魔数）。
+  static bool _isQmcCipherUrl(String url) {
+    final path = url.split('?').first.toLowerCase();
+    for (final ext in const ['.mgg', '.mgg0', '.mgg1', '.mggl', '.mflac', '.mflac0', '.mflac1']) {
+      if (path.endsWith(ext)) return true;
+    }
+    return false;
+  }
+
+  /// 命中密文扩展名时返回该扩展名（仅用于诊断日志），否则返回「非密文」。
+  static String _qmcCipherExtension(String url) {
+    final path = url.split('?').first.toLowerCase();
+    for (final ext in const ['.mgg', '.mgg0', '.mgg1', '.mggl', '.mflac', '.mflac0', '.mflac1']) {
+      if (path.endsWith(ext)) return ext;
+    }
+    return '非密文扩展名';
+  }
+
+  /// 密文流缺密钥时的降档目标：320k 是各源普遍能给出明文 mp3 的最低共同档
+  /// （墨澜 v2.4 屏蔽 qmc.php 后落月 v3 在该档稳定返回明文 mp3；QQ Source API
+  /// 该档直出明文 vkey 直链）。
+  static const String _plaintextFallbackQuality = '320k';
+
+  /// 密文直链但没有任何密钥：交给播放器必然起播失败（ExoPlayer 把密文当
+  /// 损坏容器）。这类结果不能当成功返回，必须走「屏蔽只产密文的后端重试
+  /// → 再不行就降档/换源」。
+  static bool _isCipherStreamWithoutKey(PluginMediaSource? source) {
+    if (source == null) return false;
+    final hasKey = (source.ekey?.isNotEmpty ?? false) ||
+        (source.cek?.isNotEmpty ?? false);
+    if (hasKey) return false;
+    return _isQmcCipherUrl(source.url);
+  }
+
+  /// 「只产密文、不产密钥」的上游端点特征。命中后宿主要求插件跳过该后端
+  /// 重试一次：墨澜 v2.4 的 QMCv2 后端（qmc.php）对 exhigh/lossless 一律
+  /// 返回 .mgg/.mflac 且 ekey 恒为 null，屏蔽它之后插件会回退到落月 v3，
+  /// 实测同曲同档返回明文 mp3（128k/320k）与明文 flac（flac），可正常播放。
+  static const List<String> _cipherOnlyEndpointBlockList = ['qmc.php'];
 
   static PluginMediaSource? _toMediaSource(dynamic value) {
     if (value is String && _isHttpUrl(value)) {
@@ -10517,3 +10960,18 @@ class _DeferredQualityProbe {
 /// 二进制响应（酷我 newlyric 等接口）。
 String encodePluginHttpBodyBytes(List<int> bytes) =>
     '__XY_HTTP_BODY_BASE64__${base64Encode(bytes)}';
+
+/// 取流层「可播放性校验」不通过：该源这一档只能给 QMC 密文流且没有 ekey/cek，
+/// 已降档试过仍不可播。
+///
+/// 单独建类型而不是抛裸 Exception，是为了让播放链路能一眼分辨「这段地址不可
+/// 能播，换源」，与「网络抖动/地址过期，失效缓存重解析」区别处理——后者值得
+/// 再解析一次，前者重解析必然复现同一结果（同一首歌同一档位）。
+class PluginUnplayableCipherException implements Exception {
+  const PluginUnplayableCipherException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}

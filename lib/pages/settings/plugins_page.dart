@@ -299,7 +299,23 @@ class _PluginsNotifier extends AsyncNotifier<List<_PluginInfo>> {
       throw Exception('插件超过 5 MB 安全限制');
     }
     final lower = trimmed.toLowerCase();
-    if (lower.startsWith('<!doctype html') || lower.startsWith('<html')) {
+    // 插件脚本（JS）不可能以 `<` 开头：以 `<` 开头的一定是 HTML 网页或
+    // 服务端错误页。早期只拦 `<!doctype html` / `<html`，漏掉了 PHP
+    // 致命错误页（以 `<br />` / `<b>` 开头、HTTP 200 返回），用户看到的
+    // 只有含糊的「无法识别受支持的插件格式」，无法判断是源站挂了。
+    if (lower.startsWith('<')) {
+      final serverError = RegExp(
+        r'<b>(fatal error|parse error|warning|deprecated|notice)</b>([^<]*)',
+        caseSensitive: false,
+      ).firstMatch(trimmed);
+      if (serverError != null) {
+        final detail = serverError
+            .group(0)!
+            .replaceAll(RegExp(r'<[^>]+>'), '')
+            .replaceAll(RegExp(r'\s+'), ' ')
+            .trim();
+        throw Exception('插件源服务端脚本异常：$detail');
+      }
       throw Exception('链接返回了网页，不是插件脚本');
     }
     final looksLikePlugin =

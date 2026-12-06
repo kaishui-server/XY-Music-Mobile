@@ -392,28 +392,99 @@ public class AudioService extends MediaBrowserServiceCompat {
                 + " keyCode=" + (event == null ? -1 : event.getKeyCode())
                 + " listener=" + (listener != null));
         }
-        // XY Music 本地补丁：厂商私有媒体键拦截（vivo V2359A / Android 16 实测）。
-        // 暂停态点通知栏「播放」，系统投递的是 keyCode=91 的非标准键：
-        // 它能到 onStartCommand，但 MediaButtonReceiver.handleIntent 只认标准
-        // 白名单键码，事件在原生层就被丢弃，MediaSession 回调不触发、Dart 侧
-        // 一句日志都没有——用户看到的就是「点播放完全没反应」，与防抖窗口无关。
-        // 这里把这类键转成 MediaSession 的 pause 语义，由 Dart 侧
-        // 「在播→暂停 / 已停→反转播放」的状态判定兜底出正确意图。
+        // XY Music 本地补丁（根因修复）：通知栏「播放/暂停」按钮的语义丢失。
+        //
+        // buildMediaButtonPendingIntent() 给 action 安排的键码是 BYPASS 系列：
+        // ACTION_PLAY → KEYCODE_BYPASS_PLAY(164/KEYCODE_MUTE)、
+        // ACTION_PAUSE → KEYCODE_BYPASS_PAUSE(130/KEYCODE_MEDIA_RECORD)，
+        // 设计意图是「用非标准键码把通知栏 action 与真实媒体键区分开」，避免
+        // MediaSession 把通知栏点击误当成实体按键（见 onMediaButtonEvent 注释）。
+        //
+        // 但这两个键码都不在 isWhitelistedMediaKey 里，于是旧实现让它们掉进下面
+        // 的「厂商私有键」分支，被一律投递 transportControls.pause()：
+        //   点「暂停」→ pause（正确）
+        //   点「播放」→ 也是 pause（错误，只能靠 Dart 侧「已暂停时收到 pause
+        //              就反转成播放」的启发式兜底）
+        // 该启发式受 Dart 侧 1200ms 双判据防抖影响会误吞真实按键（本项目实测
+        // 149 条日志里 11 次真实重按被丢弃），在一加 ACE5 竞速版（ColorOS /
+        // Android 15）的媒体控制中心上表现为「点暂停/播放都没反应」或「连点
+        // 接不上」。修复方式：对 BYPASS 键码按用户所按按钮的语义直接派发
+        // play/pause，不再经 pause 中转、不再依赖 Dart 反转。
         if (intent != null && event != null
-                && event.getAction() == KeyEvent.ACTION_DOWN
-                && !isWhitelistedMediaKey(event.getKeyCode())) {
-            btnLog("[厂商媒体键] keyCode=" + event.getKeyCode()
-                + " 不在 MediaSession 白名单，转交 Dart 按播放状态定档");
-            try {
-                mediaSession.getController().getTransportControls().pause();
-            } catch (final Throwable t) {
-                btnLog("[厂商媒体键] 转交失败：" + t.getClass().getSimpleName());
-                MediaButtonReceiver.handleIntent(mediaSession, intent);
+                && event.getAction() == KeyEvent.ACTION_DOWN) {
+            final int keyCode = event.getKeyCode();
+            if (keyCode == KEYCODE_BYPASS_PLAY || keyCode == KEYCODE_BYPASS_PAUSE) {
+                // 通知栏按钮的键码已编码点击语义（播放键=MUTE，暂停键=MEDIA_RECORD），
+                // 但 ROM 的播控图标可能停在上一帧：此刻键码语义与真实播放状态相反。
+                // 两种情形一律按「切换」处理——播放键在暂停时起播、在播放时暂停，
+                // 保证按钮永远有响应，既不会把一加 ACE5（ColorOS）上「点播放只派发
+                // 了一次 pause、状态没变」的空转复现，也不会让过期图标变成死键。
+                boolean wantPlay = keyCode == KEYCODE_BYPASS_PLAY;
+                if (wantPlay == playing) {
+                    wantPlay = !playing;
+                    btnLog("[通知栏按键] keyCode=" + keyCode
+                        + " 与播放状态一致，按切换处理 → " + (wantPlay ? "play" : "pause"));
+                } else {
+                    btnLog("[通知栏按键] keyCode=" + keyCode
+                        + (wantPlay ? " → play" : " → pause"));
+                }
+                dispatchPlayPause(wantPlay);
+                return START_NOT_STICKY;
             }
-            return START_NOT_STICKY;
+            // XY Music 本地补丁：厂商私有媒体键拦截（vivo V2359A / Android 16 实测）。
+            // 暂停态点通知栏「播放」，系统投递的是 keyCode=91 的非标准键：
+            // 它能到 onStartCommand，但 MediaButtonReceiver.handleIntent 只认标准
+            // 白名单键码，事件在原生层就被丢弃，MediaSession 回调不触发、Dart 侧
+            // 一句日志都没有——用户看到的就是「点播放完全没反应」，与防抖窗口无关。
+            // 这类键没有标准语义，按当前播放状态定档（playing 由 Dart 发布的
+            // PlaybackState 实时同步，比固定投递 pause 再由 Dart 反转更可靠）。
+            if (!isWhitelistedMediaKey(keyCode)) {
+                final boolean wantPlay = !playing;
+                btnLog("[厂商媒体键] keyCode=" + keyCode
+                    + " 不在 MediaSession 白名单，按播放状态定档 → "
+                    + (wantPlay ? "play" : "pause") + " playing=" + playing);
+                dispatchPlayPause(wantPlay);
+                return START_NOT_STICKY;
+            }
         }
         MediaButtonReceiver.handleIntent(mediaSession, intent);
         return START_NOT_STICKY;
+    }
+
+    /**
+     * XY Music 本地补丁：把「播放/暂停」意图稳定投递到媒体会话。
+     *
+     * 优先走 MediaController.TransportControls（系统标准通路，会经过
+     * MediaSession 回调 → Dart 桥接）；会话未激活或控制器异常时回退为直接
+     * 调用会话回调，保证按键在任何 ROM 状态下都不会静默丢失。
+     */
+    private void dispatchPlayPause(final boolean wantPlay) {
+        try {
+            final MediaControllerCompat.TransportControls controls =
+                mediaSession.getController().getTransportControls();
+            if (wantPlay) {
+                controls.play();
+            } else {
+                controls.pause();
+            }
+            return;
+        } catch (final Throwable t) {
+            btnLog("[媒体键] TransportControls 派发失败：" + t.getClass().getSimpleName()
+                + "，回退会话回调");
+        }
+        try {
+            if (mediaSessionCallback == null) {
+                btnLog("[媒体键] 会话回调未就绪，按键丢弃");
+                return;
+            }
+            if (wantPlay) {
+                mediaSessionCallback.onPlay();
+            } else {
+                mediaSessionCallback.onPause();
+            }
+        } catch (final Throwable t) {
+            btnLog("[媒体键] 会话回调兜底也失败：" + t.getClass().getSimpleName());
+        }
     }
 
     /**

@@ -219,6 +219,28 @@ class MobilePlaylist {
     return songSnapshots[songPaths.first]?.coverUrl;
   }
 
+  /// 歌单的最终展示顺序（默认「自定义」排序的实际顺序）：
+  /// 用户拖拽保存的 [customOrder] 优先，其中已不在歌单里的路径被忽略，
+  /// 未被记录过的歌曲（新增后尚未拖拽、旧数据缺字段）按 [songPaths]
+  /// 顺序补齐到末尾。
+  ///
+  /// 云同步的上传与恢复都以本顺序为准：否则云端只保存 [songPaths]
+  /// 的原始添加顺序（新歌前置），换端恢复后自定义排序会整体丢失。
+  List<String> get orderedSongPaths {
+    final order = customOrder;
+    if (order == null || order.isEmpty) return songPaths;
+    final available = songPaths.toSet();
+    final seen = <String>{};
+    final result = <String>[];
+    for (final path in order) {
+      if (available.contains(path) && seen.add(path)) result.add(path);
+    }
+    for (final path in songPaths) {
+      if (seen.add(path)) result.add(path);
+    }
+    return result;
+  }
+
   MobilePlaylist copyWith({
     String? name,
     List<String>? songPaths,
@@ -514,6 +536,10 @@ class PlaylistsNotifier extends SafeStateNotifier<List<MobilePlaylist>> {
   }
 
   /// 合并一份从账号云同步下载的歌单，保留本机已有歌曲并补齐云端快照。
+  ///
+  /// [customOrder] 为云端保存的自定义顺序（新版客户端上传完整展示顺序，
+  /// 旧版快照为空）。本地从未拖拽过排序时采用云端顺序，避免恢复出来的
+  /// 歌单退化成「新添加的歌排在最前面」的原始添加顺序。
   Future<void> mergeCloudPlaylist({
     required String id,
     required String name,
@@ -521,6 +547,7 @@ class PlaylistsNotifier extends SafeStateNotifier<List<MobilePlaylist>> {
     required Iterable<PlaylistSongSnapshot> songs,
     String? coverUrl,
     Iterable<PlaylistImportSource> sources = const [],
+    List<String>? customOrder,
   }) async {
     await _loaded;
     final incoming = songs.toList();
@@ -547,15 +574,17 @@ class PlaylistsNotifier extends SafeStateNotifier<List<MobilePlaylist>> {
       }
     }
     if (index < 0) {
+      final newPaths = incoming.map((song) => song.path).toSet().toList();
       state = [
         ...state,
         MobilePlaylist(
           id: id,
           name: name.trim().isEmpty ? '未命名歌单' : name.trim(),
-          songPaths: incoming.map((song) => song.path).toSet().toList(),
+          songPaths: newPaths,
           createdAt: createdAt,
           coverUrl: coverUrl?.trim().isEmpty == true ? null : coverUrl?.trim(),
           songSnapshots: {for (final song in incoming) song.path: song},
+          customOrder: _normalizeCustomOrder(customOrder, newPaths),
           importSources: sources.toList(),
         ),
       ];
@@ -577,18 +606,46 @@ class PlaylistsNotifier extends SafeStateNotifier<List<MobilePlaylist>> {
           mergedSources.add(source);
         }
       }
+      // 自定义顺序：本机拖拽过的顺序优先（本地手动排序不能被云端旧
+      // 顺序覆盖），本机从未排序时才采用云端顺序；两种情况都按合并后
+      // 的歌曲集合补齐，云端新补进来的歌追加到末尾而不是置顶。
       final next = current.copyWith(
         name: name.trim().isEmpty ? current.name : name.trim(),
         songPaths: paths,
         coverUrl: current.coverUrl ?? coverUrl,
         songSnapshots: snapshots,
         importSources: mergedSources,
+        customOrder: _normalizeCustomOrder(
+          current.customOrder ?? customOrder,
+          paths,
+        ),
       );
       final nextState = [...state];
       nextState[index] = next;
       state = nextState;
     }
     await _save();
+  }
+
+  /// 归一化自定义顺序：去重、剔除已不在歌单中的路径，[paths] 里未被
+  /// 记录的歌曲按 [paths] 顺序追加到末尾。空值返回 null，表示该歌单
+  /// 没有自定义排序（「自定义」排序回退为 songPaths 的原始顺序）。
+  List<String>? _normalizeCustomOrder(
+    List<String>? order,
+    List<String> paths,
+  ) {
+    if (order == null || order.isEmpty) return null;
+    final available = paths.toSet();
+    final seen = <String>{};
+    final result = <String>[];
+    for (final path in order) {
+      if (path.trim().isEmpty) continue;
+      if (available.contains(path) && seen.add(path)) result.add(path);
+    }
+    for (final path in paths) {
+      if (seen.add(path)) result.add(path);
+    }
+    return result;
   }
 
   Future<void> delete(String id) async {

@@ -153,6 +153,13 @@ bool _xyBackGestureDriving(Route<dynamic>? route) =>
 /// 与 [PageTransitionMode.slide] 的区别在于**位移直接取动画值、不加缓动
 /// 曲线**：缓冲曲线会让页面滞后于手指，跟手预览就失去了「贴手」的观感。
 /// 位移用 [FractionalTranslation]（按自身宽度折算），不触发子树重绘。
+///
+/// 层次感参照桌面端 CurrentMusicX 的 PlayerSheetTransition：
+/// - 页面在跟手过程中**略微缩小并收圆角**，像一张被推走的卡片，四周都能
+///   看到下一层页面（`playerSheetCornerScale`：原位直角、离开时满圆角，
+///   此处取同一取向，随退出程度从 0 收到 [_kMaxCorner]）；
+/// - 左缘压一层跟随进度加深的投影，让「页面浮在背景之上」这件事在跟手
+///   阶段就成立，页面与底下内容之间不再是一刀切的分界。
 class _XyBackGestureTransition extends StatelessWidget {
   const _XyBackGestureTransition({
     required this.animation,
@@ -162,10 +169,72 @@ class _XyBackGestureTransition extends StatelessWidget {
   final Animation<double> animation;
   final Widget child;
 
+  /// 圆角爬升窗口：退出程度到该值即达到 [_kMaxCorner]，之后保持满圆角。
+  /// 留这段缓冲是为了手指刚动几像素时页面还是全屏直角，不至于一碰就
+  /// 抽成一张小卡片。
+  static const double _kCornerWindow = 0.12;
+
+  /// 收尾圆角半径（dp）。
+  static const double _kMaxCorner = 20;
+
+  /// 退出到底时的缩放比例（1 → 该值），与位移叠加出「卡片被推走」的层次。
+  static const double _kExitScale = 0.94;
+
+  /// 左缘投影宽度（dp）。
+  static const double _kShadowWidth = 28;
+
   @override
   Widget build(BuildContext context) {
     final t = animation.value.clamp(0.0, 1.0);
-    return FractionalTranslation(translation: Offset(1 - t, 0), child: child);
+    // p：0 = 原位，1 = 完全退出。
+    final p = 1 - t;
+    // 圆角与缩放都随退出程度增长：手势一开，页面就从全屏状态脱开、四周
+    // 让出下一层页面的内容（这是「返回时有背景」的观感来源）。
+    final grow = (p / _kCornerWindow).clamp(0.0, 1.0);
+    final radius = _kMaxCorner * grow;
+    return FractionalTranslation(
+      translation: Offset(p, 0),
+      child: Transform.scale(
+        // 以左缘为锚点收缩，右缘随位移一起移出屏幕，视觉上是整页被推走，
+        // 而不是原地往里塌陷。
+        alignment: Alignment.centerLeft,
+        scale: 1 - (1 - _kExitScale) * p,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            ClipRRect(
+              // 只收左侧：右缘已随位移移出屏幕，收它没有视觉意义。
+              borderRadius: BorderRadius.horizontal(
+                left: Radius.circular(radius),
+              ),
+              clipBehavior: radius > .5 ? Clip.antiAlias : Clip.none,
+              child: child,
+            ),
+            if (p > 0)
+              IgnorePointer(
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: SizedBox(
+                    width: _kShadowWidth,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.centerLeft,
+                          end: Alignment.centerRight,
+                          colors: [
+                            Color.fromRGBO(0, 0, 0, .30 * p),
+                            const Color.fromRGBO(0, 0, 0, 0),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
   }
 }
 
@@ -587,15 +656,13 @@ class XyPlayerSheetRoute<T> extends PageRouteBuilder<T> {
     // （拖到 50% 松手收起：easeInCubic(0.5)=0.125，面板首帧骤缩 37.5%
     // 屏），即松手瞬间“卡一下”。将视觉位置反解回曲线坐标作为动画
     // 起点，raw 用线性驱动，松手瞬间视觉位置连续、速度不骤变。
-    // 手势中途取消时保持线性跟手坐标，避免切换到 close 曲线的首帧把面板
-    // 瞬间推到手指位置之外，再回落时产生闪动。
-    xyPlayerSheetGestureDriving = true;
-    controller.value = visual;
+    final start = xySheetCurveInverse(xyPlayerSheetCloseCurve, visual);
+    controller.value = start;
     _startCollapse(
       controller: controller,
       duration: Duration(
         milliseconds:
-            (xyPlayerSheetReverseTransitionDuration.inMilliseconds * visual)
+            (xyPlayerSheetReverseTransitionDuration.inMilliseconds * start)
                 .round(),
       ),
       curve: Curves.linear,

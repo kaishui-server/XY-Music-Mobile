@@ -352,6 +352,17 @@ class AccountCloudSync {
           }
         }
         if (isLegacyFavorites) continue;
+        // 云端保存的自定义顺序（新版快照为完整展示顺序；旧版快照没有
+        // 该字段，回退为空，由 songs 的排列顺序决定恢复出来的歌单顺序）。
+        List<String>? cloudCustomOrder;
+        final rawCustomOrder = value['customOrder'];
+        if (rawCustomOrder is List) {
+          final parsed = [
+            for (final item in rawCustomOrder)
+              if (item is String && item.trim().isNotEmpty) item,
+          ];
+          if (parsed.isNotEmpty) cloudCustomOrder = parsed;
+        }
         // 云端记录的导入来源（旧版云端快照没有该字段，解析为空即可）。
         final importedSources = <PlaylistImportSource>[];
         final rawSources = value['importSources'];
@@ -375,6 +386,7 @@ class AccountCloudSync {
               value['coverUrl']?.toString(),
           songs: songs,
           sources: importedSources,
+          customOrder: cloudCustomOrder,
         );
         downloadedPlaylists++;
         downloadedSongs += songs.length;
@@ -484,8 +496,12 @@ class AccountCloudSync {
   }
 
   static Map<String, dynamic> _playlistPayload(MobilePlaylist playlist) {
+    // 歌曲按歌单的最终展示顺序（自定义排序优先）上传，而不是 songPaths
+    // 的原始添加顺序：服务端是文件级 blob 原样存取，客户端恢复时直接
+    // 按 songs 顺序建歌单，用原始顺序会让新添加的歌回到列表顶部。
+    final orderedPaths = playlist.orderedSongPaths;
     final songs = [
-      for (final path in playlist.songPaths)
+      for (final path in orderedPaths)
         _songPayload(path, playlist.songSnapshots[path]),
     ];
     return {
@@ -495,6 +511,9 @@ class AccountCloudSync {
       'createdAt': playlist.createdAt.toIso8601String(),
       'cloudCoverUrl': playlist.effectiveCoverUrl,
       'isFavorite': false,
+      // 自定义顺序随歌单一并上云：换端恢复时直接沿用，无需再按歌曲
+      // 添加顺序重排（旧版客户端忽略该字段，仍按 songs 顺序展示）。
+      'customOrder': orderedPaths,
       // 导入来源随歌单一起上云：否则云端快照缺少 importSources，重装/
       // 重登后恢复的歌单会丢失「同步来源」按钮，只能重新导入。
       'importSources': [

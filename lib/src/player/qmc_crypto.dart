@@ -68,8 +68,13 @@ Uint8List _tcTeaDecrypt(Uint8List cipher, Uint8List key) {
     _readU32BE(key, 8),
     _readU32BE(key, 12),
   ];
-  assert(cipher.length % 8 == 0 && cipher.length >= 10,
-      'Invalid cipher length');
+  // assert 仅 debug 生效：上游音源返回的异常 ekey（如酷我加密档的非
+  // QMC 格式，base64 解出 517 字节这类奇数长度）在 release 下会一路
+  // 读越界抛 RangeError，观感是含糊的「代理转发异常」。这里显式校验，
+  // 让错误可读、可被调用方捕获降级。
+  if (cipher.length % 8 != 0 || cipher.length < 16) {
+    throw const FormatException('Invalid TEA cipher length');
+  }
   final plain = Uint8List(cipher.length);
   var iv1Hi = 0, iv1Lo = 0, iv2Hi = 0, iv2Lo = 0;
   var off = 0;
