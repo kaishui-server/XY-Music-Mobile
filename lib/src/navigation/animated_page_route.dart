@@ -616,6 +616,25 @@ class XyPlayerSheetRoute<T> extends PageRouteBuilder<T> {
     );
   }
 
+  /// 预测性返回提交（侧滑松手返回）：从手势当前进度续播收起动画。
+  ///
+  /// 基类 [TransitionRoute.handleCommitBackGesture] 在 `navigator.pop()`
+  /// 之后还会再判一次 controller 是否在动画：`didPop` 已经让它从当前值
+  /// 反向，基类随后又执行 `reverse(from: upperBound)`，把转场值强行拉
+  /// 回 1.0——这正是"松手后页面先弹回完整全屏、再重播一遍整段返回动画"
+  /// 的直接来源（形变面板每帧由 animation 值驱动，值回 1 即完整展开）。
+  /// 这里在基类处理完毕后把反向动画起点改回手势当前值：同一帧内完成，
+  /// 视觉位置连续，不重置到 1.0，也不新增 controller 或额外延迟帧。
+  @override
+  void handleCommitBackGesture() {
+    final controller = this.controller;
+    final from = controller?.value ?? 1.0;
+    super.handleCommitBackGesture();
+    if (controller != null && controller.isAnimating && from > 0 && from < 1) {
+      controller.reverse(from: from);
+    }
+  }
+
   /// 松手收回：面板缩回播放栏矩形，动画完成后移除路由（此时转场值
   /// 已为 0，路由离场无视觉跳变）。
   void collapseAndPop() {
