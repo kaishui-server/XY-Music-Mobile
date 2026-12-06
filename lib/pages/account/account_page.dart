@@ -740,8 +740,9 @@ class _AccountPageState extends ConsumerState<AccountPage>
 /// 动画本体复用设置页已实现的那套实现（见 settings_expand_transition.dart），
 /// 交互与动效与设置页完全一致。
 void _openExpandRoute(BuildContext rowContext, String route) {
-  SettingsExpandOriginRegistry.capture(rowContext);
-  GoRouter.of(rowContext).push(route);
+  // 与设置页 _openSettingsRoute 保持同一入口顺序和源行圆角。
+  SettingsExpandOriginRegistry.capture(rowContext, radius: 18);
+  rowContext.push(route);
 }
 
 /// 已登录资料视图。

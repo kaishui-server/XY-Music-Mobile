@@ -146,7 +146,9 @@ Widget xyPageTransition(
 /// 返回的 start/update 阶段由 [TransitionRoute.handleStartBackGesture]
 /// 打开，cancel/commit 时关闭，正是需要跟手的那段时间。
 bool _xyBackGestureDriving(Route<dynamic>? route) =>
-    route is PageRoute<dynamic> && route.popGestureInProgress;
+    route is PageRoute<dynamic> &&
+    (route.popGestureInProgress ||
+        identical(route, xyPredictiveBackSettlingRoute));
 
 /// 预测性返回跟手形态：本页随手指横向右移，露出下一层页面。
 ///
