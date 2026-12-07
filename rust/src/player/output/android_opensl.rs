@@ -942,14 +942,41 @@ pub(crate) fn run_opensl_exclusive_playback(
     let user_volume = Arc::new(AtomicU32::new(request.volume.to_bits()));
     let is_paused = Arc::new(AtomicBool::new(!request.is_playing));
 
-    // 5. 创建 OpenSL 会话（含采样率协商）
-    let mut session = match unsafe {
-        create_session(&lib, source_sample_rate, playback_channels as u32)
-    } {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = init_tx.send(Err(e));
-            return;
+    // 5. 创建 OpenSL 会话（含采样率协商）。荣耀等厂商实现会返回私有资源
+    //    码（典型 res=12：蓝牙输出切换/系统音频焦点的瞬态冲突），单次
+    //    失败不代表持续不可用——销毁残留后间隔重试，多数一次即恢复；
+    //    连续 3 次失败才判定真不可用并回退原生输出。
+    let mut session = {
+        let mut attempt = 0usize;
+        loop {
+            match unsafe { create_session(&lib, source_sample_rate, playback_channels as u32) } {
+                Ok(s) => break s,
+                Err(e) => {
+                    attempt += 1;
+                    if attempt >= 3 {
+                        // 并入 AAudio 降级诊断（若存在）：让日志同时呈现
+                        // 「为什么走 OpenSL」与「为什么 OpenSL 也失败」。
+                        let diag = super::android_aaudio::AAUDIO_LOAD_DIAG
+                            .lock()
+                            .ok()
+                            .and_then(|d| d.clone())
+                            .unwrap_or_default();
+                        let msg = if diag.is_empty() {
+                            e
+                        } else {
+                            format!("{diag}；{e}（已重试 {attempt} 次）")
+                        };
+                        let _ = init_tx.send(Err(msg));
+                        return;
+                    }
+                    if let Ok(mut le) = last_error.lock() {
+                        *le = Some(format!(
+                            "[RESOURCE] OpenSL 建流第 {attempt} 次失败，600ms 后重试: {e}"
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(600));
+                }
+            }
         }
     };
     let stream_sample_rate = session.sample_rate;

@@ -9498,11 +9498,23 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       );
       debugPrint('歌曲播放失败：$error');
       debugPrintStack(stackTrace: stackTrace);
-      await _handlePlaybackFailure(
-        error,
-        requestId: requestId,
-        queueIndex: state.queueIndex,
-      );
+      // 失败处理链（重试/换源/自动切下一首）自己也可能抛（如重试时重新
+      // 解析同一非法直链）。catch 块内抛出的异常不会被本层捕获，会一路
+      // 逃逸到 main zone——终端用户侧表现为每次重试都记一条崩溃记录
+      // （实测同一首歌连记 14 条）且自动换源策略全部失效。这里兜住，
+      // 让失败处理链的内部错误只留痕、不逃逸。
+      try {
+        await _handlePlaybackFailure(
+          error,
+          requestId: requestId,
+          queueIndex: state.queueIndex,
+        );
+      } catch (failureError, failureStack) {
+        playbackChainLog(
+          '[播放链路] 播放失败处理链自身出错（已拦截，不再重试）：$failureError',
+        );
+        debugPrintStack(stackTrace: failureStack);
+      }
     }
   }
 

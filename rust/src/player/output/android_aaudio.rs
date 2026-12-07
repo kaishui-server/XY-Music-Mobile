@@ -283,26 +283,47 @@ struct AAudioLib {
     stream_request_stop: FnStreamRequestStop,
     stream_close: FnStreamClose,
     stream_write: FnStreamWrite,
-    stream_get_available_frames: FnStreamGetAvailableFrames,
-    stream_get_xrun_count: FnStreamGetXRunCount,
+    // 查询/统计类符号在部分厂商 stub 库（如荣耀平板 5 的 28KB libaaudio）
+    // 中缺失，改为可选加载：缺失不影响建流播放，仅损失对应诊断能力。
+    stream_get_available_frames: Option<FnStreamGetAvailableFrames>,
+    stream_get_xrun_count: Option<FnStreamGetXRunCount>,
     stream_get_sample_rate: FnStreamGetSampleRate,
     stream_get_channel_count: FnStreamGetChannelCount,
     stream_get_format: FnStreamGetFormat,
-    stream_get_state: FnStreamGetState,
-    stream_get_buffer_size: FnStreamGetBufferSize,
-    stream_get_timestamp: FnStreamGetTimestamp,
+    stream_get_state: Option<FnStreamGetState>,
+    stream_get_buffer_size: Option<FnStreamGetBufferSize>,
+    stream_get_timestamp: Option<FnStreamGetTimestamp>,
     convert_result_to_text: FnConvertResultToText,
 }
 
 unsafe impl Send for AAudioLib {}
 
+/// AAudio 动态库加载失败的真因（dlopen / dlsym 诊断）。`last_error` 是
+/// 单槽变量：降级 OpenSL 后一旦 OpenSL 侧失败（如荣耀 res=12），降级
+/// 原因即被覆盖，日志只见 OpenSL 错误不见 AAudio 病因——诊断必须在此
+/// 独立留存，OpenSL 失败上报时并入文案。荣耀平板 5 等机型的
+/// libaaudio.so 是 stub 转发库，缺较新符号（dlsym 失败）属已知诱因。
+pub(crate) static AAUDIO_LOAD_DIAG: Mutex<Option<String>> = Mutex::new(None);
+
 impl AAudioLib {
-    /// 动态加载 libaaudio.so。失败返回 None（API < 26 或库损坏）。
+    /// 动态加载 libaaudio.so。失败返回 None（API < 26 或库损坏），并把
+    /// 真因写入 [AAUDIO_LOAD_DIAG] 供降级路径展示。
     fn load() -> Option<Self> {
         unsafe {
             let name = b"libaaudio.so\0".as_ptr();
             let handle = libc::dlopen(name as *const _, libc::RTLD_NOW);
             if handle.is_null() {
+                let err = libc::dlerror();
+                let detail = if err.is_null() {
+                    "dlopen 返回空".to_string()
+                } else {
+                    std::ffi::CStr::from_ptr(err)
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                if let Ok(mut d) = AAUDIO_LOAD_DIAG.lock() {
+                    *d = Some(format!("libaaudio 加载失败: {detail}"));
+                }
                 return None;
             }
 
@@ -312,9 +333,29 @@ impl AAudioLib {
                     let ptr = libc::dlsym(handle, sym_name as *const _);
                     if ptr.is_null() {
                         libc::dlclose(handle);
+                        if let Ok(mut d) = AAUDIO_LOAD_DIAG.lock() {
+                            *d = Some(format!(
+                                "libaaudio 缺少符号 {}（stub/裁剪库）",
+                                $name
+                            ));
+                        }
                         return None;
                     }
                     std::mem::transmute::<*mut std::os::raw::c_void, $type>(ptr)
+                }};
+            }
+
+            // 可选符号：缺失不中断加载（stub 库缺统计类符号时仍可建流
+            // 播放，仅损失水位/断流检测等能力，由写入错误返回兜底）。
+            macro_rules! sym_opt {
+                ($name:expr, $type:ty) => {{
+                    let sym_name = concat!($name, "\0").as_ptr();
+                    let ptr = libc::dlsym(handle, sym_name as *const _);
+                    if ptr.is_null() {
+                        None
+                    } else {
+                        Some(std::mem::transmute::<*mut std::os::raw::c_void, $type>(ptr))
+                    }
                 }};
             }
 
@@ -357,23 +398,23 @@ impl AAudioLib {
                 stream_request_stop: sym!("AAudioStream_requestStop", FnStreamRequestStop),
                 stream_close: sym!("AAudioStream_close", FnStreamClose),
                 stream_write: sym!("AAudioStream_write", FnStreamWrite),
-                stream_get_available_frames: sym!(
+                stream_get_available_frames: sym_opt!(
                     "AAudioStream_getAvailableFrames",
                     FnStreamGetAvailableFrames
                 ),
-                stream_get_xrun_count: sym!("AAudioStream_getXRunCount", FnStreamGetXRunCount),
+                stream_get_xrun_count: sym_opt!("AAudioStream_getXRunCount", FnStreamGetXRunCount),
                 stream_get_sample_rate: sym!("AAudioStream_getSampleRate", FnStreamGetSampleRate),
                 stream_get_channel_count: sym!(
                     "AAudioStream_getChannelCount",
                     FnStreamGetChannelCount
                 ),
                 stream_get_format: sym!("AAudioStream_getFormat", FnStreamGetFormat),
-                stream_get_state: sym!("AAudioStream_getState", FnStreamGetState),
-                stream_get_buffer_size: sym!(
+                stream_get_state: sym_opt!("AAudioStream_getState", FnStreamGetState),
+                stream_get_buffer_size: sym_opt!(
                     "AAudioStream_getBufferSizeInFrames",
                     FnStreamGetBufferSize
                 ),
-                stream_get_timestamp: sym!("AAudioStream_getTimestamp", FnStreamGetTimestamp),
+                stream_get_timestamp: sym_opt!("AAudioStream_getTimestamp", FnStreamGetTimestamp),
                 convert_result_to_text: sym!("AAudio_convertResultToText", FnConvertResultToText),
             };
             Some(lib)
@@ -1329,8 +1370,12 @@ fn run_exclusive_playback(
             continue;
         }
 
-        // 检查可写空间
-        let available = unsafe { (lib.stream_get_available_frames)(stream) };
+        // 检查可写空间；stub 库缺 getAvailableFrames 时跳过预检（视为
+        // 有空间），由 stream_write 的阻塞/错误返回兜底。
+        let available = match lib.stream_get_available_frames {
+            Some(f) => unsafe { f(stream) },
+            None => 1,
+        };
         if available <= 0 {
             // 负值是错误码：流可能已被系统断开，退出等待重建，
             // 避免对死流继续写入。
@@ -1452,7 +1497,12 @@ fn run_exclusive_playback(
 /// 查询流是否已被系统断开。仅读状态、不触碰流的其他接口，
 /// 对健康流无副作用；对已断开的流，调用方应立即停止一切操作。
 fn stream_disconnected(lib: &AAudioLib, stream: *mut AAudioStream) -> bool {
-    unsafe { (lib.stream_get_state)(stream) == AAUDIO_STREAM_STATE_DISCONNECTED }
+    // stub 库缺 getState 时无法查询断流状态：保守视为未断开，断流由
+    // stream_write 的负返回值兜底（写入错误会记 last_error 并退出重建）。
+    match lib.stream_get_state {
+        Some(f) => unsafe { f(stream) == AAUDIO_STREAM_STATE_DISCONNECTED },
+        None => false,
+    }
 }
 
 /// 记录断流原因到 last_error（供设备信息上报与问题排查）。

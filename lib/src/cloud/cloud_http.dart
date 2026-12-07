@@ -8,6 +8,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import '../core/app_http.dart';
+import '../core/loose_uri.dart';
 import '../logging/app_log_store.dart';
 import 'cloud_types.dart';
 
@@ -83,7 +84,9 @@ Future<CloudHttpResponse> cloudRequest(
   try {
     final resp = await appRequest(
       method,
-      Uri.parse(url),
+      // 宽松解析：网盘 dlink 的文件名段常带不规范裸 `%`，标准解析直接抛
+      // Illegal percent encoding，一条本可播放的直链就此判死。
+      tryParseLooseUri(url) ?? (throw CloudException('直链地址无效')),
       headers: h,
       body: bodyStr,
     ).timeout(timeout);
@@ -99,7 +102,7 @@ Future<CloudHttpResponse> cloudRequest(
     final respBody = await utf8.decodeStream(resp);
     // appRequest 手动跟随重定向，resp.redirects 记录每跳 Location（可能
     // 是相对地址），逐跳 resolve 得到最终落点。
-    var finalUri = Uri.parse(url);
+    var finalUri = tryParseLooseUri(url) ?? Uri();
     for (final r in resp.redirects) {
       finalUri = finalUri.resolve(r.location.toString());
     }
@@ -185,7 +188,8 @@ Future<String> resolveFinalUrl(String url, {Map<String, String>? headers}) async
   try {
     final resp = await appRequest(
       'GET',
-      Uri.parse(url),
+      tryParseLooseUri(url) ??
+          (throw const CloudException('直链地址无效')),
       // Range 限 1 字节：终点响应若直接是文件体（下发的已是最终地址），
       // 不带 Range 会把整个文件拖进内存再丢弃。
       headers: {...?headers, 'Range': 'bytes=0-1'},
@@ -199,7 +203,7 @@ Future<String> resolveFinalUrl(String url, {Map<String, String>? headers}) async
       );
       return url;
     }
-    var finalUri = Uri.parse(url);
+    var finalUri = tryParseLooseUri(url) ?? Uri();
     for (final r in redirects) {
       finalUri = finalUri.resolve(r.location.toString());
     }

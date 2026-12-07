@@ -17,6 +17,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
+import '../core/loose_uri.dart';
 import '../logging/app_log_store.dart';
 import 'playback_chain_log.dart';
 import 'qmc_crypto.dart';
@@ -498,8 +499,15 @@ class CloudPlaybackProxy {
   }) async {
     // 复用已解析的 CDN 直链：省掉 302 跳转与重复建连（详见 _ProxyTask
     // resolvedUrl 注释）。首次请求/缓存过期/上次失败时从原始 dlink 起跳。
-    var current =
-        (task.resolvedFresh ? Uri.parse(task.resolvedUrl!) : Uri.parse(task.url));
+    // 宽松解析：网盘 dlink（百度 PCS 等）文件名段常带不规范的裸 `%`，
+    // 标准 Uri.parse 会抛 Illegal percent encoding——异常从 HttpServer
+    // handler 逃逸到 main zone（每次播放器重连都记一次崩溃），且播放器
+    // 只看到连接被重置的 Source error。这里转义修复后解析，彻底修好
+    // 「非法编码直链播不了」。
+    var current = (task.resolvedFresh
+            ? tryParseLooseUri(task.resolvedUrl!)
+            : tryParseLooseUri(task.url)) ??
+        (throw FormatException('上游直链无法解析: ${task.resolvedUrl ?? task.url}'));
     if (task.resolvedFresh) {
       playbackChainLog(
         '[播放链路] 代理复用已解析CDN直链 host=${current.host} '

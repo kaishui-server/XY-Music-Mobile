@@ -9,6 +9,7 @@ import 'dart:convert';
 import 'dart:io' show HttpHeaders;
 
 import '../../core/app_http.dart' show sharedHttpClient, validateHop;
+import '../../core/loose_uri.dart';
 import '../cloud_http.dart';
 import '../cloud_provider.dart';
 import '../cloud_types.dart';
@@ -220,7 +221,10 @@ class Ecloud189Provider extends CloudProvider {
     var url = returnUrl;
     final client = sharedHttpClient;
     for (var hop = 0; hop < 8; hop++) {
-      final uri = Uri.parse(url);
+      // 宽松解析：天翼 302 链的 Location 回跳串常带不规范裸 `%`，
+      // 标准解析直接抛错打断整条会话交换。
+      final uri =
+          tryParseLooseUri(url) ?? (throw const CloudException('跳转地址无效'));
       await validateHop(uri, false);
       final req = await client.openUrl('GET', uri);
       req.headers.set(HttpHeaders.userAgentHeader, _ua);
