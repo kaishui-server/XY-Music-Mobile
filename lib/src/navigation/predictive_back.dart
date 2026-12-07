@@ -9,6 +9,11 @@ import 'package:flutter/widgets.dart';
 /// 关闭时路由层不再向系统注册手势监听，侧滑退回系统默认的「直接返回」。
 bool xyPredictiveBackEnabled = true;
 
+/// 预测性返回松手后的补间路由。系统会在 commit/cancel 回调刚触发时关闭
+/// `popGestureInProgress`，但路由动画仍在从当前手势进度继续运行。保留这个
+/// 引用可以让转场继续使用跟手位移，避免松手瞬间切回普通页面动画而重播。
+PageRoute<dynamic>? xyPredictiveBackSettlingRoute;
+
 /// 系统是否具备预测性返回能力。
 ///
 /// 只有 Android 14（API 34）起，系统才会把侧滑的跟手进度通过
@@ -137,6 +142,7 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
   void handleCancelBackGesture() {
     final route = _route;
     if (route == null || !route.popGestureInProgress) return;
+    _keepPredictiveTransitionDuringSettle(route);
     route.handleCancelBackGesture();
     // 回弹期间仍需看到下一层页面（本页正从半途滑回全屏），落定后再还原
     // 不透明性，避免常驻的双层绘制。
@@ -147,6 +153,7 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
   void handleCommitBackGesture() {
     final route = _route;
     if (route == null || !route.popGestureInProgress) return;
+    _keepPredictiveTransitionDuringSettle(route);
     route.handleCommitBackGesture();
     // 提交后路由随即出栈，overlay 条目随路由销毁一并移除，无需还原。
   }
@@ -200,6 +207,25 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
     anim.addStatusListener(listener);
   }
 
+  void _keepPredictiveTransitionDuringSettle(PageRoute<dynamic> route) {
+    xyPredictiveBackSettlingRoute = route;
+    final animation = route.animation;
+    if (animation == null) return;
+
+    void onStatus(AnimationStatus status) {
+      if (status != AnimationStatus.completed &&
+          status != AnimationStatus.dismissed) {
+        return;
+      }
+      animation.removeStatusListener(onStatus);
+      if (identical(xyPredictiveBackSettlingRoute, route)) {
+        xyPredictiveBackSettlingRoute = null;
+      }
+    }
+
+    animation.addStatusListener(onStatus);
+  }
+
   @override
   void initState() {
     super.initState();
@@ -208,6 +234,9 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
 
   @override
   void dispose() {
+    if (identical(xyPredictiveBackSettlingRoute, _route)) {
+      xyPredictiveBackSettlingRoute = null;
+    }
     WidgetsBinding.instance.removeObserver(this);
     // 兜底：手势被异常中断（路由重建、父级销毁）时还原不透明性，
     // 避免该路由此后一直以双层方式绘制。
