@@ -94,6 +94,19 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
   /// 各 overlay 条目在手势开始前的原始不透明性，用于精确还原。
   List<bool>? _originalOpaque;
 
+  /// 本次手势处于「吸收模式」：路由已在上一次返回的退出动画中
+  /// （pop 已提交、`popGestureInProgress` 因导航器级用户手势标记仍为
+  /// true）。此时只接管手势本身，不驱动、不 pop——否则 binding 的
+  /// 空 claimant 兜底会 `handlePopRoute()` 把下一层路由弹掉，表现为
+  /// 一次返回手势连退两页。
+  bool _absorbingGesture = false;
+
+  /// 本次手势是否已走过 commit：部分 ROM 在 commit 之后还会补发一次
+  /// cancel（同一手势的重复回调），若不拦截，框架的 cancel 处理
+  /// （`_handleDragEnd(animateForward: true)`）会把正处退出动画中的
+  /// 路由控制器 forward 回 1，路由永远到不了 dismissed（卡屏）。
+  bool _gestureCommitted = false;
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
@@ -117,7 +130,16 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
     // 按钮触发的返回（导航栏返回键、Android 13 及以下的侧滑）不参与跟手。
     if (backEvent.isButtonEvent || !_canTakeOver) return false;
     final route = _route!;
-    if (route.popGestureInProgress) return false;
+    if (route.popGestureInProgress) {
+      // 路由已在上一次返回的退出动画中：只接管吸收本次手势（让 binding
+      // 的 claimant 列表非空，阻断其 `handlePopRoute()` 兜底把下一层
+      // 路由弹掉），不驱动控制器、不再 pop，让退出动画自行播完。
+      _absorbingGesture = true;
+      _gestureCommitted = false;
+      return true;
+    }
+    _absorbingGesture = false;
+    _gestureCommitted = false;
     _filter
       ..reset()
       ..apply(backEvent.progress);
@@ -132,6 +154,8 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
 
   @override
   void handleUpdateBackGestureProgress(PredictiveBackEvent backEvent) {
+    // 吸收模式：不驱动正处退出动画中的路由控制器。
+    if (_absorbingGesture) return;
     final route = _route;
     if (route == null || !route.popGestureInProgress) return;
     final progress = _filter.apply(backEvent.progress);
@@ -140,6 +164,13 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
 
   @override
   void handleCancelBackGesture() {
+    // 吸收模式 / commit 已处理过（ROM 补发的重复回调）：吞掉，避免
+    // 框架把退出动画中的控制器 forward 回全屏。
+    if (_absorbingGesture) {
+      _absorbingGesture = false;
+      return;
+    }
+    if (_gestureCommitted) return;
     final route = _route;
     if (route == null || !route.popGestureInProgress) return;
     _keepPredictiveTransitionDuringSettle(route);
@@ -151,6 +182,13 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
 
   @override
   void handleCommitBackGesture() {
+    if (_absorbingGesture) {
+      _absorbingGesture = false;
+      _gestureCommitted = true;
+      return;
+    }
+    if (_gestureCommitted) return;
+    _gestureCommitted = true;
     final route = _route;
     if (route == null || !route.popGestureInProgress) return;
     _keepPredictiveTransitionDuringSettle(route);

@@ -627,12 +627,30 @@ class XyPlayerSheetRoute<T> extends PageRouteBuilder<T> {
   /// 视觉位置连续，不重置到 1.0，也不新增 controller 或额外延迟帧。
   @override
   void handleCommitBackGesture() {
+    // pop/收起已由其他路径发起（面板拖拽收起、上一次返回事件的重复
+    // 提交）：路由在退出动画期间仍是 isCurrent（`pop` 状态算 isPresent），
+    // 框架默认的 navigator.pop() 会第二次 pop 并落到下一层路由——表现为
+    // 一次返回手势连退两页。这里必须直接吞掉。
+    if (_popIssued || _dismissing) return;
     final controller = this.controller;
     final from = controller?.value ?? 1.0;
     super.handleCommitBackGesture();
     if (controller != null && controller.isAnimating && from > 0 && from < 1) {
       controller.reverse(from: from);
     }
+  }
+
+  @override
+  bool didPop(T? result) {
+    // 框架路径的 pop（预测返回提交、系统返回键、GoRouter popRoute）不
+    // 经过 _popSelf，不会置位 _popIssued。在这里统一置位防重入闸：退出
+    // 动画期间的残余面板拖拽收尾（collapseAndPop → _popSelf）、停滞兜底
+    // 定时器、帧级自愈一律变为 no-op——若放行，第二次 pop 会落到下一层
+    // 路由（一次返回手势连退两页的根因之二）。
+    _popIssued = true;
+    _dismissing = true;
+    _dragStallTimer?.cancel();
+    return super.didPop(result);
   }
 
   /// 松手收回：面板缩回播放栏矩形，动画完成后移除路由（此时转场值
@@ -677,13 +695,15 @@ class XyPlayerSheetRoute<T> extends PageRouteBuilder<T> {
     // （拖到 50% 松手收起：easeInCubic(0.5)=0.125，面板首帧骤缩 37.5%
     // 屏），即松手瞬间“卡一下”。将视觉位置反解回曲线坐标作为动画
     // 起点，raw 用线性驱动，松手瞬间视觉位置连续、速度不骤变。
-    final start = xySheetCurveInverse(xyPlayerSheetCloseCurve, visual);
-    controller.value = start;
+    // 手势中途取消时保持线性跟手坐标，避免切换到 close 曲线的首帧把面板
+    // 瞬间推到手指位置之外，再回落时产生闪动。
+    xyPlayerSheetGestureDriving = true;
+    controller.value = visual;
     _startCollapse(
       controller: controller,
       duration: Duration(
         milliseconds:
-            (xyPlayerSheetReverseTransitionDuration.inMilliseconds * start)
+            (xyPlayerSheetReverseTransitionDuration.inMilliseconds * visual)
                 .round(),
       ),
       curve: Curves.linear,
