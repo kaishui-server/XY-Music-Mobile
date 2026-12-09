@@ -692,9 +692,23 @@ impl BlockProducer for SymphoniaDecoder {
 // =========================================================================
 
 pub(crate) struct ExclusiveProgress {
+    /// 已写入流的样本数（交错计数，播放域）：写入前累加，含流缓冲里尚未
+    /// 被硬件播出的部分，只用于曲终判定与诊断。
     pub(crate) samples_played: AtomicU64,
+    /// 已真正出声的样本数（与 `samples_played` 同域）。
+    ///
+    /// `samples_played` 在写入前累加，位置若直接取它，会比真实听感超前一个
+    /// 流缓冲长度（共享流 8192 帧 ≈ 40~170ms，叠加 HAL 输出延迟），表现为
+    /// 「声音比歌词慢、进度条领先」——DSP 管线的 UI 位置/歌词全部以本值
+    /// 为基准，故必须单独维护出声口径。工作线程每次写入后按当前缓冲占用
+    /// （bufferSize - availableFrames）折算扣减。
+    pub(crate) audible_samples: AtomicU64,
     pub(crate) sample_rate: AtomicU32,
+    /// 流实际声道数（供 Flutter 展示/诊断）。
     pub(crate) channels: AtomicU32,
+    /// 管线输出的交错声道数：被系统重协商（下混/上混）时与 `channels`
+    /// 不同，位置换算必须用本字段，否则位置会按声道比例整体偏移。
+    pub(crate) playback_channels: AtomicU32,
     /// 源总时长（毫秒），供 Flutter 侧在 DSP 管线播放时更新进度条。
     pub(crate) duration_ms: AtomicU64,
 }
@@ -703,10 +717,19 @@ impl ExclusiveProgress {
     pub(crate) fn new() -> Self {
         Self {
             samples_played: AtomicU64::new(0),
+            audible_samples: AtomicU64::new(0),
             sample_rate: AtomicU32::new(0),
             channels: AtomicU32::new(0),
+            playback_channels: AtomicU32::new(1),
             duration_ms: AtomicU64::new(0),
         }
+    }
+
+    /// 重置到某个播放位置（起播/seek/采样率变化时用），写入口径与出声
+    /// 口径一起归位，避免旧曲残留的出声位置污染新流。
+    pub(crate) fn seek_to_samples(&self, samples: u64) {
+        self.samples_played.store(samples, Ordering::Relaxed);
+        self.audible_samples.store(samples, Ordering::Relaxed);
     }
 }
 
@@ -979,10 +1002,24 @@ pub fn get_exclusive_device_info() -> String {
 pub fn get_exclusive_position_secs() -> f64 {
     if let Ok(guard) = instance().lock() {
         if let Some(playback) = guard.as_ref() {
-            let samples = playback.progress.samples_played.load(Ordering::Relaxed);
+            let written = playback.progress.samples_played.load(Ordering::Relaxed);
+            let audible = playback.progress.audible_samples.load(Ordering::Relaxed);
             let rate = playback.progress.sample_rate.load(Ordering::Relaxed);
-            let channels = playback.progress.channels.load(Ordering::Relaxed).max(1);
+            // 位置换算用「管线输出声道数」而非流声道数：共享流声道被系统
+            // 重协商（2ch→1ch 等）时两者不同，用错会让位置整体偏移。
+            let channels = playback
+                .progress
+                .playback_channels
+                .load(Ordering::Relaxed)
+                .max(1);
             if rate > 0 {
+                // 出声口径优先：audible 尚未推进（刚建流/尚未写入）时回落
+                // 写入口径，避免起播瞬间位置恒为 0 造成 UI 卡在开头。
+                let samples = if audible > 0 {
+                    audible.min(written)
+                } else {
+                    written
+                };
                 return samples as f64 / (rate as f64 * channels as f64);
             }
         }
@@ -1228,13 +1265,17 @@ fn run_exclusive_playback(
     progress
         .channels
         .store(stream_channels as u32, Ordering::Relaxed);
+    progress
+        .playback_channels
+        .store(playback_channels as u32, Ordering::Relaxed);
     progress.duration_ms.store(
         total_duration.map(|d| d.as_millis() as u64).unwrap_or(0),
         Ordering::Relaxed,
     );
-    progress.samples_played.store(
-        (actual_start_secs * source_sample_rate as f64 * playback_channels as f64) as u64,
-        Ordering::Relaxed,
+    // 起播位置按「有效采样率 + 播放域声道数」标定，与后续写入累加口径一致
+    // （变速变调开启时有效采样率 ≠ 源采样率，用源率初始化会留下比例偏差）。
+    progress.seek_to_samples(
+        (actual_start_secs * effective_rate as f64 * playback_channels as f64) as u64,
     );
 
     let visualizer = global_visualizer();
@@ -1322,9 +1363,11 @@ fn run_exclusive_playback(
                 equalizer.reset();
                 sound_effect.reset();
                 anime_fx.reset();
-                progress.samples_played.store(
-                    (time_secs * source_sample_rate as f64 * playback_channels as f64) as u64,
-                    Ordering::Relaxed,
+                // seek 后写入口径与出声口径同时归位：缓冲里残留的旧内容
+                // 会被后续写入覆盖，不能把上一位置的 audible 带过来。
+                let seek_rate = progress.sample_rate.load(Ordering::Relaxed).max(1) as f64;
+                progress.seek_to_samples(
+                    (time_secs.max(0.0) * seek_rate * playback_channels as f64) as u64,
                 );
                 visualizer.reset();
                 is_paused.store(!is_playing, Ordering::Relaxed);
@@ -1362,6 +1405,26 @@ fn run_exclusive_playback(
             Some(ExclusiveCommand::SetSoundEffect(settings)) => {
                 anime_fx.set_params_json(settings.anime_params.as_deref());
                 sound_effect.set_settings(settings);
+                // 变速变调参数变化会改变有效采样率：样本计数必须按「时间」
+                // 同尺度重标定。旧实现只在起播时写一次 sample_rate，运行中
+                // 切换带变速的音效后位置换算仍用旧率，歌词/进度立即整体
+                // 漂移（听感即「声音与歌词对不齐」）。
+                let new_rate = sound_effect.effective_sample_rate().max(1);
+                let old_rate = progress.sample_rate.load(Ordering::Relaxed).max(1);
+                if new_rate != old_rate {
+                    let ch = playback_channels as f64;
+                    let scale = |samples: u64| -> u64 {
+                        let secs = samples as f64 / (old_rate as f64 * ch);
+                        (secs * new_rate as f64 * ch) as u64
+                    };
+                    let written = scale(progress.samples_played.load(Ordering::Relaxed));
+                    let audible = scale(progress.audible_samples.load(Ordering::Relaxed));
+                    progress.seek_to_samples(written);
+                    progress
+                        .audible_samples
+                        .store(audible, Ordering::Relaxed);
+                    progress.sample_rate.store(new_rate, Ordering::Relaxed);
+                }
             }
         }
 
@@ -1449,36 +1512,78 @@ fn run_exclusive_playback(
         // 样本数——饥饿期间的静音不是真实播放内容，计入会让管线进度
         // 超前于出声位置（对齐/歌词/曲终全部错位）。
         if !starvation_gap {
-            progress
+            let written = progress
                 .samples_played
-                .fetch_add(produced, Ordering::Relaxed);
+                .fetch_add(produced, Ordering::Relaxed)
+                + produced;
+            // 出声位置补偿：刚写入的帧还在流缓冲里排队，硬件尚未播出。
+            // 若把写入口径直接当播放位置，歌词/进度会稳定领先声音一个
+            // 缓冲长度（共享流 8192 帧 @192k ≈ 43ms，@48k 可达 170ms），
+            // 用户感知即「声音比歌词慢」。按 bufferSize - availableFrames
+            // 的当前占用折算回播放域样本并扣减。
+            let pending_frames = match (
+                lib.stream_get_buffer_size,
+                lib.stream_get_available_frames,
+            ) {
+                (Some(buf_size), Some(avail)) => {
+                    let cap = unsafe { buf_size(stream) };
+                    let free = unsafe { avail(stream) };
+                    if cap > 0 && free >= 0 {
+                        (cap - free).max(0) as f64
+                    } else {
+                        0.0
+                    }
+                }
+                _ => 0.0,
+            };
+            let pending_samples = pending_frames / stream_sample_rate as f64
+                * progress.sample_rate.load(Ordering::Relaxed).max(1) as f64
+                * playback_channels as f64;
+            let audible = (written as f64 - pending_samples).max(0.0) as u64;
+            progress
+                .audible_samples
+                .store(audible.min(written), Ordering::Relaxed);
         }
 
-        // 写入 AAudio
-        let frames_written = unsafe {
-            (lib.stream_write)(
-                stream,
-                byte_buf.as_ptr() as *const std::os::raw::c_void,
-                (effected.len() / stream_channels as usize) as i32,
-                timeout_ns,
-            )
-        };
+        // 写入 AAudio：循环直到整块写完。stream_write 在流缓冲剩余空间不足时
+        // 可能只接受部分帧，旧实现只写一次、剩余样本直接丢弃并 sleep 5ms，
+        // 于是一块内出现一处固定间隙（咔哒/断续）。块越长该缺陷越明显
+        // （192kHz 母带下一块 2304 帧 ≈ 12ms）。
+        let total_frames = (effected.len() / stream_channels as usize) as i64;
+        let frame_bytes = stream_channels as usize * bytes_per_sample;
+        let mut done_frames: i64 = 0;
+        let mut write_err: i64 = 0;
+        while done_frames < total_frames {
+            let frames_written = unsafe {
+                (lib.stream_write)(
+                    stream,
+                    byte_buf.as_ptr().add(done_frames as usize * frame_bytes)
+                        as *const std::os::raw::c_void,
+                    (total_frames - done_frames) as i32,
+                    timeout_ns,
+                )
+            };
+            if frames_written < 0 {
+                write_err = frames_written;
+                break;
+            }
+            if frames_written == 0 {
+                // 超时且一帧未写：稍等再试，避免空转
+                thread::sleep(Duration::from_millis(5));
+            }
+            done_frames += frames_written;
+        }
 
-        if frames_written < 0 {
+        if write_err < 0 {
             // 写入错误，可能是设备断开
             if let Ok(mut e) = last_error.lock() {
                 *e = Some(format!(
                     "stream_write错误({} 已播{}样本)",
-                    unsafe { lib.result_text(frames_written as i32) },
+                    unsafe { lib.result_text(write_err as i32) },
                     progress.samples_played.load(Ordering::Relaxed)
                 ));
             }
             break;
-        }
-
-        // 如果写入的帧数少于请求的帧数，等待一下
-        if frames_written < (effected.len() / stream_channels as usize) as i64 {
-            thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -1681,11 +1786,19 @@ unsafe fn try_open_stream(
         (lib.builder_set_sharing_mode)(builder, AAUDIO_SHARING_MODE_EXCLUSIVE);
         (lib.builder_set_performance_mode)(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
     }
-    // 缓冲容量（帧）：共享模式即在线流/普通设备输出的默认路径，容量翻倍到
-    // 8192 帧（48kHz 下约 170ms），给 Dart/网络侧抖动留出吸收空间；荣耀等
-    // 机型在系统调度抖动下 4096 帧（约 85ms）容易被 write 循环一次抽干，
-    // 表现为「画面不卡、音频偶发咔哒」。独占模式保持 4096 不动（低延迟优先）。
-    (lib.builder_set_buffer_capacity)(builder, if shared { 8192 } else { 4096 });
+    // 缓冲容量（帧）：共享模式是在线流/普通设备输出的默认路径，容量按「≥120ms」
+    // 反算（48kHz → 5760，取历史下限 8192 帧 ≈ 170ms；192kHz 母带 → 23040 帧
+    // ≈ 120ms）。固定 8192 帧的问题：48kHz 下约 170ms，192kHz 下只剩 42.7ms，
+    // write 循环一次调度抖动就欠载；荣耀等机型在 4096 帧（48kHz 约 85ms）下更是
+    // 容易被一次抽干，表现为「画面不卡、音频偶发咔哒/断续」。上限 32768 帧兜底。
+    // 独占模式保持 4096 不动（低延迟优先）。
+    let cap_frames: i32 = if shared {
+        let want = sample_rate.saturating_mul(120) / 1000;
+        want.clamp(8192, 32768) as i32
+    } else {
+        4096
+    };
+    (lib.builder_set_buffer_capacity)(builder, cap_frames);
 
     let mut stream: *mut AAudioStream = std::ptr::null_mut();
     let result = (lib.builder_open_stream)(builder, &mut stream);

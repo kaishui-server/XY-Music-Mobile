@@ -932,6 +932,8 @@ class _SearchPageState extends ConsumerState<SearchPage>
     return SongsListView(
       songs: state.songs,
       showFavoriteButton: true,
+      // 顶部 Tab 已显示当前搜索音源，行内不再重复显示音源标签。
+      showSourceTag: false,
       // 搜索结果列表不显示右下角浮动按钮组（定位/回顶/回底）。
       showFloatingButtons: false,
       padding: EdgeInsets.only(

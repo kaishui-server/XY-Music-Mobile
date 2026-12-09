@@ -2017,7 +2017,9 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     final clamped = v.clamp(0.0, 1.0);
     if (_dspPipelineActive) {
       try {
-        await setUsbExclusiveVolume(volume: clamped);
+        // 乘过渡增益并走管线串行通道：音量键/滑杆在淡化途中不会把
+        // 淡出/淡入曲线直接抹平，帧序也不会与过渡 ticker 乱序落地。
+        await _pipelineVolumeWriter.write(clamped * _transitionEngine.gain);
       } catch (_) {}
       return;
     }
@@ -2117,15 +2119,16 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
         _dspPipelineActive) {
       return;
     }
-    // 在线流给 ExoPlayer 拉出更长缓冲领先量（3s vs 本地 1.2s）：接管
-    // 下载从当前进度位置开始追实时，领先量越大静音切换窗口越短；
+    // 在线流给 ExoPlayer 拉出缓冲领先量后再让管线进场：接管下载从当前
+    // 进度位置开始追实时，领先量越大静音切换窗口越短。此前固定 3s
+    // （荣耀再 +2s）是「切歌后音效慢好几秒才起效」的主项之一——压到
+    // 1.5s（荣耀 +0.6s）：接管后的进度对齐轮询（见
+    // [_takeOverDspInBackground]）已经保证不回跳，提前进场只是把「无音效
+    // 时钟独奏」的窗口缩短；带宽争抢由对齐轮询吸收，不再依赖固定等待。
     // 本地文件建流即就绪无需等待。
-    // B7：荣耀机型在线流再多等 2s——该 ROM 下双轨下载互抢带宽更明显，
-    // 让时钟先把领先量拉稳再让管线进场，能把「接管瞬间开始断续」压掉。
-    final baseDelay = _dspStreamUrl != null ? 3000 : 1200;
-    final delay = _dspStreamUrl != null && _nativeIsHonor
-        ? baseDelay + 2000
-        : baseDelay;
+    final baseDelay = _dspStreamUrl != null ? 1500 : 800;
+    final delay =
+        _dspStreamUrl != null && _nativeIsHonor ? baseDelay + 600 : baseDelay;
     _dspDeferredTakeoverTimer?.cancel();
     _dspDeferredTakeoverTimer = Timer(Duration(milliseconds: delay), () {
       _dspDeferredTakeoverTimer = null;
@@ -2156,9 +2159,12 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       // 管线存活且属于当前曲：校正漂移。视频桥恢复等路径会把静音时钟
       // seek 回歌曲进度而管线仍停在旧位置，超出阈值时补一次 seek，
       // 后续 play()/pause() 事件照常同步播放态。
+      // 漂移校正阈值必须与接管对齐容差（0.3s）同口径：存活期 UI 位置已
+      // 由管线驱动，但「与原曲进度的偏差」仍会被这里放过——阈值 1.5s 时
+      // 一首歌最多可以整体偏后 1.5s 都不修，听感就是「声音比歌词慢」。
       try {
         final pipelinePos = await getUsbExclusivePositionSecs();
-        if ((pipelinePos - state.position).abs() > 1.5) {
+        if ((pipelinePos - state.position).abs() > 0.3) {
           await seekUsbExclusive(
             timeSecs: state.position,
             isPlaying: state.isPlaying,
@@ -2171,18 +2177,22 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       itemPath: itemPath,
       startAtSecs: state.position,
       isPlaying: true,
+      // 建流期间时钟继续出声：管线静音建流，进度对齐后交叉淡变接管
+      // （原实现建流即以真实音量从 startAtSecs 出声，且不 seek——
+      // 静音时钟后听感回跳到旧进度且音画永久错位）。
+      startMuted: true,
     );
     if (requestId != _playRequestId) return;
-    try {
-      // 静音时钟：真实音量转由 DSP 管线应用（setUsbExclusiveVolume）。
-      // 接管失败则保持原生输出，按「当前时钟音量」补写（含过渡增益与串行
-      // 通道，避免与淡化帧乱序落地）。
-      if (ok) {
-        await _clockVolumeWriter.write(0.0);
-      } else {
+    if (!ok) {
+      try {
+        // 接管失败：保持原生输出，按「当前时钟音量」补写（含过渡增益与
+        // 串行通道，避免与淡化帧乱序落地）。
         await _writeClockVolume();
-      }
-    } catch (_) {}
+      } catch (_) {}
+      return;
+    }
+    // 对齐 + 交叉淡变接管；对齐超时由 helper 内部放弃接管保持原生输出。
+    await _alignPipelineAndFadeIn(requestId, itemPath);
   }
 
   /// 后台启动 DSP 管线并在就绪后完成接管（不阻塞 play()）。
@@ -2208,21 +2218,104 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     }
     if (!ok) {
       // 接管失败：静音时钟已按真实音量出声，保持原生输出即可。
+      // 注意起播时 startMuted=true 已把时钟静音——此处不恢复音量就是
+      // 无声（vivo 无声问题的第二个漏洞），必须交还出声权。
       playbackChainLog('[DSP] 后台接管未成功，保持原生输出');
+      _dspOwnsAudible = false;
+      try {
+        await _writeClockVolume();
+      } catch (_) {}
       return;
     }
-    // 管线建流耗时期间时钟已推进，先把管线对齐到当前进度，再恢复音量
-    // 并静音时钟。
+    // 管线建流耗时期间时钟已推进：先对齐进度（见
+    // [_alignPipelineAndFadeIn]）再交叉淡变完成接管。
+    await _alignPipelineAndFadeIn(requestId, itemPath);
+  }
+
+  /// 接管收尾：轮询管线真实播放位置追上时钟进度（≤1.5s）后执行 B6
+  /// 交叉淡变（管线 0→目标音量、时钟 目标→0）完成接管。
+  ///
+  /// 【回跳修复】seekUsbExclusive 只是下发命令、立即返回：音频线程收到
+  /// 后还要重新拉流/冲刷缓冲，期间管线仍在 startAtSecs（接管发起时刻
+  /// 的旧进度）出声。原实现（后台接管路径）命令一发就淡变、时钟随即
+  /// 静音——听感进度直接拽回建流耗时的秒数；而 [_ensureDspPipeline]
+  /// 路径此前干脆不 seek，静音时钟后管线从旧位置出声，回跳 + 音画
+  /// 永久错位。追不上（慢源反复重拉）最多补发 3 次 seek，仍不齐则放弃
+  /// 本次接管保持原生输出——宁可本曲暂无音效，也不让进度回跳。
+  Future<void> _alignPipelineAndFadeIn(int requestId, String itemPath) async {
+    var aligned = false;
+    var seeks = 0;
+    var lastSeekAt = DateTime.now();
+    var waitedMs = 0;
+    // 立即追发第一条 seek（管线建流耗时期间时钟已走远）。
     try {
       await seekUsbExclusive(
         timeSecs: state.position,
         isPlaying: state.isPlaying,
       );
     } catch (_) {}
+    while (waitedMs < 8000 && requestId == _playRequestId) {
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      waitedMs += 200;
+      double pipelinePos;
+      try {
+        pipelinePos = await getUsbExclusivePositionSecs();
+      } catch (_) {
+        break; // 管线线程已退出：交给看门狗/失败冷却路径处理
+      }
+      // ≤0.3s 才算对齐：接管残差直接决定整曲「歌词领先/落后声音」的量级
+      // （残差会被时钟与音频的系统性偏差放大到所有直读者）。Rust 侧位置
+      // 已改为「出声口径」（扣掉流缓冲内待播帧），这里再收一档，容差从
+      // 早期 1.5s → 0.6s 继续收紧到 0.3s。
+      if ((pipelinePos - state.position).abs() <= 0.3) {
+        aligned = true;
+        break;
+      }
+      final sinceSeek = DateTime.now().difference(lastSeekAt).inMilliseconds;
+      if (seeks < 3 && sinceSeek >= 1200) {
+        try {
+          await seekUsbExclusive(
+            timeSecs: state.position,
+            isPlaying: state.isPlaying,
+          );
+          seeks++;
+          lastSeekAt = DateTime.now();
+        } catch (_) {}
+      }
+    }
+    if (requestId != _playRequestId || state.current?.path != itemPath) {
+      return;
+    }
+    if (!aligned) {
+      playbackChainLog(
+        '[DSP] 管线进度对齐超时（seeks=$seeks），放弃接管保持原生输出（避免回跳）',
+        level: AppLogLevel.info,
+      );
+      _dspOwnsAudible = false;
+      _posHook('对齐超时-放弃接管');
+      unawaited(_stopDspPipeline());
+      // B5 同口径：本曲不再重试接管，避免慢源上反复建流/seek 的抖动。
+      _dspSkipTakeoverRequestId = _playRequestId;
+      return;
+    }
     // B6：接管瞬间原本是「管线音量直接拉到目标值 + 时钟音量直接清零」，
     // 两路硬切会在听感上留下一下突变（荣耀/蓝牙链路上尤其明显）。改为
     // 120ms 互补交叉淡变：管线 0→目标、时钟 目标→0，总响度近似不变。
+    // 淡变吞异常永不失败，先翻转再淡变：避免任何 await 间隙被诊断误判
+    // 为「建流中」而跳过歌曲过渡。
+    _dspOwnsAudible = true;
+    unawaited(_setClockCaptureExcluded(true));
     await _crossFadeTakeoverVolume();
+    _posHook('接管翻转为出声');
+    // 接管瞬间立刻把 UI 位置对齐到管线位置：泵每 250ms 一拍，若等下一拍
+    // 再同步，接管残差（≤0.3s）会在这段时间里表现为「歌词先走、声音后到」。
+    try {
+      final pipelinePos = await getUsbExclusivePositionSecs();
+      if (_dspPipelineActive && (pipelinePos - state.position).abs() > 0.05) {
+        _posHook('接管-UI对齐管线', pipelinePos: pipelinePos);
+        state = state.copyWith(position: pipelinePos);
+      }
+    } catch (_) {}
   }
 
   /// B6：接管音量交叉淡变（6 步 × 20ms）。任一路下发失败立即落到终态，
@@ -2285,6 +2378,21 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       playbackChainLog('[DSP] 无可直读播放源（$itemPath），不接管，走原生输出');
       return false;
     }
+    // 【无声修复·关键】重建/换曲接管链启动前先交还出声权：上一首交叉淡
+    // 变遗留的 _dspOwnsAudible=true（时钟静音态）若不清除，startOnce 内部
+    // 会先停掉旧管线——此刻时钟静音、新管线还在建流，慢网上十几秒双路
+    // 全无声（vivo「播两秒就没声」根因：12:03:40 接管 → 12:04:05 建流
+    // 成功，中间 25s 无声）。交还后时钟以用户音量继续出当前曲的原生
+    // 输出，管线静音建流，对齐完成后交叉淡变接管——任何时刻至少一路
+    // 在响。注意必须放在所有 return false 守卫之后：冷却/跳过路径下旧
+    // 管线仍在出声，不能误清。
+    if (_dspOwnsAudible) {
+      _dspOwnsAudible = false;
+      _posHook('重建管线-交还出声权');
+      try {
+        await _writeClockVolume();
+      } catch (_) {}
+    }
     try {
       final fx = _ref.read(effectsProvider).valueOrNull ?? const EffectsSettings();
       // 【N3】流缓存落盘竞态：Rust 侧建流后才开始写流缓存，管线启动抢先
@@ -2333,6 +2441,8 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       _dspPipelinePath = itemPath;
       _dspPipelinePlaying = isPlaying;
       dspPipelineOwnsEffects = true;
+      _dspOwnsAudible = false; // 对齐+淡变完成后才真正成为出声源
+      _posHook('管线激活-待对齐');
       _startDspWatchdog();
       // B1：接管成功后开始轮询缓冲饥饿（Rust BufferedMonitor 早已暴露，
       // 此前 Dart 侧零调用，饥饿灌静音块在链路日志里完全不可见）。
@@ -2406,9 +2516,19 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     _dspPipelinePath = null;
     _dspPipelinePlaying = false;
     dspPipelineOwnsEffects = false;
+    _dspOwnsAudible = false;
+    _posHook('停止管线');
+    unawaited(_setClockCaptureExcluded(false));
     _stopDspWatchdog();
     // B1：管线已停，饥饿轮询随之停止。
     _stopBufferedStarvationMonitor();
+    try {
+      // 放弃接管/回收时必须把出声权交还时钟：管线停止后若时钟仍被静音，
+      // 用户听到的是无声（对齐超时→停管线的路径此前漏了这一步，是 vivo
+      // 「开音效直接无声」的直接原因之一）。_dspOwnsAudible 已为 false，
+      // _writeClockVolume 此刻必然写时钟而非管线。
+      await _writeClockVolume();
+    } catch (_) {}
     try {
       await stopUsbExclusivePlayback();
     } catch (_) {}
@@ -2572,6 +2692,8 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     _starvationStartedAt = null;
     _starvationStreak = 0;
     _starvationIntervening = false;
+    _starvationClockAudible = false;
+    _pullGatePipelinePos = -1;
   }
 
   /// B1：读取引擎侧缓冲饥饿标志（null = 不可用/解析失败）。
@@ -2593,6 +2715,11 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     final starved = await _readBufferedStarved();
     if (starved == null) return;
     if (!starved) {
+      // 饥饿时钟接管期间缓冲已回填：恢复管线并收回出声权。
+      if (_starvationClockAudible && state.isPlaying) {
+        unawaited(_resumePipelineAfterStarvationClockHandoff());
+        return;
+      }
       final starvedMs = _starvationStarvedMs;
       if (_starvationStreak >= _starvationThreshold) {
         playbackChainLog('[DSP] 缓冲饥饿恢复（本次持续约 ${starvedMs}ms）');
@@ -2618,19 +2745,31 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     await _pausePipelineForStarvation();
   }
 
-  /// B1：饥饿软降级——暂停管线让生产者回填，再定位回静音时钟位置恢复。
+  /// B1：饥饿软降级——暂停管线让生产者回填，出声权临时交还时钟。
   ///
-  /// 只在「持续饥饿 ≥1s」时触发，且每 30s 最多一次：宁可短暂停顿，也不要
-  /// 连片静音块（后者听感上就是卡顿/断续）。恢复前必须 seek 回时钟位置，
-  /// 否则暂停期间时钟照常走会造成渐次错位。
+  /// 只在「持续饥饿 ≥1s」时触发，且每 30s 最多一次。时钟本身有自己的
+  /// 缓冲且一直在走，暂停管线的整段时间里由它继续出声（暂无音效），
+  /// 绝不静音等待——旧实现在管线上游争抢（双轨同源）时就是「饥饿暂停
+  /// + 时钟静音」= 无声，vivo 上表现为开音效后直接没声音。恢复前必须
+  /// seek 回时钟位置重新对齐，否则暂停期间时钟照常走会造成渐次错位。
   Future<void> _pausePipelineForStarvation() async {
     if (_starvationIntervening || !_dspPipelineActive) return;
     _starvationIntervening = true;
     final path = _dspPipelinePath;
     final starvedForMs = _starvationStarvedMs;
     try {
-      playbackChainLog('[DSP] 饥饿持续约 ${starvedForMs}ms，暂停管线等待回填');
+      playbackChainLog(
+        '[DSP] 饥饿持续约 ${starvedForMs}ms，暂停管线，时钟临时接管出声',
+      );
       await pauseUsbExclusivePlayback();
+      _dspOwnsAudible = false;
+      _starvationClockAudible = true;
+      try {
+        await _pipelineVolumeWriter.write(0);
+      } catch (_) {}
+      try {
+        await _writeClockVolume();
+      } catch (_) {}
       var waitedMs = 0;
       var recovered = false;
       while (waitedMs < 3000) {
@@ -2650,22 +2789,43 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
         return;
       }
       if (recovered) {
+        playbackChainLog('[DSP] 缓冲回填完成（停顿 ${waitedMs}ms），重新对齐管线');
         try {
-          await seekUsbExclusive(
-            timeSecs: state.position,
-            isPlaying: true,
-          );
+          await resumeUsbExclusivePlayback();
         } catch (_) {}
-        await resumeUsbExclusivePlayback();
-        playbackChainLog('[DSP] 缓冲回填完成，管线恢复（停顿 ${waitedMs}ms）');
+        // 复用接管收尾：seek 到时钟当前位置、对齐后交叉淡变收回出声权；
+        // 对齐失败会放弃接管并恢复时钟音量，同样不会静音。
+        await _alignPipelineAndFadeIn(_playRequestId, path!);
       } else {
-        // 3s 仍未回填：恢复出声交给流缓存/看门狗继续，不再无限期静音。
-        await resumeUsbExclusivePlayback();
-        playbackChainLog('[DSP] 回填超时（${waitedMs}ms），恢复管线交由看门狗兜底');
+        // 3s 仍未回填：管线保持暂停，时钟继续出声；缓冲回填后由
+        // [_pollBufferedStarvation] 的恢复分支重新接管出声。
+        playbackChainLog('[DSP] 回填超时（${waitedMs}ms），保持时钟出声等待回填');
       }
     } catch (error) {
       playbackChainLog('[DSP] 饥饿软降级失败: $error');
     } finally {
+      _starvationStreak = 0;
+      _starvationIntervening = false;
+    }
+  }
+
+  /// 饥饿时钟接管期间的恢复：缓冲已回填，恢复管线、重新对齐并收回出声权。
+  Future<void> _resumePipelineAfterStarvationClockHandoff() async {
+    if (_starvationIntervening || !_dspPipelineActive) return;
+    _starvationIntervening = true;
+    final path = _dspPipelinePath;
+    try {
+      playbackChainLog('[DSP] 缓冲已回填，管线恢复并重新接管出声');
+      try {
+        await resumeUsbExclusivePlayback();
+      } catch (_) {}
+      if (path != null) {
+        await _alignPipelineAndFadeIn(_playRequestId, path);
+      }
+    } catch (error) {
+      playbackChainLog('[DSP] 饥饿恢复失败: $error');
+    } finally {
+      _starvationClockAudible = false;
       _starvationStreak = 0;
       _starvationIntervening = false;
     }
@@ -3229,9 +3389,24 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     }
   }
 
-  /// DSP 管线激活时的静音时钟音量（0）；普通输出用用户音量。
+  /// DSP 管线出声期的静音时钟音量（0）；普通输出用用户音量。
+  ///
+  /// 【关键】判据必须是「管线已经成为出声源」而不是「管线已激活」：
+  /// 建流成功（静音建流 volume=0）到对齐+交叉淡变接管完成之间有一段
+  /// 最长 8s 的窗口，这期间真正出声的仍是时钟。旧实现一看到 _dspPipelineActive
+  /// 就把时钟音量算成 0，任何一次音量下发（过渡淡出、暂停恢复、音量键、
+  /// 对账）都会把唯一在出声的时钟写成 0，而管线此时音量也是 0——
+  /// 听感就是切歌/开音效时突然没声音，随后淡变才恢复。
   double _effectiveClockVolume() =>
-      _dspPipelineActive ? 0.0 : _ref.read(volumeProvider);
+      (_dspPipelineActive && _dspOwnsAudible)
+          ? 0.0
+          : _ref.read(volumeProvider);
+
+  /// 主播放器（静音时钟）此刻是否真的不出声 —— 过渡据此判断「有无可淡
+  /// 对象」。与 [_effectiveClockVolume] 严格同口径：只有管线已接管出声
+  /// 或视频桥接接管伴音时，时钟才是静音。
+  bool get _clockMuted =>
+      _videoMediaBridgeActive || (_dspPipelineActive && _dspOwnsAudible);
 
   // ───────────────────── 歌曲过渡（曲尾淡出 + 起播淡入） ─────────────────────
   //
@@ -3274,6 +3449,13 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
   /// 详见 [ClockVolumeWriter]。
   late final ClockVolumeWriter _clockVolumeWriter = ClockVolumeWriter(
     (target) => _player.setVolume(target),
+  );
+
+  /// DSP 管线出声期的过渡增益下发通道（串行 + 跳帧，与时钟同语义）：
+  /// 增益帧写到听感通道（管线音量）而不是静音时钟，且与接管交叉淡变、
+  /// 用户音量写入互不乱序（淡出末帧不得反超复位帧）。
+  late final ClockVolumeWriter _pipelineVolumeWriter = ClockVolumeWriter(
+    (target) => setUsbExclusiveVolume(volume: target),
   );
 
   /// 诊断去重键（path|原因）：同一首歌的同一种跳过原因只记一条日志。
@@ -3443,9 +3625,12 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       skipTailSeconds: settings.skipTailSeconds,
       hasNext:
           state.queue.length >= 2 && normalizePlayMode(state.playMode) != 1,
-      // DSP 音效接管或视频桥接期间主播放器是静音时钟，淡它既听不出效果
-      // 也会留下压低却无人接管的增益。
-      mutedClock: _dspPipelineActive || _videoMediaBridgeActive,
+      // 只有时钟真的不出声（管线已接管出声 / 视频桥接接管伴音）才判定
+      // 无可淡对象。原实现把「管线已激活但尚未接管完成」也算成静音，
+      // 于是开启音效后每次切歌都落在建流窗口里，过渡被整体跳过——
+      // 表现就是「音效开着时过渡失效」。接管完成后淡出走管线音量
+      // （见 [_writeClockVolume]），窗口内走时钟音量，两段都真实可听。
+      mutedClock: _clockMuted,
       // 辅路正在出声：主路这段淡出必须和辅路的淡入走同一条等功率曲线，
       // 否则两路各算各的进度，重叠窗口里能量和既不守恒也不连贯。
       crossfadeWithAux: _auxCrossfading,
@@ -3473,12 +3658,17 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
   }
 
   /// 过渡未触发的诊断：只在「已开启且当前没有过渡」时记录，关闭时零开销。
+  ///
+  /// 判据与状态机同源（[SongTransitionInput.mutedClock]）：只在时钟真的
+  /// 不出声时才报「无可淡对象」。旧实现额外用「管线已激活但未接管」兜底，
+  /// 会在音效开启期间无条件打印该诊断并把原因归到 DSP 上，掩盖真正的
+  /// 跳过原因（无下一曲、时长达不到等），也让人误以为过渡必须关音效。
   void _diagnoseSongTransitionSkip(SongTransitionInput input) {
-    if (_dspPipelineActive) {
+    if (input.mutedClock) {
       _transitionDiagOnce(
         input.path,
-        'DSP 音效',
-        '音效/DSP 管线正在出声，主播放器为静音时钟，无法淡出（关闭音效后生效）',
+        '时钟静音',
+        '主播放器已静音（管线/视频桥接接管出声），本轮无可淡对象',
       );
       return;
     }
@@ -3537,9 +3727,15 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     unawaited(_writeClockVolume());
   }
 
-  /// 走 [ClockVolumeWriter] 下发一次时钟音量：串行执行、旧帧自动作废，
-  /// 因此「复位写的满音量」不会再被淡出末帧的 0.0 反超。
-  Future<void> _writeClockVolume() => _clockVolumeWriter.write(_clockVolume());
+  /// 走串行通道下发一次音量：DSP 管线出声期写入管线音量（听感通道，
+  /// 时钟保持静音），否则写主播放器。串行执行、旧帧自动作废，因此
+  /// 「复位写的满音量」不会再被淡出末帧的 0.0 反超。
+  Future<void> _writeClockVolume() {
+    if (_dspOwnsAudible && _dspPipelineActive) {
+      return _pipelineVolumeWriter.write(_clockVolume());
+    }
+    return _clockVolumeWriter.write(_clockVolume());
+  }
 
   /// 增益已是满值时，若引擎音量与之不符就补写一次（落地对账）。
   void _reconcileClockVolume() {
@@ -4506,6 +4702,11 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
   // 模式：通知栏/蓝牙/车机的播放暂停经 playerStateStream 自动同步管线，
   // 曲终由 just_audio 的 completed 事件照常驱动切歌）。
   bool _dspPipelineActive = false;
+  // 管线已交叉淡变接管、成为实际出声源：此时 UI 进度（逐字歌词/进度条）
+  // 改由管线音频位置驱动（见 [_syncPositionFromDspPipeline]），just_audio
+  // 只是静音时钟——接管对齐存在残差（≤1.5s），若继续按时钟驱动歌词，
+  // 歌词会领先声音最多 1.5s（用户反馈"声音好像慢一点"）。视频桥同款。
+  bool _dspOwnsAudible = false;
   // 管线当前出声的歌曲路径（切歌/换源重启判定用）。
   String? _dspPipelinePath;
   // 管线启动失败冷却（60s）：坏源反复重建会拖慢切歌。
@@ -4730,12 +4931,149 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
             VideoPlaybackSession.isFor(state.current?.path)) {
           return;
         }
+        // DSP 管线出声期：音频位置才是听感基准（歌词/进度条跟声音对齐），
+        // 时钟推算值不再参与校正。
+        if (_dspOwnsAudible && _dspPipelineActive) {
+          _posHook('泵-DSP分支转管线同步');
+          unawaited(_syncPositionFromDspPipeline());
+          return;
+        }
         final enginePos = _player.position.inMilliseconds / 1000.0;
         if (enginePos > state.position + 0.35) {
+          _posHook('泵-时钟分支写UI', writePos: enginePos);
           state = state.copyWith(position: enginePos);
         }
       },
     );
+  }
+
+  /// DSP 管线出声期：从管线读取真实音频位置驱动 UI 进度。
+  ///
+  /// 250ms 采样与兜底泵同频；管线缓冲停滞时位置冻结，歌词/进度条随之
+  /// 停住——这与听感一致（音频确实卡住了），比时钟空跑领先歌词更正确。
+  ///
+  /// 时钟回拉（animemusic 单时钟思想在本架构内的落地）：just_audio 是
+  /// 静音时钟，若任其自由走，接管残差 + 管线缓冲停滞会让时钟系统性领先
+  /// 音频——曲终判定提前掐音频尾、媒体会话进度领先、统计时长虚增。偏差
+  /// >0.35s 时把时钟直接 seek 回音频位置（直呼 _player.seek 不经过公开
+  /// seek 包装，不会反噬管线触发重拉），限频 2s/次防 seek 风暴。
+  ///
+  /// 阈值从 0.6s 收紧到 0.35s：与接管对齐容差（0.3s）同量级。0.6s 时
+  /// 残差 0.35~0.6s 的曲目永远不会被校正，而这个量级的偏差在中文歌词
+  /// 上正好是「整句差半个字」的显著不同步。
+  DateTime? _lastClockAlignAt;
+  // 管线输出延迟（AAudio 缓冲 + BT 链路）：管线 position 是「已提交到
+  // AAudio」的口径，真实出声 = position + 输出延迟。歌词/进度/时钟回拉
+  // 都用「出声时间」口径，否则音效听感恒落后歌词几百毫秒。
+  double? _dspOutputLatencySecs;
+  DateTime? _lastLatencyQueryAt;
+  static const MethodChannel _audioLatencyChannel =
+      MethodChannel('com.xymusic.mobile/audio_latency');
+
+  /// 饥饿软降级期间出声权在时钟：管线暂停、时钟出声（见
+  /// [_pausePipelineForStarvation]），歌词/进度回落时钟分支。
+  bool _starvationClockAudible = false;
+
+  /// 时钟回拉闸门：上一拍管线位置。饥饿/停滞期间管线位置冻结，时钟
+  /// 领先是预期状态——此时回拉会让静音时钟反复 seek 回旧区间重拉上游，
+  /// 加剧共享代理通道的带宽争抢（vivo 无声循环的推手之一）。只在管线
+  /// 真正推进时才允许回拉。
+  double _pullGatePipelinePos = -1;
+
+  /// 查询当前输出设备的延迟估算（原生桥，含 BT 附加）。失败保持旧值。
+  Future<void> _refreshDspOutputLatency() async {
+    final now = DateTime.now();
+    final last = _lastLatencyQueryAt;
+    if (last != null && now.difference(last).inMilliseconds < 1000) return;
+    _lastLatencyQueryAt = now;
+    try {
+      final ms = await _audioLatencyChannel.invokeMethod<int>(
+        'getOutputLatencyMs',
+      );
+      if (ms != null && ms >= 0) {
+        _dspOutputLatencySecs = ms / 1000.0;
+      }
+    } catch (_) {
+      // 桥未就绪/非 Android：保持旧值或无补偿。
+    }
+  }
+
+  /// DSP 出声期把静音时钟的 Android 音频用法切到 assistanceSonification：
+  /// 屏幕录制（MediaProjection AudioPlaybackCapture）默认只捕获 MEDIA/
+  /// GAME/UNKNOWN 用法的轨，轨增益（音量 0）在捕获链路里不生效，原声轨
+  /// 会以满音量进录屏并与音效轨错位。切到不可捕获用法后录屏只留音效一路。
+  /// 释放接管时恢复 media（本函数吞异常，属性切换重建的是 0 音量轨，无感）。
+  Future<void> _setClockCaptureExcluded(bool excluded) async {
+    try {
+      await _player.setAndroidAudioAttributes(AndroidAudioAttributes(
+        contentType: AndroidAudioContentType.music,
+        flags: AndroidAudioFlags.none,
+        usage: excluded
+            ? AndroidAudioUsage.assistanceSonification
+            : AndroidAudioUsage.media,
+      ));
+    } catch (_) {
+      // 属性切换失败不影响播放：时钟轨仍为 0 音量，只是录屏仍会带上原声。
+    }
+  }
+
+  // ==== [临时位置验证钩子] 定位「DSP 接管后主播放器位置漂移」根因，验证完
+  // 成后可整段删除：仅输出日志，不参与任何播放/同步/校正判定。 ====
+  double _lastPipelinePosSecs = -1;
+
+  void _posHook(String tag, {double? pipelinePos, double? writePos}) {
+    final p = pipelinePos ?? _lastPipelinePosSecs;
+    debugPrint(
+      '[位置钩子] $tag owns=$_dspOwnsAudible active=$_dspPipelineActive '
+      'isPlaying=${state.isPlaying} '
+      'clockPos=${(_player.position.inMilliseconds / 1000.0).toStringAsFixed(3)} '
+      'pipelinePos=${p < 0 ? 'NA' : p.toStringAsFixed(3)} '
+      'statePos=${state.position.toStringAsFixed(3)} '
+      'writePos=${writePos == null ? 'NA' : writePos.toStringAsFixed(3)}',
+    );
+  }
+  // ==== [临时位置验证钩子] 结束 ====
+
+  Future<void> _syncPositionFromDspPipeline() async {
+    try {
+      final pipelinePos = await getUsbExclusivePositionSecs();
+      _lastPipelinePosSecs = pipelinePos;
+      if (!_dspOwnsAudible || !_dspPipelineActive || !state.isPlaying) {
+        _posHook('管线同步-被门禁拦截', pipelinePos: pipelinePos);
+        return;
+      }
+      await _refreshDspOutputLatency();
+      final latency = _dspOutputLatencySecs ?? 0.0;
+      // 出声时间（耳中/歌词应卡的时间点）= 管线提交位置 − 输出延迟。
+      // 不补偿的话音效听感恒落后歌词几百毫秒（录屏里原声轨与音效轨的
+      // 错位量就是它）。
+      final audiblePos = (pipelinePos - latency).clamp(0.0, double.infinity);
+      if ((audiblePos - state.position).abs() > 0.1) {
+        _posHook('管线同步-写UI', pipelinePos: audiblePos);
+        state = state.copyWith(position: audiblePos);
+      }
+      final now = DateTime.now();
+      final last = _lastClockAlignAt;
+      final throttled = last != null &&
+          now.difference(last).inMilliseconds < 2000;
+      // 回拉闸门：饥饿/停滞（管线位置未推进）时不回拉，避免静音时钟
+      // 反复 seek 回旧区间重拉上游加剧带宽争抢；时钟接管出声期间同理。
+      final advanced = _pullGatePipelinePos < 0 ||
+          pipelinePos > _pullGatePipelinePos + 0.01;
+      _pullGatePipelinePos = pipelinePos;
+      final clockPos = _player.position.inMilliseconds / 1000.0;
+      if (!throttled &&
+          advanced &&
+          !_starvationClockAudible &&
+          (clockPos - audiblePos).abs() > 0.35) {
+        _lastClockAlignAt = now;
+        await _player.seek(Duration(
+          milliseconds: (audiblePos * 1000).round(),
+        ));
+      }
+    } catch (_) {
+      // 管线线程已退出：交由看门狗重建/回收，泵下一拍自然回落时钟分支。
+    }
   }
 
   /// 播放页可见性变化：采样档在粗档（600ms）与细档（200ms）之间切换，
@@ -4807,6 +5145,13 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
               VideoPlaybackSession.isFor(state.current?.path)) {
             return;
           }
+          // DSP 管线出声期同理：just_audio 是静音时钟，其位置含接管对齐
+          // 残差（≤1.5s），反向更新会让逐字歌词领先声音；进度改由兜底泵
+          // 从管线音频位置驱动（见 [_syncPositionFromDspPipeline]）。
+          if (_dspOwnsAudible && _dspPipelineActive) {
+            _posHook('position流-DSP分支丢弃');
+            return;
+          }
           final positionMs = p.inMilliseconds;
           // 引擎推算失效诊断（见 _lastTickPosMs 注释）：播放态下事件
           // 增量异常大（非 seek/循环/回跳）时提示原生只按事件频率上报。
@@ -4876,6 +5221,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
             // 0ms 是有效的新基准；仅「暂停态零位上报」（引擎仍 ready）不
             // 采纳该 0ms，保持界面进度，等下一次可信上报再校正。
             if (engineIdleLike) {
+              _posHook('position流-写UI(1)', writePos: positionMs / 1000.0);
               state = state.copyWith(position: positionMs / 1000.0);
             }
             return;
@@ -4927,6 +5273,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
             _staleStreakPrevMs = -1;
             _staleStreakCount = 0;
           }
+          _posHook('position流-写UI(2)', writePos: positionMs / 1000.0);
           state = state.copyWith(position: positionMs / 1000.0);
           _persistPositionDebounced();
           _requestDesktopLyricsSync();
@@ -6422,6 +6769,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     final engineMs = _player.position.inMilliseconds;
     final stateMs = (state.position * 1000).round();
     if (engineMs > stateMs && engineMs - stateMs <= 10000) {
+      _posHook('引擎校正-写UI', writePos: engineMs / 1000.0);
       state = state.copyWith(position: engineMs / 1000.0);
     }
   }
@@ -10673,6 +11021,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
         if (_statsSessionPath == state.current?.path) {
           _statsRecordedPositionMs = (restartSecs * 1000).round();
         }
+        _posHook('起播重置(1)', writePos: restartSecs);
         state = state.copyWith(position: restartSecs);
         VideoPlaybackSession.progressChanged();
         return;
@@ -10690,6 +11039,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       final restartSecs = _restartSeekSeconds();
       await seek(restartSecs);
       // 立即同步状态，避免用户快速再次点击时仍被旧进度判定为重播。
+      _posHook('起播重置(2)', writePos: restartSecs);
       state = state.copyWith(position: restartSecs);
       return;
     }

@@ -547,7 +547,24 @@ fn produce_and_enqueue<P: BlockProducer + Send + 'static>(
     }
     // B4：静音兜底块不计入已播样本数（与 aaudio 写线程一致）。
     if !starvation_gap {
-        progress.samples_played.fetch_add(produced, Ordering::Relaxed);
+        let written = progress.samples_played.fetch_add(produced, Ordering::Relaxed) + produced;
+        // 出声口径（与 aaudio 写线程一致）：刚入队、还在 BufferQueue 里排队的
+        // 字节尚未从扬声器播出，直接拿写入口径当位置会让歌词领先声音。
+        let pending_samples = {
+            let q = match shared.ready.lock() {
+                Ok(q) => q,
+                Err(e) => e.into_inner(),
+            };
+            // 队列里每个 Buffer 是 i16 交错字节：/2 得样本数，正好是播放域
+            // 交错样本（与 samples_played 累加口径一致）。
+            q.iter()
+                .map(|p| unsafe { (**p).len() } as u64 / 2)
+                .sum::<u64>()
+        };
+        let audible = written.saturating_sub(pending_samples);
+        progress
+            .audible_samples
+            .store(audible, Ordering::Relaxed);
     }
 
     let boxed = Box::into_raw(Box::new(byte_buf));
@@ -1004,9 +1021,13 @@ pub(crate) fn run_opensl_exclusive_playback(
         total_duration.map(|d| d.as_millis() as u64).unwrap_or(0),
         Ordering::Relaxed,
     );
-    progress.samples_played.store(
-        (actual_start_secs * source_sample_rate as f64 * playback_channels as f64) as u64,
-        Ordering::Relaxed,
+    // 起播位置按「有效采样率 + 播放域声道数」标定，与写入累加口径一致；
+    // 写入口径与出声口径同时归位（audible 与 aaudio 后端同语义）。
+    progress
+        .playback_channels
+        .store(playback_channels as u32, Ordering::Relaxed);
+    progress.seek_to_samples(
+        (actual_start_secs * effective_rate as f64 * playback_channels as f64) as u64,
     );
 
     let visualizer = global_visualizer();
@@ -1129,9 +1150,10 @@ pub(crate) fn run_opensl_exclusive_playback(
                 equalizer.reset();
                 sound_effect.reset();
                 anime_fx.reset();
-                progress.samples_played.store(
-                    (time_secs * source_sample_rate as f64 * playback_channels as f64) as u64,
-                    Ordering::Relaxed,
+                progress.seek_to_samples(
+                    (time_secs.max(0.0)
+                        * progress.sample_rate.load(Ordering::Relaxed).max(1) as f64
+                        * playback_channels as f64) as u64,
                 );
                 visualizer.reset();
                 is_paused.store(!is_playing, Ordering::Relaxed);
@@ -1190,6 +1212,24 @@ pub(crate) fn run_opensl_exclusive_playback(
             Some(ExclusiveCommand::SetSoundEffect(settings)) => {
                 anime_fx.set_params_json(settings.anime_params.as_deref());
                 sound_effect.set_settings(settings);
+                // 变速变调更新会改变有效采样率：样本计数按时间同尺度重标定，
+                // 否则切到带变速的音效后位置/歌词立即整体漂移（与 aaudio 同）。
+                let new_rate = sound_effect.effective_sample_rate().max(1);
+                let old_rate = progress.sample_rate.load(Ordering::Relaxed).max(1);
+                if new_rate != old_rate {
+                    let ch = playback_channels as f64;
+                    let scale = |samples: u64| -> u64 {
+                        let secs = samples as f64 / (old_rate as f64 * ch);
+                        (secs * new_rate as f64 * ch) as u64
+                    };
+                    let written = scale(progress.samples_played.load(Ordering::Relaxed));
+                    let audible = scale(progress.audible_samples.load(Ordering::Relaxed));
+                    progress.seek_to_samples(written);
+                    progress
+                        .audible_samples
+                        .store(audible, Ordering::Relaxed);
+                    progress.sample_rate.store(new_rate, Ordering::Relaxed);
+                }
             }
         }
 

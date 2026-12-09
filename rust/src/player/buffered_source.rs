@@ -30,13 +30,34 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
-/// 每个样本块的样本数。1024 样本 ≈ 11.6ms @ 44100Hz 立体声。
-/// 较大块降低通道开销，较小块降低起播延迟与 seek 排空代价。
+/// 每块的**目标播放时长**（毫秒）。块的样本数按采样率反算，使不同采样率下
+/// 每块覆盖的时长一致。
+///
+/// 旧实现固定 `BLOCK_SAMPLES = 1024`（立体声 512 帧）：44.1kHz 时一块 11.6ms，
+/// 192kHz 母带时只剩 2.67ms —— 块频率从 86 块/秒涨到 375 块/秒，生产者
+/// （解码 + 网络读）调用频次同步放大 4.35 倍；而通道固定 64 块，总缓冲从
+/// 743ms 缩到 171ms。在线流稍一抖动就持续饥饿、反复灌静音块（听感断续卡顿）。
+const TARGET_BLOCK_MS: u32 = 12;
+
+/// 兼容常量：44.1kHz 立体声下一块的交错样本数（仅供文档与外部估算引用）。
 pub const BLOCK_SAMPLES: usize = 1024;
 
-/// 有界通道容量（块数）。64 块 × 1024 样本 ≈ 744ms 缓冲 @ 44100 立体声，
-/// 足以吸收数百毫秒的解码抖动 / 网络停顿 / 系统调度抢占。
+/// 有界通道容量（块数）。配合 [`TARGET_BLOCK_MS`]，总缓冲 ≈ 768ms，与采样率无关。
 const CHANNEL_BLOCKS: usize = 64;
+
+/// 连续多少个消费超时才算「真饥饿」。单次超时只补静音块、不置饥饿标志，
+/// 避免生产者一次短抖动就惊动看门狗（旧实现 400µs 一超时即置位）。
+const STARVE_STREAK_THRESHOLD: u32 = 3;
+
+/// 按采样率与声道数计算一块的交错样本数（目标 [`TARGET_BLOCK_MS`]）。
+/// 帧数对齐到 64 帧，便于解码器 packet 切分与重采样器内部块对齐。
+fn block_samples_for(sample_rate: u32, channels: u16) -> usize {
+    let sr = sample_rate.max(8000) as usize;
+    let ch = channels.max(1) as usize;
+    let frames = (sr * TARGET_BLOCK_MS as usize / 1000).max(256);
+    let frames = (frames + 63) / 64 * 64;
+    frames * ch
+}
 
 /// 后台线程满载时的退避间隔。短到不影响 seek 响应，长到不空转浪费 CPU。
 const BACKOFF: Duration = Duration::from_micros(400);
@@ -68,10 +89,24 @@ impl FreeSlotSignal {
     }
 }
 
-#[cfg(test)]
-const CONSUMER_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
-#[cfg(not(test))]
-const CONSUMER_WAIT_TIMEOUT: Duration = BACKOFF;
+/// 消费端等待一块的下限：块再短也至少给生产者这么多时间，避免高频误判饥饿。
+const CONSUMER_WAIT_MIN: Duration = Duration::from_millis(3);
+/// 上限：真饥饿时也不要空等超过一个块时长，否则静音块本身就会顶成断续。
+const CONSUMER_WAIT_MAX: Duration = Duration::from_millis(8);
+
+/// 消费端等待一块的超时：取块时长的一半，夹在 [CONSUMER_WAIT_MIN, CONSUMER_WAIT_MAX]。
+///
+/// 旧实现固定 400µs（= BACKOFF）：生产者只要有一次解码/网络读停顿就判定饥饿并
+/// 灌静音块；采样率越高块越短、判定频率越高，19:02 那段日志因此出现 60 秒内
+/// 数十次「检测到缓冲饥饿」。
+fn consumer_wait_for(sample_rate: u32, channels: u16) -> Duration {
+    let samples = block_samples_for(sample_rate, channels);
+    let ch = channels.max(1) as u64;
+    let block_us = samples as u64 * 1_000_000 / (ch * sample_rate.max(8000) as u64);
+    let lo = CONSUMER_WAIT_MIN.as_micros() as u64;
+    let hi = CONSUMER_WAIT_MAX.as_micros() as u64;
+    Duration::from_micros((block_us / 2).clamp(lo, hi))
+}
 
 // Windows 线程优先级 FFI：提升生产者线程优先级，防止系统负载下被抢占导致
 // 744ms 缓冲排空 → 静音卡顿。生产者只需略高于普通优先级即可在系统繁忙时
@@ -182,6 +217,12 @@ pub struct BufferedSource<P> {
     silence_fallback: bool,
     /// 可选：缓冲监控。消费线程置 `starved`（饥饿），生产线程置 `produced`（已补充）。
     monitor: Option<Arc<BufferedMonitor>>,
+    /// 一块的交错样本数（按采样率反算，见 [`block_samples_for`]）。
+    block_samples: usize,
+    /// 消费端等待一块的超时（见 [`consumer_wait_for`]）。
+    consumer_wait: Duration,
+    /// 连续消费超时次数（达到 [`STARVE_STREAK_THRESHOLD`] 才置饥饿标志）。
+    starve_streak: u32,
     /// 后台线程句柄（Drop 时 take + join）。
     thread_handle: Option<thread::JoinHandle<()>>,
     _marker: PhantomData<P>,
@@ -217,6 +258,10 @@ where
         total_duration: Option<Duration>,
         monitor: Option<Arc<BufferedMonitor>>,
     ) -> Self {
+        // 块样本数与消费等待超时按采样率反算：不同采样率下每块时长、总缓冲时长
+        // 与饥饿判定灵敏度保持一致（见 TARGET_BLOCK_MS / consumer_wait_for）。
+        let block_samples = block_samples_for(sample_rate, channels);
+        let consumer_wait = consumer_wait_for(sample_rate, channels);
         // 命令通道：音频线程 → 后台线程。容量 8 足以容纳突发 seek。
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<Command>(8);
         // 样本块通道：后台线程 → 音频线程。有界，提供背压。
@@ -242,6 +287,7 @@ where
                     stop_flag_clone,
                     monitor_clone,
                     free_slot_clone,
+                    block_samples,
                 )
             })
             .ok();
@@ -254,10 +300,13 @@ where
             sample_rate,
             channels,
             total_duration,
-            current_block: VecDeque::with_capacity(BLOCK_SAMPLES),
+            current_block: VecDeque::with_capacity(block_samples),
             exhausted: false,
             silence_fallback: false,
             monitor,
+            block_samples,
+            consumer_wait,
+            starve_streak: 0,
             thread_handle,
             _marker: PhantomData,
         };
@@ -274,6 +323,7 @@ where
         const PREFILL_TIMEOUT: Duration = Duration::from_millis(500);
         match self.sample_rx.recv_timeout(PREFILL_TIMEOUT) {
             Ok(block) => {
+                self.starve_streak = 0;
                 self.set_starvation(false);
                 self.free_slot.notify();
                 if block.is_empty() {
@@ -295,6 +345,11 @@ where
     /// 通道容量（块数），供播放引擎估算缓冲水量。
     pub fn channel_capacity(&self) -> usize {
         CHANNEL_BLOCKS
+    }
+
+    /// 一块的交错样本数（随采样率变化），供播放引擎估算单次写入规模。
+    pub fn block_samples(&self) -> usize {
+        self.block_samples
     }
 
     /// 采样率。
@@ -322,7 +377,8 @@ where
         was_silence
     }
 
-    /// 块级消费接口：取回下一个样本块（交错 f32，最多 [`BLOCK_SAMPLES`] 样本）。
+    /// 块级消费接口：取回下一个样本块（交错 f32，最多 `block_samples` 个，
+    /// 按采样率反算以保证每块时长恒定）。
     ///
     /// - 返回 `Some(block)`：有真实样本。
     /// - 返回 `None`：流已耗尽（EOF）。
@@ -339,8 +395,9 @@ where
         }
 
         // 2. 当前块耗尽，从通道拉取下一块
-        match self.sample_rx.recv_timeout(CONSUMER_WAIT_TIMEOUT) {
+        match self.sample_rx.recv_timeout(self.consumer_wait) {
             Ok(block) => {
+                self.starve_streak = 0;
                 self.set_starvation(false);
                 // 通道腾出一个空位：唤醒满载等待中的生产者（发热治理，
                 // 见 FreeSlotSignal 文档）。
@@ -354,12 +411,16 @@ where
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                // 通道暂时空：后台线程正在生产或被抢占。返回静音块避免 underrun 爆音，
-                // 同时置饥饿标志：看门狗据此自动暂停/恢复，避免长时间无声。
-                self.set_starvation(true);
+                // 通道暂时空：后台线程正在生产或被抢占。返回静音块避免 underrun 爆音。
+                // 连续超时达到阈值才置饥饿标志：单次短抖动不再惊动看门狗
+                // （旧实现 400µs 一超时就置位，高采样率下会造成高频误判）。
+                self.starve_streak = self.starve_streak.saturating_add(1);
+                if self.starve_streak >= STARVE_STREAK_THRESHOLD {
+                    self.set_starvation(true);
+                }
                 // B4：标记本次为静音兜底，播放线程不计入已播样本数。
                 self.silence_fallback = true;
-                Some(vec![0.0; BLOCK_SAMPLES])
+                Some(vec![0.0; self.block_samples])
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 // 后台线程退出（EOF 或 Drop）→ 流结束。
@@ -404,6 +465,7 @@ fn producer_loop<P: BlockProducer + Send>(
     stop_flag: Arc<AtomicBool>,
     monitor: Option<Arc<BufferedMonitor>>,
     free_slot: FreeSlotSignal,
+    block_samples: usize,
 ) {
     // 提升生产者线程优先级（Windows: ABOVE_NORMAL），防止系统负载下被抢占导致缓冲排空。
     elevate_thread_priority();
@@ -457,7 +519,7 @@ fn producer_loop<P: BlockProducer + Send>(
         }
 
         // 4. 生产一个样本块
-        let block = match producer.produce(BLOCK_SAMPLES) {
+        let block = match producer.produce(block_samples) {
             Some(b) => b,
             None => {
                 // EOF：主动 drop sample_tx 让音频侧感知 Disconnected

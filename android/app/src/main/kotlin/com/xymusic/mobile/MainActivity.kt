@@ -58,6 +58,11 @@ class MainActivity : AudioServiceActivity() {
         private const val SYSTEM_UI_CHANNEL = "com.xymusic.mobile/system_ui"
         private const val MEMORY_PRESSURE_CHANNEL = "com.xymusic.mobile/memory_pressure"
         private const val PLAYBACK_WIFI_CHANNEL = "com.xymusic.mobile/playback_wifi"
+
+        // 输出延迟估算：DSP 管线 position 是「已提交 AAudio」口径，真实
+        // 出声 = position + 延迟。Dart 侧用它补偿歌词/进度/时钟回拉的
+        // 听感基准，否则音效听感恒落后原声几百毫秒（BT 链路尤其明显）。
+        private const val AUDIO_LATENCY_CHANNEL = "com.xymusic.mobile/audio_latency"
         private const val CAPTURE_REQUEST = 4217
         private const val DIRECTORY_REQUEST = 4218
     }
@@ -958,6 +963,28 @@ class MainActivity : AudioServiceActivity() {
                     wifiLockHandler.postDelayed(releaseWifiLockRunnable, 3_000)
                 }
                 result.success(true)
+            }
+        // 输出延迟估算（毫秒）：PROPERTY_OUTPUT_LATENCY 反映当前默认输出
+        // 设备的硬件链路延迟；BT A2DP 的编解码缓冲在硬件报告之外，典型再
+        // +100ms。查询失败返回 -1，Dart 侧保持上次值或无补偿。
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, AUDIO_LATENCY_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                if (call.method != "getOutputLatencyMs") {
+                    result.notImplemented()
+                    return@setMethodCallHandler
+                }
+                try {
+                    val audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
+                    // AudioManager.PROPERTY_OUTPUT_LATENCY 在部分编译目标下
+                    // 不可见，直接用其字面量值 "audio.output_latency"。
+                    val hwMs = audioManager
+                        .getProperty("audio.output_latency")
+                        ?.toFloatOrNull() ?: 0f
+                    val btExtraMs = if (audioManager.isBluetoothA2dpOn) 100 else 0
+                    result.success(hwMs.toInt() + btExtraMs)
+                } catch (e: Exception) {
+                    result.success(-1)
+                }
             }
         // 系统栏沉浸控制：API 30+ 用 WindowInsetsController 硬隐藏状态栏
         // （Android 15 强制 edge-to-edge 后 SystemChrome 的 immersive 在

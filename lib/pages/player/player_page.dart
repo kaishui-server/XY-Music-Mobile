@@ -9392,6 +9392,13 @@ class _LyricsViewState extends ConsumerState<_LyricsView>
     if (oldWidget.item.path != widget.item.path) {
       _pendingScrollTarget = -1;
       _userScrolling = false;
+      // 手动滚动的「暂停自动跟随」锁（见 _handleScrollNotification 的
+      // 10min 兜底）必须随换歌一并解除，否则换歌后自动跟随仍被锁住，
+      // 歌词停在旧曲尾不回位；返回按钮也要同步隐藏。
+      _resumeAutoScrollTimer?.cancel();
+      if (_showReturnToActive && mounted) {
+        setState(() => _showReturnToActive = false);
+      }
       _showReturnToActive = false;
       _alignRetry = 0;
       _skipAnimationOnce = false;
@@ -9454,10 +9461,29 @@ class _LyricsViewState extends ConsumerState<_LyricsView>
     // 推进，此时瞬时重排到活动行，不做 550ms 滚动动画，避免「从远处滚过来」。
     ref.listen(playerProvider.select((s) => s.position), (_, next) {
       final jumped = (next - _lastPosition).abs() > 1.2;
+      final restarted =
+          jumped && next < _lastPosition - 5 && _lastPosition > 5;
       _lastPosition = next;
       if (jumped && !_awaitingAlign) {
         _skipAnimationOnce = true;
         _cancelPull();
+        if (restarted) {
+          // 同曲大幅回退（单曲循环自动续播 / 手动回退重听）：曲目路径
+          // 不变，didUpdateWidget 的换歌重置不会触发，旧的滚动目标行
+          // 已失效——解除用户滚动锁定，按新进度重算活动行瞬时落位。
+          _userScrolling = false;
+          _alignRetry = 0;
+          if (_showReturnToActive && mounted) {
+            setState(() => _showReturnToActive = false);
+          } else {
+            _showReturnToActive = false;
+          }
+          final idx = _latestLines.lastIndexWhere(
+            (line) => line.time <= next + kLyricLeadSeconds,
+          );
+          _scrollToActiveLine(idx < 0 ? 0 : idx);
+          return;
+        }
         final target = _pendingScrollTarget;
         if (target >= 0 && target < _latestLines.length) {
           _scrollToActiveLine(target);

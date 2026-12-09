@@ -59,6 +59,10 @@ class SongsListView extends ConsumerStatefulWidget {
   /// 浮动按钮组直接贴其上沿即可；自绘播放栏的页面传 true，按钮组
   /// 额外叠加播放栏高度避让。
   final bool ownMiniPlayerBar;
+
+  /// 是否在每行的时长上方显示来源音源标签。搜索页已在顶部 Tab 显示
+  /// 当前音源，行内重复显示冗余，传 false 隐藏。
+  final bool showSourceTag;
   const SongsListView({
     super.key,
     required this.songs,
@@ -75,6 +79,7 @@ class SongsListView extends ConsumerStatefulWidget {
     this.removeActionLabel,
     this.showFloatingButtons = true,
     this.ownMiniPlayerBar = false,
+    this.showSourceTag = true,
   });
 
   @override
@@ -372,7 +377,8 @@ class _SongsListViewState extends ConsumerState<SongsListView> {
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.end,
                     children: [
-                      if (sourceTag != null) _SourceTag(label: sourceTag),
+                      if (widget.showSourceTag && sourceTag != null)
+                        _SourceTag(label: sourceTag),
                       const SizedBox(height: 2),
                       Text(
                         _fmt(s.duration),
