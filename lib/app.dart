@@ -131,6 +131,10 @@ class _XyMusicAppState extends ConsumerState<XyMusicApp>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    // 全局幽灵补发手势吸收器（见 predictive_back.dart 文件头说明）：
+    // 一加 / ColorOS 会对同一次返回侧滑补发一整段重复手势事件，导致
+    // 一次手势连退两页；这里注册 binding 级吸收器兜底覆盖无 scope 路由。
+    ensurePhantomBackGestureAbsorber();
     final startup = widget.startupBackground;
     if (startup?.image != null && startup!.path.isNotEmpty) {
       _precachedBackgroundPath = startup.path;

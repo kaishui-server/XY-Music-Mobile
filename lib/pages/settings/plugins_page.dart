@@ -2814,6 +2814,9 @@ Future<void> autoCheckSourceUpdates(
     publishedAt: '',
     primaryLabel: '更新',
     onPrimary: () {},
+    // 插件更新提醒必须由用户明确选「更新」或「忽略」：点卡片以外区域
+    // 不关闭，避免随手点屏幕就把提醒弄丢后又反复弹。
+    dismissible: false,
   );
   final choice = topChoice == true ? _AutoUpdateChoice.update : _AutoUpdateChoice.ignore;
 

@@ -4034,6 +4034,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         message: '模拟软件更新操作已触发',
         type: XyNoticeType.success,
       ),
+      // 与真实软件更新提醒保持一致：点卡片外区域不关闭。
+      dismissible: false,
     );
   }
 
@@ -4049,6 +4051,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         message: '模拟插件更新操作已触发',
         type: XyNoticeType.success,
       ),
+      // 与真实插件更新提醒保持一致：点卡片外区域不关闭。
+      dismissible: false,
     );
   }
 

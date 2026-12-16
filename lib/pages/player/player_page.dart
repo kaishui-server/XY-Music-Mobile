@@ -9373,20 +9373,47 @@ class _LyricsViewState extends ConsumerState<_LyricsView>
   void initState() {
     super.initState();
     _pullTicker = createTicker(_onPullTick);
-    // 兜底：极端情况下（列表迟迟拿不到 clients、目标行始终未构建）也必须
-    // 把歌词露出来，不能一直透明。
-    _alignFallbackTimer = Timer(const Duration(milliseconds: 400), () {
-      if (!mounted) return;
-      _finishAlign();
-    });
+    _startAlignFallback();
   }
 
   @override
   void didUpdateWidget(_LyricsView oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!oldWidget.showLyrics && widget.showLyrics) {
-      // 封面页 → 歌词页：视口可能还停在旧位置，重新对齐一次。
+      // 封面页 → 歌词页：视口可能还停在旧位置（切页过渡帧里 ScrollPosition
+      // 被换挂、用户此前手动滚过、或切页期间发生过 seek / 换歌），必须按
+      // 当前进度重算目标行，并重新走一次「不可见阶段瞬时落位」。
+      //
+      // 早期实现只重置重试计数就调 [_align]，目标行仍沿用 [_pendingScrollTarget]：
+      // 切页窗口内一旦有跳变（seek），视口会停在旧行，随后被 [_finishAlign]
+      // 原样揭示——这就是「封面↔歌词切换期间拖动进度条、歌词不回滚」的高发路径。
       _alignRetry = 0;
+      // 进入歌词页是用户明确的查看意图，优先于「手动滚动暂停自动跟随」锁，
+      // 否则落位会被整段跳过，只能等 _handleScrollNotification 里的 10min 兜底。
+      _userScrolling = false;
+      _resumeAutoScrollTimer?.cancel();
+      _showReturnToActive = false;
+      _lastScrolledActive = -1;
+      _skipAnimationOnce = false;
+      final lines = _latestLines;
+      if (lines.isNotEmpty) {
+        final idx = lines.lastIndexWhere(
+          (line) =>
+              line.time <=
+              applyLyricsOffset(
+                    ref.read(playerProvider).position,
+                    widget.offsetTenths,
+                  ) +
+                  kLyricLeadSeconds,
+        );
+        _pendingScrollTarget = idx < 0 ? 0 : idx;
+        // 落位完成前整层透明（[_awaitingAlign]），避免看到列表从旧位置跳到
+        // 当前行；兜底定时器同时重挂，防止拿不到 clients 时歌词层永远透明。
+        // 歌词尚未加载（lines 为空）时不进这个窗口：否则 [_finishAlign] 会
+        // 立刻揭示，随后首次落位反倒变成 550ms 动画，出现「从顶部滚下来」。
+        _awaitingAlign = true;
+        _startAlignFallback();
+      }
       _align();
     }
     if (oldWidget.item.path != widget.item.path) {
@@ -9461,33 +9488,46 @@ class _LyricsViewState extends ConsumerState<_LyricsView>
     // 推进，此时瞬时重排到活动行，不做 550ms 滚动动画，避免「从远处滚过来」。
     ref.listen(playerProvider.select((s) => s.position), (_, next) {
       final jumped = (next - _lastPosition).abs() > 1.2;
-      final restarted =
-          jumped && next < _lastPosition - 5 && _lastPosition > 5;
       _lastPosition = next;
-      if (jumped && !_awaitingAlign) {
-        _skipAnimationOnce = true;
-        _cancelPull();
-        if (restarted) {
-          // 同曲大幅回退（单曲循环自动续播 / 手动回退重听）：曲目路径
-          // 不变，didUpdateWidget 的换歌重置不会触发，旧的滚动目标行
-          // 已失效——解除用户滚动锁定，按新进度重算活动行瞬时落位。
-          _userScrolling = false;
-          _alignRetry = 0;
-          if (_showReturnToActive && mounted) {
-            setState(() => _showReturnToActive = false);
-          } else {
-            _showReturnToActive = false;
-          }
-          final idx = _latestLines.lastIndexWhere(
-            (line) => line.time <= next + kLyricLeadSeconds,
-          );
-          _scrollToActiveLine(idx < 0 ? 0 : idx);
-          return;
-        }
-        final target = _pendingScrollTarget;
-        if (target >= 0 && target < _latestLines.length) {
-          _scrollToActiveLine(target);
-        }
+      if (!jumped) return;
+      // 跳变（手动拖动进度、切歌、单曲循环回绕）后的目标行一律按新进度重算：
+      // [_pendingScrollTarget] 仍是上一帧的活动行，拿它落位会把视口停在旧行，
+      // 再等下一次 build 用 550ms 动画慢慢拉回——手动把进度条拖回开头时，
+      // 观感就是「歌词不及时回滚到开头」。
+      //
+      // 早期实现把这个分支限定成 `jumped && !_awaitingAlign`：正处在「首次进入 /
+      // 封面↔歌词切页 / 换歌」的对齐窗口内时，跳变被整段丢弃——目标行不更新、
+      // 落位不触发，随后 [_finishAlign] 把停在旧位置的视口原样揭示出来。切页
+      // 期间拖动进度条「歌词不回滚」正是这条路径。现在无论是否在等待对齐，
+      // 都必须更新目标行。
+      _skipAnimationOnce = true;
+      _cancelPull();
+      // 用户明确的跳转意图优先于「手动滚动暂停自动跟随」锁，否则落位会被
+      // 整段跳过，只能等 _handleScrollNotification 里的 10min 兜底。
+      _userScrolling = false;
+      _resumeAutoScrollTimer?.cancel();
+      _alignRetry = 0;
+      if (_showReturnToActive && mounted) {
+        setState(() => _showReturnToActive = false);
+      } else {
+        _showReturnToActive = false;
+      }
+      final idx = _latestLines.lastIndexWhere(
+        (line) =>
+            line.time <=
+            applyLyricsOffset(next, widget.offsetTenths) + kLyricLeadSeconds,
+      );
+      final target = idx < 0 ? 0 : idx;
+      _pendingScrollTarget = target;
+      if (_awaitingAlign) {
+        // 对齐窗口内列表整体不可见：直接走瞬时落位（[_align] 会按新目标行
+        // 在隐藏状态下重排），并重挂兜底定时器，避免持续跳变把揭示时机
+        // 无限推后、歌词层一直停在透明状态。
+        _skipAnimationOnce = false;
+        _startAlignFallback();
+        _align();
+      } else {
+        _scrollToActiveLine(target);
       }
     });
     final effectMode =
@@ -9833,7 +9873,9 @@ class _LyricsViewState extends ConsumerState<_LyricsView>
   /// 把活动行滚到视口 42% 处：换行用动画，跳变用瞬时跳转。
   void _scrollToActiveLine(int active) {
     if (!mounted || !_scrollController.hasClients) return;
-    if (_userScrolling) return;
+    // 跳变（seek / 切歌）必须落位：[_userScrolling] 只该拦自然换行的自动跟随，
+    // 不能拦跳变——否则拖动进度条后歌词停在旧行，等 10min 兜底才回位。
+    if (_userScrolling && !_skipAnimationOnce) return;
     final position = _scrollController.position;
     final viewport = position.viewportDimension;
     final exact = _centerOffsetFor(active, viewport);
@@ -10021,6 +10063,19 @@ class _LyricsViewState extends ConsumerState<_LyricsView>
     }
     _alignRetry++;
     _align();
+  }
+
+  /// 重新挂一次「一定要把歌词露出来」的兜底定时器。
+  ///
+  /// 首次进入、封面↔歌词切页、对齐窗口内再次发生跳变都会重新入队；只要
+  /// 到时还没落位（列表迟迟拿不到 clients、目标行始终未构建）就直接揭示，
+  /// 宁可位置差一点，也不能让歌词层一直停在 [Opacity] 0 的透明状态。
+  void _startAlignFallback() {
+    _alignFallbackTimer?.cancel();
+    _alignFallbackTimer = Timer(const Duration(milliseconds: 400), () {
+      if (!mounted) return;
+      _finishAlign();
+    });
   }
 
   /// 落位完成，揭示歌词列表。
@@ -11291,12 +11346,16 @@ class _TitleRow extends ConsumerWidget {
             tooltip: '歌词设置',
             onPressed: onLyricSettings,
           ),
+        // 桌面歌词按钮：图标表达「当前状态」，开着显示桌面图标并提亮、
+        // 关着显示禁用图标；tooltip 表达「点击后的动作」。此前图标用
+        // 动作语义（开着时反而画禁用图标），容易被误读成没开启。
         if (!showMetadata)
           _quickAction(
             context,
             icon: desktopLyricsEnabled
-                ? Icons.desktop_access_disabled_outlined
-                : Icons.desktop_windows_outlined,
+                ? Icons.desktop_windows_outlined
+                : Icons.desktop_access_disabled_outlined,
+            color: desktopLyricsEnabled ? Colors.white : Colors.white54,
             tooltip: desktopLyricsEnabled ? '关闭桌面歌词' : '开启桌面歌词',
             onPressed: onDesktopLyrics,
           ),
@@ -11343,10 +11402,11 @@ class _TitleRow extends ConsumerWidget {
     required String tooltip,
     required VoidCallback? onPressed,
     double size = 26,
+    Color color = Colors.white70,
   }) {
     return IconButton(
       tooltip: tooltip,
-      icon: Icon(icon, size: size, color: Colors.white70),
+      icon: Icon(icon, size: size, color: color),
       onPressed: onPressed,
       // 与封面界面的收藏按钮保持同一尺寸和内边距，切换页面时图标
       // 中心位置不会发生跳动；所有快捷按钮也因此保持同一水平基线。

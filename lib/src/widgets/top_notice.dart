@@ -299,6 +299,10 @@ _noticeColors(ColorScheme scheme, XyNoticeType type) {
 }
 
 /// 顶部更新提示，支持上划忽略并保持统一的玻璃白卡样式。
+///
+/// [dismissible] 为 false 时点击卡片以外区域不会关闭弹窗，必须通过
+/// 「主按钮」或「忽略」做出明确选择；插件更新提醒用这一档，避免用户
+/// 只是随手点一下屏幕就把提醒弄丢。上划忽略手势不受该开关影响。
 Future<bool?> showTopUpdateNotice(
   BuildContext context, {
   required String title,
@@ -306,11 +310,12 @@ Future<bool?> showTopUpdateNotice(
   required String publishedAt,
   required String primaryLabel,
   required VoidCallback onPrimary,
+  bool dismissible = true,
 }) {
   return showGeneralDialog<bool>(
     context: context,
-    barrierDismissible: true,
-    barrierLabel: '忽略更新提示',
+    barrierDismissible: dismissible,
+    barrierLabel: dismissible ? '忽略更新提示' : null,
     barrierColor: Colors.transparent,
     transitionDuration: const Duration(milliseconds: 360),
     pageBuilder: (dialogContext, _, __) => _TopUpdateCard(

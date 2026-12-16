@@ -631,7 +631,21 @@ class XyPlayerSheetRoute<T> extends PageRouteBuilder<T> {
     // 提交）：路由在退出动画期间仍是 isCurrent（`pop` 状态算 isPresent），
     // 框架默认的 navigator.pop() 会第二次 pop 并落到下一层路由——表现为
     // 一次返回手势连退两页。这里必须直接吞掉。
-    if (_popIssued || _dismissing) return;
+    if (_popIssued || _dismissing) {
+      // 不重复 pop，但要把可能悬空的全局用户手势计数收尾：控制器已静止
+      // 却停在 reverse 上，说明框架挂在 dismissed 上的收尾回调
+      // （didStopUserGesture）永远不会执行，Navigator 的
+      // userGestureInProgress 会永久为 true——此后所有路由的
+      // popGestureInProgress 恒为 true，预返回手势被当成上一个手势的余波
+      // 整体吸收，侧滑返回只生效一次。写终点值让状态真正落定即可。
+      final stale = isActive ? this.controller : null;
+      if (stale != null &&
+          !stale.isAnimating &&
+          stale.status == AnimationStatus.reverse) {
+        stale.value = 0;
+      }
+      return;
+    }
     final controller = this.controller;
     final from = controller?.value ?? 1.0;
     super.handleCommitBackGesture();
@@ -670,6 +684,11 @@ class XyPlayerSheetRoute<T> extends PageRouteBuilder<T> {
     if (controller.isAnimating) controller.stop();
     final visual = controller.value.clamp(0.0, 1.0);
     if (visual <= 0) {
+      // 同 settleIfCollapsed：stop 后状态可能仍停在 reverse，框架挂在
+      // dismissed 上的收尾回调（didStopUserGesture）就不会执行，Navigator
+      // 的全局用户手势计数永久残留，之后所有侧滑返回都会被吸收。这里写
+      // 一次终点值让状态真正落定。
+      controller.value = 0;
       // 已经是收起终点：直接移除；若 pop 被吞掉，超时闸会再用
       // removeRoute 兜底（终点必达，不留残影）。
       _popSelf();
@@ -799,7 +818,18 @@ class XyPlayerSheetRoute<T> extends PageRouteBuilder<T> {
       _settleGuard = false;
       if (!isActive) return;
       final controller = this.controller;
-      if (controller != null && controller.isAnimating) controller.stop();
+      if (controller != null) {
+        if (controller.isAnimating) controller.stop();
+        // 把值显式写到收起终点：`stop()` 只是把动画钉在原值上，控制器状态
+        // 可能仍停在 reverse。框架的预测性返回收尾回调挂在「状态落到
+        // dismissed」上（TransitionRoute._handleDragEnd 里注册的
+        // statusListener 负责 didStopUserGesture），状态不落定 → 回调不执行
+        // → Navigator 的全局用户手势计数（userGestureInProgress）永久 +1。
+        // 后果是所有路由的 popGestureInProgress 恒为 true，预返回手势被当成
+        // 「上一个手势的余波」整体吸收，侧滑返回从此只生效一次。写值会同步
+        // 重算状态并发出 dismissed 通知，恰好补上这次收尾。
+        if (controller.value != 0) controller.value = 0;
+      }
       _popSelf();
     });
   }

@@ -44,6 +44,13 @@ class _MiniPlayerBarState extends ConsumerState<MiniPlayerBar> {
   /// 避免叠出两个播放页路由。
   bool _opening = false;
 
+  /// 进度条拖动中：外层「上滑展开播放页」手势必须让位。
+  ///
+  /// 进度条与外层纵向拖动共处一个手势竞技场：手指在栏底横滑调进度时，
+  /// 纵向识别器仍可能因轻微上下漂移而赢得竞技场，把详情页一路拉起来。
+  /// 拖动开始置位、结束复位，外层纵向回调据此直接返回。
+  bool _seeking = false;
+
   /// 展开看门狗：`_opening` 置位后若迟迟没有存活的详情页路由（push 被
   /// 导航器拒绝 / 竞态 / 异常），到点强制复位，否则播放栏会永久停在
   /// 隐藏态，配合残留的全局标记让整页「卡住」。
@@ -155,10 +162,15 @@ class _MiniPlayerBarState extends ConsumerState<MiniPlayerBar> {
   }
 
   void _onDragStart(DragStartDetails details) {
+    if (_seeking) {
+      _dragStartDy = null;
+      return;
+    }
     _dragStartDy = details.globalPosition.dy;
   }
 
   void _onDragUpdate(DragUpdateDetails details) {
+    if (_seeking) return;
     final startDy = _dragStartDy;
     if (startDy == null) return;
     final dy = startDy - details.globalPosition.dy; // 上滑为正
@@ -184,6 +196,11 @@ class _MiniPlayerBarState extends ConsumerState<MiniPlayerBar> {
   }
 
   void _onDragEnd(DragEndDetails details) {
+    if (_seeking) {
+      _dragStartDy = null;
+      _dragPushed = false;
+      return;
+    }
     final startDy = _dragStartDy;
     _dragStartDy = null;
     final pushed = _dragPushed;
@@ -211,6 +228,25 @@ class _MiniPlayerBarState extends ConsumerState<MiniPlayerBar> {
     final pushed = _dragPushed;
     _dragPushed = false;
     if (pushed) xyPlayerSheetRouteRef?.collapseAndPop();
+  }
+
+  /// 进度条跳转：视频曲走视频控制器，音频曲走播放层。
+  ///
+  /// 音频侧 [playerProvider.seek] 内部已处理 DSP 接管时的出声侧同步 seek，
+  /// 视频侧必须单独调 seekTo，否则进度条动了画面不动。
+  Future<void> _seekTo(double secs, {VideoPlayerController? video}) async {
+    if (!secs.isFinite || secs < 0) return;
+    try {
+      if (video != null) {
+        if (!video.value.isInitialized) return;
+        await video.seekTo(Duration(milliseconds: (secs * 1000).round()));
+        return;
+      }
+      await ref.read(playerProvider.notifier).seek(secs);
+    } catch (error) {
+      // 跳转失败不弹窗：进度条自身会回落到真实进度，不打断当前播放。
+      debugPrint('迷你播放栏进度跳转失败：$error');
+    }
   }
 
   @override
@@ -440,6 +476,16 @@ class _MiniPlayerBarState extends ConsumerState<MiniPlayerBar> {
                     child: MiniPlayerProgress(
                       position: position,
                       duration: duration,
+                      onSeekStart: () {
+                        if (_seeking || !mounted) return;
+                        setState(() => _seeking = true);
+                      },
+                      onSeekEnd: () {
+                        // dispose 阶段的复位会延后到下一帧，父级可能已经没了。
+                        if (!_seeking || !mounted) return;
+                        setState(() => _seeking = false);
+                      },
+                      onSeek: (secs) => _seekTo(secs, video: video),
                     ),
                   ),
                 ),
@@ -457,26 +503,225 @@ class _MiniPlayerBarState extends ConsumerState<MiniPlayerBar> {
 }
 
 /// 迷你播放进度条：也供详情页形变转场的栏内容复刻层复用。
-class MiniPlayerProgress extends StatelessWidget {
-  const MiniPlayerProgress({super.key, required this.position, required this.duration});
+///
+/// 传 [onSeek] 即变成可调进度条（点击跳转 + 横向拖动跳转）；不传则保持
+/// 原来的纯展示形态——形变转场的复刻层只要视觉，绝不能在转场中途抢手势。
+class MiniPlayerProgress extends StatefulWidget {
+  const MiniPlayerProgress({
+    super.key,
+    required this.position,
+    required this.duration,
+    this.onSeek,
+    this.onSeekStart,
+    this.onSeekEnd,
+  });
 
   final double position;
   final double duration;
 
+  /// 跳转回调，参数为目标秒数。为 null 表示只展示、不可交互。
+  final Future<void> Function(double secs)? onSeek;
+
+  /// 拖动开始 / 结束：外层「上滑展开播放页」手势据此让位。
+  final VoidCallback? onSeekStart;
+  final VoidCallback? onSeekEnd;
+
+  /// 可交互时的触摸命中高度。
+  ///
+  /// 视觉条只有 2dp，必须给手指留垂直余量；但底栏只有 64dp 高、右侧按钮
+  /// 压到 y≈58，所以命中带只取底部 12dp，与按钮的重叠压到最小。
+  static const double hitHeight = 12;
+
+  @override
+  State<MiniPlayerProgress> createState() => _MiniPlayerProgressState();
+}
+
+class _MiniPlayerProgressState extends State<MiniPlayerProgress> {
+  /// 拖动中的目标比例：拖动期间盖住播放进度，松手才真正提交。
+  double? _dragFraction;
+
+  /// 松手后到播放层真正到位之间的过渡比例。
+  ///
+  /// seek 是异步的（DSP 接管曲目还要重建拉流），如果松手即回落真实进度，
+  /// 进度条会先弹回旧位置再跳到目标，肉眼可见地抖一下。这里用 700ms 的
+  /// 乐观显示兜住这段空窗，真实进度追上后自然接管。
+  double? _pendingFraction;
+  Timer? _pendingTimer;
+
+  bool get _interactive => widget.onSeek != null && widget.duration > 0;
+
+  @override
+  void dispose() {
+    _pendingTimer?.cancel();
+    // 拖动中途整条进度条被换掉（切歌、时长归零、栏被隐藏）：父级的
+    // 「拖动中」标记必须复位，否则播放栏的「上滑展开」手势会被永久关死。
+    // 延到下一帧再通知，避开子树销毁阶段触发父级 setState。
+    final notify = widget.onSeekEnd;
+    if (notify != null && _dragFraction != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => notify());
+    }
+    super.dispose();
+  }
+
+  double _fractionOf(double dx, double inset, double trackWidth) {
+    if (trackWidth <= 0) return 0;
+    return ((dx - inset) / trackWidth).clamp(0.0, 1.0);
+  }
+
+  void _onSeekStartAt(double fraction) {
+    widget.onSeekStart?.call();
+    setState(() => _dragFraction = fraction);
+  }
+
+  void _onSeekUpdateAt(double fraction) {
+    setState(() => _dragFraction = fraction);
+  }
+
+  void _onSeekCancel() {
+    if (_dragFraction == null) return;
+    setState(() => _dragFraction = null);
+    widget.onSeekEnd?.call();
+  }
+
+  void _commit(double? fraction) {
+    final target = fraction ?? _dragFraction;
+    if (target == null) return;
+    final wasDragging = _dragFraction != null;
+    _pendingTimer?.cancel();
+    setState(() {
+      _dragFraction = null;
+      _pendingFraction = target;
+    });
+    _pendingTimer = Timer(const Duration(milliseconds: 700), () {
+      if (!mounted) return;
+      setState(() => _pendingFraction = null);
+    });
+    if (wasDragging) widget.onSeekEnd?.call();
+    unawaited(widget.onSeek!(target * widget.duration));
+  }
+
   @override
   Widget build(BuildContext context) {
-    final progress = safeMiniPlayerProgress(position, duration);
-    return FractionallySizedBox(
-      widthFactor: progress,
-      child: Container(
-        height: 2,
-        decoration: BoxDecoration(
-          color: Theme.of(context).colorScheme.primary,
-          borderRadius: BorderRadius.circular(2),
+    final scheme = Theme.of(context).colorScheme;
+    if (!_interactive) {
+      // 纯展示形态（形变转场复刻层）：保持原样，2dp 高亮进度。
+      return FractionallySizedBox(
+        widthFactor: safeMiniPlayerProgress(widget.position, widget.duration),
+        child: Container(
+          height: 2,
+          decoration: BoxDecoration(
+            color: scheme.primary,
+            borderRadius: BorderRadius.circular(2),
+          ),
         ),
-      ),
+      );
+    }
+
+    final live = safeMiniPlayerProgress(widget.position, widget.duration);
+    final dragging = _dragFraction != null;
+    var progress = dragging ? _dragFraction! : live;
+    final pending = _pendingFraction;
+    // 真实进度已经追上目标（差值 <1%）就交还给真实值，不再压着。
+    if (!dragging && pending != null && (live - pending).abs() > 0.01) {
+      progress = pending;
+    }
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final width = constraints.maxWidth;
+        // 四角圆角半径较大，进度条两端贴边会被裁成缺口，左右各留一点。
+        const inset = 6.0;
+        final trackWidth = math.max(width - inset * 2, 0.0);
+        return GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          // 点击路径刻意不碰 _seeking：点击与拖动共用同一根指针，若 onTapDown
+          // 就置位，拖动胜出时先到的 onTapCancel 会把标记复位，外层上滑手势
+          // 立刻复活，拖到一半把播放页拉起来。所以只有真正的拖动才置位。
+          onTapUp: (details) => _commit(
+            _fractionOf(details.localPosition.dx, inset, trackWidth),
+          ),
+          onHorizontalDragStart: (details) => _onSeekStartAt(
+            _fractionOf(details.localPosition.dx, inset, trackWidth),
+          ),
+          onHorizontalDragUpdate: (details) => _onSeekUpdateAt(
+            _fractionOf(details.localPosition.dx, inset, trackWidth),
+          ),
+          onHorizontalDragEnd: (_) => _commit(null),
+          onHorizontalDragCancel: _onSeekCancel,
+          child: SizedBox(
+            width: width,
+            height: MiniPlayerProgress.hitHeight,
+            child: CustomPaint(
+              painter: _MiniProgressPainter(
+                progress: progress,
+                color: scheme.primary,
+                // 底轨用高光色而非纯黑：底栏是玻璃层，黑轨在深色封面上会消失。
+                trackColor: scheme.onSurface.withAlpha(41),
+                dragging: dragging,
+                inset: inset,
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
+}
+
+/// 迷你进度条画笔：底轨 + 已播段 + 拖动时的抓点。
+class _MiniProgressPainter extends CustomPainter {
+  _MiniProgressPainter({
+    required this.progress,
+    required this.color,
+    required this.trackColor,
+    required this.dragging,
+    required this.inset,
+  });
+
+  final double progress;
+  final Color color;
+  final Color trackColor;
+  final bool dragging;
+  final double inset;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    // 拖动时条子加粗，手指压在底部 12dp 里也能看清当前落点。
+    final barHeight = dragging ? 4.0 : 2.0;
+    final top = size.height - barHeight;
+    final width = math.max(size.width - inset * 2, 0.0);
+    final radius = Radius.circular(barHeight);
+
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(Rect.fromLTWH(inset, top, width, barHeight), radius),
+      Paint()..color = trackColor,
+    );
+
+    final filled = width * progress.clamp(0.0, 1.0);
+    if (filled > 0) {
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(Rect.fromLTWH(inset, top, filled, barHeight), radius),
+        Paint()..color = color,
+      );
+    }
+
+    if (dragging) {
+      final cx = (inset + filled).clamp(inset + 5, inset + width - 5);
+      canvas.drawCircle(
+        Offset(cx, top + barHeight / 2),
+        5,
+        Paint()..color = color,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(_MiniProgressPainter old) =>
+      old.progress != progress ||
+      old.color != color ||
+      old.trackColor != trackColor ||
+      old.dragging != dragging ||
+      old.inset != inset;
 }
 
 /// 播放栏圆形操作按钮：也供详情页形变转场的栏内容复刻层复用。

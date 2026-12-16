@@ -7147,6 +7147,12 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       // 日志实测 110 秒内 253 次失败、200+ 次重建播放器实例）。
       currentQuality: qualityOverride ?? playbackQuality,
     );
+    // 起播重置 position 流「大幅回跳过滤」的基准：上一曲进度（尤其用户把
+    // 进度条拖到后半段后就切歌）会作为过滤基准，把新曲从 0 起播的全部真实
+    // 上报当成回跳丢弃，歌词与进度条都停在上曲位置、不回开头。
+    _staleStreakPrevMs = -1;
+    _staleStreakCount = 0;
+    _lastTickPosMs = -1;
     // 媒体会话单曲增量同步：切歌只推当前曲目（标题/艺术家/封面/时长），
     // 不再整表重建媒体会话队列（蓝牙/车机首屏队列仍由 _syncQueueIfNeeded
     // 在队列引用变化时推送）。
@@ -10978,7 +10984,24 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     _resetTransitionGain('进度跳转');
     final targetMs = max(0, (secs * 1000).round());
     _flushCurrentPlaybackStats();
+    // 用户 seek 是权威位置：立即写进 UI 状态，并把 position 流「大幅回跳
+    // 过滤」的基准重置到目标值。否则往回拖（尤其拖回开头）时，原生随后
+    // 上报的低位置会命中回跳过滤被丢弃，state.position 卡在旧进度，歌词的
+    // 高亮行与视口完全不跟随（回滚丢失）；目标为 0ms 时该兜底永不采纳零值，
+    // 会一直卡到下次起播，表现为「歌词就是不回滚到开头」。
+    _staleStreakPrevMs = -1;
+    _staleStreakCount = 0;
+    _lastTickPosMs = -1;
+    final requestId = _playRequestId;
+    if (state.current != null) {
+      state = state.copyWith(position: targetMs / 1000.0);
+      _requestDesktopLyricsSync();
+    }
     await _player.seek(Duration(milliseconds: targetMs));
+    // 切歌竞态：拖完进度条立刻点下一首时，这个 await 可能在新曲已开始加载
+    // 之后才返回，接着再写 DSP 管线就会把新曲拉回旧曲的进度位置（新曲从
+    // 中间起播、歌词停在旧进度对应的行）。代际不一致直接放弃后续动作。
+    if (requestId != _playRequestId) return;
     // DSP 管线出声侧同步 seek（静音时钟已到位），失败不阻断 UI 进度。
     if (_dspPipelineActive) {
       try {
@@ -10987,6 +11010,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
           isPlaying: _player.playing,
         );
       } catch (_) {}
+      if (requestId != _playRequestId) return;
     }
     if (_statsSessionPath == state.current?.path) {
       _statsRecordedPositionMs = targetMs;

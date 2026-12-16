@@ -162,6 +162,9 @@ class _HomePageState extends ConsumerState<HomePage> {
         publishedAt: release.publishedAt,
         primaryLabel: '查看详情/下载',
         onPrimary: () => unawaited(downloadAndInstallRelease(context, release)),
+        // 必须明确选「查看详情/下载」或「忽略」：点卡片以外区域不关闭。
+        // 之前误触点屏会返回 null，被当成忽略把该版本永久压制掉。
+        dismissible: false,
       );
       if (updateChoice != true) {
         await prefs.setString(
