@@ -420,11 +420,15 @@ class AppShell extends ConsumerWidget {
           // 万一这次展开没成功（push 被拒、竞态、导航器未就绪）而全局
           // 标记又残留下来，这里直接按「未转场」渲染——否则壳层会被
           // 永久快照/Offstage，表现成整页卡死、点不动。
-          final sheetAlive = xyPlayerSheetRouteRef?.isActive ?? false;
+          final sheet = xyPlayerSheetRouteRef;
+          final sheetAlive = sheet?.isActive ?? false;
           final active = sheetAlive && xySheetRouteActive.value;
           return _ShellFreezeGate(
             morphing: active && xyPlayerSheetMorphing.value,
             covered: active && !xyPlayerSheetMorphing.value,
+            // 跟手首帧保留实时背景，避免毛玻璃换成快照时闪底色。
+            snapshot: active && xyPlayerSheetMorphing.value &&
+                !xyPlayerSheetGestureDriving && sheet?.popGestureInProgress != true,
             child: scaffold,
           );
         },
@@ -439,11 +443,13 @@ class _ShellFreezeGate extends StatefulWidget {
   const _ShellFreezeGate({
     required this.morphing,
     required this.covered,
+    required this.snapshot,
     required this.child,
   });
 
   final bool morphing;
   final bool covered;
+  final bool snapshot;
   final Widget child;
 
   @override
@@ -452,14 +458,14 @@ class _ShellFreezeGate extends StatefulWidget {
 
 class _ShellFreezeGateState extends State<_ShellFreezeGate> {
   late final SnapshotController _snapshotController = SnapshotController(
-    allowSnapshotting: widget.morphing,
+    allowSnapshotting: widget.snapshot,
   );
 
   @override
   void didUpdateWidget(covariant _ShellFreezeGate oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.morphing != widget.morphing) {
-      _snapshotController.allowSnapshotting = widget.morphing;
+    if (oldWidget.snapshot != widget.snapshot) {
+      _snapshotController.allowSnapshotting = widget.snapshot;
     }
   }
 

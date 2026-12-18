@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart' show TickerFuture;
 
 import '../core/settings.dart';
 import '../ui/xy_surface.dart';
@@ -79,6 +80,36 @@ CurvedAnimation _xyCurve(Animation<double> parent) => CurvedAnimation(
   reverseCurve: Curves.easeInCubic,
 );
 
+/// 在不同转场容器之间保留页面的 Element 和状态。
+class XyStableRouteTransition extends StatefulWidget {
+  const XyStableRouteTransition({
+    super.key,
+    required this.animation,
+    required this.child,
+    required this.builder,
+  });
+
+  final Listenable animation;
+  final Widget child;
+  final TransitionBuilder builder;
+
+  @override
+  State<XyStableRouteTransition> createState() => _XyStableRouteTransitionState();
+}
+
+class _XyStableRouteTransitionState extends State<XyStableRouteTransition> {
+  final _pageKey = GlobalKey();
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: widget.animation,
+      builder: widget.builder,
+      child: KeyedSubtree(key: _pageKey, child: widget.child),
+    );
+  }
+}
+
 /// 页面切换过渡入口：按设置中的切换模式分发。
 ///
 /// 动画落定后（入场完成且未被新页面覆盖）直接裸返回页面本身：
@@ -91,7 +122,7 @@ Widget xyPageTransition(
   Widget child,
 ) {
   final route = ModalRoute.of(context);
-  final page = AnimatedBuilder(
+  final page = XyStableRouteTransition(
     animation: Listenable.merge([animation, secondaryAnimation]),
     child: child,
     builder: (context, child) {
@@ -398,7 +429,7 @@ Widget xyPlayerSheetTransition(
   Widget child,
 ) {
   final route = ModalRoute.of(context);
-  final page = AnimatedBuilder(
+  final page = XyStableRouteTransition(
     animation: Listenable.merge([animation, secondaryAnimation]),
     child: child,
     builder: (context, child) {
@@ -450,7 +481,10 @@ Widget xyPlayerSheetTransition(
 /// 时推迟到帧末提交，避免 build 阶段同步通知监听者引发 markNeedsBuild
 /// 异常（详情页背景层是 ValueListenableBuilder，收到通知会重建）。
 void _syncPlayerSheetMorphing(bool morphing) {
-  if (xyPlayerSheetMorphing.value == morphing) return;
+  if (xyPlayerSheetMorphing.value == morphing) {
+    _pendingPlayerSheetMorphing = null;
+    return;
+  }
   if (_pendingPlayerSheetMorphing == morphing) return;
   _pendingPlayerSheetMorphing = morphing;
   WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -499,8 +533,12 @@ Widget _playerSheetFallbackTransition(
 /// 页下滑实时驱动转场（子类内访问 @protected controller 是 Dart 允许的
 /// 用法，对外只暴露下列公开成员）。
 class XyPlayerSheetRoute<T> extends PageRouteBuilder<T> {
-  XyPlayerSheetRoute({required super.settings, required WidgetBuilder builder})
-    : super(
+  XyPlayerSheetRoute({
+    required super.settings,
+    required WidgetBuilder builder,
+    double? initialDragProgress,
+  }) : _dragTarget = initialDragProgress,
+       super(
         transitionDuration: xyPlayerSheetTransitionDuration,
         reverseTransitionDuration: xyPlayerSheetReverseTransitionDuration,
         // 不透明关闭：形变面板为毛玻璃半透明，需要持续采样其下的壳层
@@ -564,6 +602,9 @@ class XyPlayerSheetRoute<T> extends PageRouteBuilder<T> {
     if (_dismissing || !isActive) return;
     _dragTarget = value.clamp(0.0, 1.0);
     xyPlayerSheetGestureDriving = true;
+    if (_dragTarget! < 1 && !xyPlayerSheetMorphing.value) {
+      xyPlayerSheetMorphing.value = true;
+    }
     // 探针：跟手期间剔除手势节奏伪影（见 probe onAnimFrame 注释）。
     final controller = this.controller;
     if (controller == null) return;
@@ -616,6 +657,27 @@ class XyPlayerSheetRoute<T> extends PageRouteBuilder<T> {
         curve: Curves.linear,
       ),
     );
+  }
+
+  @override
+  TickerFuture didPush() {
+    final transition = super.didPush();
+    final progress = _dragTarget;
+    if (progress != null) {
+      // Navigator 会自动启动入场动画，跟手入场要停在首个采样值。
+      controller?.stop(canceled: false);
+      dragValue = progress;
+    }
+    return transition;
+  }
+
+  @override
+  void handleUpdateBackGestureProgress({required double progress}) {
+    if (isCurrent && progress < 1 && !xyPlayerSheetMorphing.value) {
+      // 先让壳层绘制，再缩小播放页，避免第一帧露出空背景。
+      xyPlayerSheetMorphing.value = true;
+    }
+    super.handleUpdateBackGestureProgress(progress: progress);
   }
 
   @override
@@ -828,6 +890,8 @@ class XyPlayerSheetRoute<T> extends PageRouteBuilder<T> {
     // 路径不会漏：push 没成功 = 没 install = 不留脏标记。
     // 1) 转场期间隐藏所有 MiniPlayerBar 实例本体（morph 层复刻提供面板
     //    视觉），收起动画结束（dispose）后恢复。
+    xySecondaryTransitionFrozen = true;
+    xyPlayerSheetGestureDriving = _dragTarget != null;
     xySheetRouteActive.value = true;
     // 2) 首帧就把「转场中」置位：morphing 常规同步走 postFrame
     //    （见 _syncPlayerSheetMorphing），首帧空档会让壳层停画判定

@@ -230,6 +230,7 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
 
   /// 本次手势的进度平滑器。
   final XyBackProgressFilter _filter = XyBackProgressFilter();
+  double _gestureStartProgress = 0;
 
   /// 是否已把本路由的 overlay 条目降级为非不透明。
   bool _opaqueLowered = false;
@@ -423,15 +424,7 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
     _absorbWatchStart = null;
     _absorbFirstProgress = null;
     _logGesture('start.out', extra: 'branch=take-over');
-    _filter
-      ..reset()
-      ..apply(backEvent.progress);
-    // 参照 CurrentMusicX「源页面永不离场」的做法：跟手期间把本路由的
-    // overlay 条目临时降级为非不透明，让下一层页面真正参与绘制。
-    // 不这么做的话，本页往右让出的缝隙里没有内容——铺的是导航器底色，
-    // 这就是「返回时没有背景」的根因（普通页面路由是不透明的）。
-    _lowerOverlayOpaque();
-    route.handleStartBackGesture(progress: 1 - backEvent.progress);
+    _beginTracking(route, backEvent);
     return true;
   }
 
@@ -461,8 +454,20 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
     }
     final route = _route;
     if (route == null || !route.popGestureInProgress) return;
-    final progress = _filter.apply(backEvent.progress);
+    final remaining = 1 - _gestureStartProgress;
+    final relative = remaining > 0
+        ? (backEvent.progress - _gestureStartProgress) / remaining
+        : 0.0;
+    final progress = _filter.apply(relative);
+    if (progress > 0) _lowerOverlayOpaque();
     route.handleUpdateBackGestureProgress(progress: 1 - progress);
+  }
+
+  void _beginTracking(PageRoute<dynamic> route, PredictiveBackEvent event) {
+    _gestureStartProgress = event.progress;
+    _filter.reset();
+    // ROM 的 start 可能带着已经累积的进度，首帧仍停在当前页。
+    route.handleStartBackGesture(progress: 1);
   }
 
   /// 累积吸收态观测数据（仅兜底窗口吸收、且仍可翻身时）。
@@ -504,12 +509,7 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
     return true;
   }
 
-  /// 从吸收态翻身为正常接管：补一次 start，并把当前进度立即喂给控制器。
-  ///
-  /// 为什么不从头动画到当前值：手势进度本来就已经滑到 `1 - progress`，
-  /// 页面此刻才出现是唯一正确的呈现（继续吞掉才会「完全失灵」）。补 start
-  /// 是 Flutter 侧唯一能让控制器进入拖拽态、并把 `popGestureInProgress`
-  /// 复位的入口；随后同帧喂一次 update，保证跟手从当前点继续。
+  /// 吸收态重新接管时也从当前画面起步，后续位移继续跟手。
   void _takeOverAbsorbedGesture(
     PageRoute<dynamic> route,
     PredictiveBackEvent backEvent,
@@ -519,19 +519,8 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
     _gestureCommitted = false;
     _absorbWatchStart = null;
     _absorbFirstProgress = null;
-    _filter
-      ..reset()
-      ..apply(backEvent.progress);
-    final driven = _filter.value;
-    _lowerOverlayOpaque();
-    route.handleStartBackGesture(progress: 1 - driven);
-    route.handleUpdateBackGestureProgress(progress: 1 - driven);
-    _logGesture(
-      'heal.absorb',
-      extra:
-          'branch=take-over raw=${backEvent.progress.toStringAsFixed(3)} '
-          'driven=${driven.toStringAsFixed(3)}',
-    );
+    _beginTracking(route, backEvent);
+    _logGesture('heal.absorb', extra: 'raw=${backEvent.progress.toStringAsFixed(3)}');
   }
 
   @override

@@ -155,13 +155,16 @@ Widget _expandCoverOnlyWhenExpanded(
 /// 播放详情页 Page：创建 [XyPlayerSheetRoute]（转场参数与手势驱动接口
 /// 都定义在路由类上）。
 class XyPlayerSheetPage<T> extends Page<T> {
-  const XyPlayerSheetPage({required super.key, required this.child});
+  const XyPlayerSheetPage({required super.key, required this.child, this.initialDragProgress});
 
   final Widget child;
+  final double? initialDragProgress;
 
   @override
   Route<T> createRoute(BuildContext context) =>
-      XyPlayerSheetRoute<T>(settings: this, builder: (context) => child);
+      XyPlayerSheetRoute<T>(
+        settings: this, builder: (context) => child, initialDragProgress: initialDragProgress,
+      );
 }
 
 /// 播放详情页专属页面工厂：XianYu 式底部滑入/收回转场（见
@@ -169,7 +172,11 @@ class XyPlayerSheetPage<T> extends Page<T> {
 /// 详情页下滑收起手势需要实时驱动转场控制器，因此不用
 /// CustomTransitionPage（拿不到路由控制器），改用自定义 [XyPlayerSheetPage]。
 Page<void> _playerSheetPage(GoRouterState state, Widget child) =>
-    XyPlayerSheetPage<void>(key: state.pageKey, child: child);
+    XyPlayerSheetPage<void>(
+      key: state.pageKey,
+      child: child,
+      initialDragProgress: state.extra is double ? state.extra as double : null,
+    );
 
 /// 设置项 → 子页面：卡片展开转场。起点取自在设置页被点击的那一行
 /// （见 [SettingsExpandOriginRegistry]）。

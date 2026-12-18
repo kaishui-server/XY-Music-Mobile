@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
 import '../ui/xy_surface.dart';
+import 'animated_page_route.dart' show XyStableRouteTransition;
 import 'predictive_back.dart';
 
 /// 设置项 → 子页面的「卡片展开」转场时长：正向 620ms、反向 460ms，
@@ -197,7 +198,7 @@ Widget xySettingsExpandTransition(
   SettingsExpandOrigin? origin,
 ) {
   final route = ModalRoute.of(context);
-  final pageTransition = AnimatedBuilder(
+  final pageTransition = XyStableRouteTransition(
     animation: animation,
     child: RepaintBoundary(child: child),
     builder: (context, child) {

@@ -96,11 +96,15 @@ class _MiniPlayerBarState extends ConsumerState<MiniPlayerBar> {
 
   /// 打开播放详情页：与详情页下滑/箭头收起共用 `/player` 路由形变
   /// 转场。转场期间忽略重复入口。
-  void _openPlayer() {
+  void _openPlayer({double? dragDistance}) {
     if (_opening || !mounted) return;
     if (ref.read(playerProvider).current == null) return;
     setState(() => _opening = true);
     _prepareOrigin();
+    final origin = xyPlayerSheetOrigin;
+    final initialProgress = dragDistance != null && origin != null
+        ? (dragDistance / math.max(origin.barRect.top, 1)).clamp(0.0, 1.0)
+        : null;
     // 看门狗：正常路径下路由 install 后 xyPlayerSheetRouteRef 立即可用，
     // 400ms 足够判定；到点仍没有存活路由说明这次展开没成功，复位标记，
     // 让播放栏回到可点击的常态（而不是永久隐藏 + 壳层冻结卡死）。
@@ -117,7 +121,7 @@ class _MiniPlayerBarState extends ConsumerState<MiniPlayerBar> {
     });
     Future<Object?>? pushing;
     try {
-      pushing = context.push('/player');
+      pushing = context.push('/player', extra: initialProgress);
     } catch (error, stack) {
       _recoverOpenFailure(error, stack);
       return;
@@ -177,7 +181,7 @@ class _MiniPlayerBarState extends ConsumerState<MiniPlayerBar> {
     if (dy <= 2) return;
     if (!_dragPushed) {
       _dragPushed = true;
-      _openPlayer(); // 内部先测量并写入 xyPlayerSheetOrigin。
+      _openPlayer(dragDistance: dy);
     }
     // 面板顶边跟随手指：进度 = 上滑距离 / 栏顶边到屏幕顶的距离。
     final top = math.max(xyPlayerSheetOrigin?.barRect.top ?? 1, 1);
@@ -207,16 +211,10 @@ class _MiniPlayerBarState extends ConsumerState<MiniPlayerBar> {
     _dragPushed = false;
     final dy = startDy == null ? 0.0 : startDy - details.globalPosition.dy;
     final velocity = details.primaryVelocity ?? 0;
-    final route = xyPlayerSheetRouteRef;
-    if (pushed && route != null) {
-      // 跟手驱动中松手：快甩或过半展开，否则缩回播放栏并关闭。
+    if (pushed) {
       final top = math.max(xyPlayerSheetOrigin?.barRect.top ?? 1, 1);
       final progress = (dy / top).clamp(0.0, 1.0);
-      if (velocity < -180 || progress > 0.45) {
-        route.springBack();
-      } else {
-        route.collapseAndPop();
-      }
+      _finishOpeningDrag(expand: velocity < -180 || progress > 0.45);
       return;
     }
     // 未进入跟手阶段：快速上滑或拖过一栏高度都触发展开（同一 push）。
@@ -227,7 +225,29 @@ class _MiniPlayerBarState extends ConsumerState<MiniPlayerBar> {
     _dragStartDy = null;
     final pushed = _dragPushed;
     _dragPushed = false;
-    if (pushed) xyPlayerSheetRouteRef?.collapseAndPop();
+    if (pushed) _finishOpeningDrag(expand: false);
+  }
+
+  void _finishOpeningDrag({required bool expand}) {
+    void finish(XyPlayerSheetRoute<dynamic> route) {
+      if (expand) {
+        route.springBack();
+      } else {
+        route.collapseAndPop();
+      }
+    }
+
+    final route = xyPlayerSheetRouteRef;
+    if (route != null && route.isActive) {
+      finish(route);
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        final pending = xyPlayerSheetRouteRef;
+        if (mounted && _opening && pending != null && pending.isActive) {
+          finish(pending);
+        }
+      });
+    }
   }
 
   /// 进度条跳转：视频曲走视频控制器，音频曲走播放层。
@@ -329,7 +349,7 @@ class _MiniPlayerBarState extends ConsumerState<MiniPlayerBar> {
     // 壳层不因栏隐藏/恢复而跳动。
     // 激活态由全局 xySheetRouteActive 驱动——壳层/搜索页/在线目录页
     // 共 3 个 MiniPlayerBar 实例同步隐藏，与触发转场的实例无关；
-    // _opening 兜底覆盖 push 首帧（路由尚未 install）的间隙。
+    // 路由安装前只禁用重复操作，保留真实播放栏直至形变层接管。
     return ValueListenableBuilder<bool>(
       valueListenable: xySheetRouteActive,
       builder: (context, routeActive, _) {
@@ -337,9 +357,9 @@ class _MiniPlayerBarState extends ConsumerState<MiniPlayerBar> {
         // 残留脏标记不会把播放栏永久藏起来（用户看到「播放栏消失、
         // 点了没反应」的那种卡住）。
         final sheetAlive = xyPlayerSheetRouteRef?.isActive ?? false;
-        final hidden = _opening || (routeActive && sheetAlive);
+        final hidden = routeActive && sheetAlive;
         return IgnorePointer(
-          ignoring: hidden,
+          ignoring: _opening || hidden,
           child: Opacity(
             opacity: hidden ? 0 : 1,
             child: GestureDetector(

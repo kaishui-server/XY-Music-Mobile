@@ -27,8 +27,9 @@ void main() {
         home: const Scaffold(body: Text('上一页')),
       ),
     );
+    var mounts = 0;
     final route = XyAnimatedPageRoute<void>(
-      builder: (_) => const Scaffold(body: Text('当前页面')),
+      builder: (_) => _TrackedPage(onInit: () => mounts++),
     );
     navigator.currentState!.push(route);
     await tester.pumpAndSettle();
@@ -41,14 +42,21 @@ void main() {
     final binding =
         tester.state(find.byType(XyPredictiveBackScope).last)
             as WidgetsBindingObserver;
-    expect(binding.handleStartBackGesture(event(.1)), isTrue);
-    binding.handleUpdateBackGestureProgress(event(.65));
+    expect(binding.handleStartBackGesture(event(.70)), isTrue);
+    await tester.pump();
+    expect(route.animation!.value, 1);
+    expect(route.overlayEntries.first.opaque, isTrue);
+    expect(find.text('当前页面'), findsOneWidget);
+    expect(find.text('上一页'), findsNothing);
+    binding.handleUpdateBackGestureProgress(event(.82));
     await tester.pump();
     expect(find.byType(XyRouteBackground), findsOneWidget);
+    expect(mounts, 1);
     expect(find.text('上一页'), findsOneWidget);
     binding.handleCancelBackGesture();
     await tester.pumpAndSettle();
     expect(route.animation!.value, 1);
+    expect(mounts, 1);
     expect(navigator.currentState!.userGestureInProgress, isFalse);
 
     expect(binding.handleStartBackGesture(event(.1)), isTrue);
@@ -62,6 +70,34 @@ void main() {
     expect(find.text('当前页面'), findsNothing);
     expect(find.text('上一页').hitTestable(), findsOneWidget);
     expect(navigator.currentState!.userGestureInProgress, isFalse);
+  });
+
+  testWidgets('向上拖动播放栏时，播放页不会在首帧自行展开', (tester) async {
+    final navigator = GlobalKey<NavigatorState>();
+    await tester.pumpWidget(
+      MaterialApp(
+        navigatorKey: navigator,
+        home: const Scaffold(body: Text('播放栏所在页面')),
+      ),
+    );
+    final route = XyPlayerSheetRoute<void>(
+      settings: const RouteSettings(name: '/player'),
+      initialDragProgress: .08,
+      builder: (_) => const Scaffold(body: Text('播放页')),
+    );
+    navigator.currentState!.push(route);
+    await tester.pump();
+    expect(route.animation!.value, closeTo(.08, .0001));
+    await tester.pump(const Duration(milliseconds: 90));
+    expect(route.animation!.value, closeTo(.08, .0001));
+    route.dragValue = .28;
+    await tester.pump();
+    expect(route.animation!.value, closeTo(.28, .0001));
+    route.springBack();
+    await tester.pumpAndSettle();
+    expect(route.animation!.value, 1);
+    navigator.currentState!.pop();
+    await tester.pumpAndSettle();
   });
 
   for (final mode in PageTransitionMode.values) {
@@ -177,4 +213,24 @@ void main() {
       expect(taps, 3);
     });
   }
+}
+
+class _TrackedPage extends StatefulWidget {
+  const _TrackedPage({required this.onInit});
+
+  final VoidCallback onInit;
+
+  @override
+  State<_TrackedPage> createState() => _TrackedPageState();
+}
+
+class _TrackedPageState extends State<_TrackedPage> {
+  @override
+  void initState() {
+    super.initState();
+    widget.onInit();
+  }
+
+  @override
+  Widget build(BuildContext context) => const Scaffold(body: Text('当前页面'));
 }

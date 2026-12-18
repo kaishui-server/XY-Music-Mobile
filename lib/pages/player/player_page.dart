@@ -425,6 +425,32 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     }
   }
 
+  Animation<double>? _playerRouteAnimation;
+  bool _statusBarHidden = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final animation = ModalRoute.of(context)?.animation;
+    if (!identical(animation, _playerRouteAnimation)) {
+      _playerRouteAnimation?.removeStatusListener(_onPlayerRouteStatus);
+      _playerRouteAnimation = animation;
+      animation?.addStatusListener(_onPlayerRouteStatus);
+    }
+    _onPlayerRouteStatus(animation?.status ?? AnimationStatus.completed);
+  }
+
+  void _onPlayerRouteStatus(AnimationStatus status) {
+    if (status != AnimationStatus.completed || _statusBarHidden) return;
+    // 跟手展开时保留原页面的系统栏布局，等播放页覆盖全屏再切换。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _statusBarHidden ||
+          (_playerRouteAnimation?.isCompleted == false)) return;
+      _statusBarHidden = true;
+      unawaited(_hideStatusBar());
+    });
+  }
+
   /// 沉浸式隐藏状态栏：SystemChrome 兜底旧机型，API 30+ 用原生
   /// WindowInsetsController 硬隐藏（Android 15 强制 edge-to-edge 后
   /// SystemChrome 的 immersiveSticky 在部分机型失效，visualizer 页已用
@@ -444,7 +470,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     // 前台恢复/路由过渡后 insets 状态可能被重置，重新声明沉浸隐藏。
     if (state == AppLifecycleState.resumed) {
-      unawaited(_hideStatusBar());
+      if (_statusBarHidden) unawaited(_hideStatusBar());
       // 回前台强制重建一次。两个作用：
       // 1) 逐字/进度条 Ticker 的启停判断挂在 build 上，重建才能走到
       //    _ensureTicker() 的真实状态校验（Ticker 已在后台被 mute/stop
@@ -462,19 +488,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   @override
   void initState() {
     super.initState();
-    // 详情页常驻沉浸：隐藏状态栏，顶部下划短暂呼出（sticky 由系统在
-    // 数秒无操作后自动收回），不影响下拉通知栏/控制中心手势；退出页面
-    // 在 dispose 恢复 edgeToEdge。切换 SystemUiMode 会重置系统栏样式
-    // （Android 上 statusBarColor 回落为不透明黑），且 Android 15 强制
-    // edge-to-edge 后 SystemChrome 的 immersiveSticky 在部分机型失效，
-    // 因此统一走 _hideStatusBar：SystemChrome 兜底旧机型 + 原生
-    // WindowInsetsController 硬隐藏 + 重新声明透明样式，避免状态栏残留
-    // 为不透明黑条（挖孔屏上表现为挖孔高度一条黑）。
-    unawaited(_hideStatusBar());
     WidgetsBinding.instance.addObserver(this);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) unawaited(_hideStatusBar());
-    });
     // 播放页可见期才需要细粒度进度采样（进度条 + 逐字歌词）；离开本页后
     // player_provider 会降到 600ms 粗档，减少无人观看的 UI 刷新。
     // 封面覆盖表变更（更多菜单里「搜索并关联封面」）后重建本页，
@@ -3497,22 +3511,25 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     // 视频控制器由会话对象持有，退出详情页只销毁页面 UI，不暂停或释放视频。
     // 这样从详情页返回后，视频仍可继续播放；重新进入详情页时会重新绑定。
     // 横屏锁定跟随详情页生命周期，离开页面即解除；同时恢复系统状态栏
-    // （initState 进入详情页时切换到了 immersiveSticky 常驻沉浸）。
+    // （展开落定后才会进入 immersiveSticky 常驻沉浸）。
     _resetVideoOrientation();
     WidgetsBinding.instance.removeObserver(this);
-    unawaited(
-      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge).then((_) {
-        SystemChrome.setSystemUIOverlayStyle(
-          const SystemUiOverlayStyle(statusBarColor: Colors.transparent),
-        );
-      }),
-    );
-    // 恢复状态栏显示（与沉浸时隐藏成对）。
-    unawaited(
-      _systemUiChannel.invokeMethod<bool>('setStatusBarHidden', {
-        'hidden': false,
-      }),
-    );
+    _playerRouteAnimation?.removeStatusListener(_onPlayerRouteStatus);
+    if (_statusBarHidden) {
+      unawaited(
+        SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge).then((_) {
+          SystemChrome.setSystemUIOverlayStyle(
+            const SystemUiOverlayStyle(statusBarColor: Colors.transparent),
+          );
+        }),
+      );
+      // 恢复状态栏显示（与沉浸时隐藏成对）。
+      unawaited(
+        _systemUiChannel.invokeMethod<bool>('setStatusBarHidden', {
+          'hidden': false,
+        }),
+      );
+    }
     VideoPlaybackSession.revision.removeListener(_syncVideoSession);
     _playingSubscription?.close();
     _playingSubscription = null;
