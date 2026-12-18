@@ -188,6 +188,22 @@ class PluginCatalogResult {
   final Map<String, dynamic> rawData;
 }
 
+typedef BilibiliArtistProfile = ({
+  String name,
+  String avatar,
+  int? followers,
+  int? posts,
+  String bio,
+});
+
+typedef BilibiliCollection = ({
+  String id,
+  String title,
+  String cover,
+  String description,
+  int? count,
+});
+
 class PluginPlaylistImport {
   const PluginPlaylistImport({
     required this.name,
@@ -8897,10 +8913,7 @@ class PluginRuntimeService {
     return '';
   }
 
-  Future<List<PluginSearchSong>> _getBilibiliArtistSongs(
-    EnabledMusicPlugin plugin,
-    PluginCatalogResult artist,
-  ) async {
+  Future<String> resolveBilibiliArtistMid(PluginCatalogResult artist) async {
     var mid = _extractBilibiliMid(artist.rawData);
     if (mid.isEmpty) mid = _extractBilibiliMid({'id': artist.id});
     final video = artist.rawData['bilibiliVideo'];
@@ -8919,7 +8932,129 @@ class PluginRuntimeService {
       }
     }
     if (mid.isEmpty) throw Exception('无法确认该 UP 主的 B 站 UID');
+    return mid;
+  }
 
+  Future<Map<String, dynamic>> _getBilibiliSpaceData(
+    String mid,
+    String path,
+    Map<String, String> params,
+    String label,
+  ) async {
+    final response = await _rawGet(
+      Uri.https('api.bilibili.com', path, params),
+      headers: {
+        'Referer': 'https://space.bilibili.com/$mid/',
+        'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+            'AppleWebKit/537.36 Chrome/121 Safari/537.36',
+      },
+    );
+    return _parseBilibiliResponse(response, label);
+  }
+
+  Future<BilibiliArtistProfile> getBilibiliArtistProfile(String mid) async {
+    final data = await _getBilibiliSpaceData(
+      mid, '/x/web-interface/card', {'mid': mid}, 'B 站 UP 主资料',
+    );
+    final card = data['card'];
+    if (card is! Map) throw Exception('B 站返回了无效的 UP 主资料');
+    return (
+      name: card['name']?.toString() ?? '',
+      avatar: _normalizeImageUrl(card['face']?.toString() ?? ''),
+      followers: int.tryParse('${data['follower'] ?? card['fans']}'),
+      posts: int.tryParse('${data['archive_count']}'),
+      bio: card['sign']?.toString() ?? '',
+    );
+  }
+
+  Future<List<BilibiliCollection>> getBilibiliArtistCollections(String mid) async {
+    final collections = <String, BilibiliCollection>{};
+    for (var page = 1; ; page++) {
+      final data = await _getBilibiliSpaceData(
+        mid, '/x/polymer/web-space/seasons_series_list',
+        {'mid': mid, 'page_num': '$page', 'page_size': '20'}, 'B 站合集列表',
+      );
+      final items = data['items_lists'];
+      if (items is! Map) throw Exception('B 站返回了无效的合集列表');
+      // B 站将「合集」和「系列」混合分页，作品页仅展示合集。
+      for (final entry in (items['seasons_list'] as List? ?? const [])) {
+        final meta = entry is Map ? entry['meta'] : null;
+        if (meta is! Map) continue;
+        final id = meta['season_id']?.toString() ?? '';
+        if (id.isEmpty) continue;
+        collections[id] = (
+          id: id,
+          title: (meta['title'] ?? meta['name'] ?? '合集').toString(),
+          cover: _normalizeImageUrl(meta['cover']?.toString() ?? ''),
+          description: meta['description']?.toString() ?? '',
+          count: int.tryParse('${meta['total']}'),
+        );
+      }
+      if (!_hasNextBilibiliCollectionPage(items['page'], page)) {
+        return collections.values.toList();
+      }
+    }
+  }
+
+  Future<List<PluginSearchSong>> getBilibiliCollectionSongs(
+    EnabledMusicPlugin plugin,
+    String mid,
+    String author,
+    BilibiliCollection collection,
+  ) async {
+    final songs = <String, PluginSearchSong>{};
+    for (var page = 1; ; page++) {
+      final data = await _getBilibiliSpaceData(
+        mid, '/x/polymer/web-space/seasons_archives_list',
+        {'mid': mid, 'season_id': collection.id, 'page_num': '$page', 'page_size': '50'},
+        'B 站合集作品',
+      );
+      final archives = data['archives'];
+      if (archives is! List) throw Exception('B 站返回了无效的合集作品');
+      for (final row in archives.whereType<Map>()) {
+        final aid = row['aid']?.toString() ?? '';
+        final bvid = row['bvid']?.toString() ?? '';
+        final id = bvid.isEmpty ? aid : bvid;
+        if (id.isEmpty || row['title'] is! String) continue;
+        songs.putIfAbsent(id, () {
+          final raw = <String, dynamic>{
+            'id': id,
+            'aid': aid,
+            if (bvid.isNotEmpty) 'bvid': bvid,
+            'title': row['title'],
+            'artist': author,
+            'album': collection.title,
+            'duration': row['duration'],
+            'artwork': _normalizeImageUrl(row['pic']?.toString() ?? ''),
+            'singerList': [{'id': mid, 'mid': mid, 'name': author}],
+          };
+          return _toSearchSong(plugin.id, _resetMediaItem(plugin, raw));
+        });
+      }
+      if (!_hasNextBilibiliCollectionPage(data['page'], page)) {
+        return songs.values.toList();
+      }
+    }
+  }
+
+  static bool _hasNextBilibiliCollectionPage(dynamic info, int page) {
+    if (info is Map) {
+      final number = int.tryParse('${info['page_num']}');
+      final size = int.tryParse('${info['page_size']}');
+      final total = int.tryParse('${info['total']}');
+      if (number == page && size != null && size > 0 && total != null && total >= 0) {
+        return page * size < total;
+      }
+    }
+    throw Exception('B 站返回了无效的合集分页信息');
+  }
+
+  Future<List<PluginSearchSong>> _getBilibiliArtistSongs(
+    EnabledMusicPlugin plugin,
+    PluginCatalogResult artist,
+  ) async {
+    final mid = await resolveBilibiliArtistMid(artist);
     final cached = _bilibiliArtistCache[mid];
     final now = DateTime.now();
     var rows = cached?.rows;

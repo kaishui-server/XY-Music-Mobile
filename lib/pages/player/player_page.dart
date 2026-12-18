@@ -1876,7 +1876,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     if (artist.artistId.isNotEmpty) {
       raw.putIfAbsent('id', () => artist.artistId);
     }
-    if (isBilibiliPluginSource(plugin)) {
+    final isBilibili = isBilibiliPluginSource(plugin);
+    if (isBilibili) {
       final video = item.pluginData;
       if (video != null) {
         final owner = video['owner'];
@@ -1902,7 +1903,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
             artist.avatar,
             item.path == preload.path ? preload.avatars[artist.name] : null,
           ),
-          categoryLabel: '歌手',
+          categoryLabel: isBilibili ? 'UP主' : '歌手',
+          bilibiliArtist: isBilibili ? (plugin: plugin, artist: catalog) : null,
           // 与歌曲信息面板一致：平台头像优先；缺失时按名补查（LX 源走
           // 公开搜索兜底），解析器缓存保证重复进入页面不重复打接口。
           resolveCoverUrl: (name) =>

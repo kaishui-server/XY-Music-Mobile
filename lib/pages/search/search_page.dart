@@ -516,13 +516,19 @@ class _SearchPageState extends ConsumerState<SearchPage>
     // 与电脑版一致：先进入详情页，再在详情页内调用插件详情接口，
     // 避免点击后等待网络请求完成才发生页面跳转。
     final runtime = ref.read(pluginRuntimeProvider);
+    final lxSource = _lxSourceFor(tab);
+    final isBilibiliArtist = category == _SearchCategory.artists &&
+        (isBilibiliPluginSource(plugin) || lxSource == 'bili');
     await Navigator.of(context).push<void>(
       XyAnimatedPageRoute(
         builder: (_) => OnlineCatalogDetailPage(
           title: keyword,
           subtitle: item.subtitle,
           coverUrl: item.coverUrl,
-          categoryLabel: _categoryLabelForPlugin(category, plugin),
+          categoryLabel: isBilibiliArtist
+              ? 'UP主'
+              : _categoryLabelForPlugin(category, plugin),
+          bilibiliArtist: isBilibiliArtist ? (plugin: plugin, artist: item) : null,
           // 歌手封面缺失时按名补查（LX 走公开搜索，其余走插件歌手搜索）；
           // 专辑/歌单不补查。LX 的歌手条目 coverUrl 是聚合来的歌曲封面
           // 而非真头像，标记为兜底图让详情页用补查结果覆盖（用户反馈
@@ -533,7 +539,6 @@ class _SearchPageState extends ConsumerState<SearchPage>
           coverIsFallback:
               category == _SearchCategory.artists && plugin.isLx,
           loadSongs: () async {
-            final lxSource = _lxSourceFor(tab);
             final results = switch (category) {
               _SearchCategory.artists => await runtime.getArtistSongs(
                 plugin,

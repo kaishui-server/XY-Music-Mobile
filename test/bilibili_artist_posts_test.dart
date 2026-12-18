@@ -68,6 +68,57 @@ void main() {
     expect(requested, ['', '30']);
   });
 
+  test('合集列表跨过只有系列的页，合集作品完整分页', () async {
+    final service = PluginRuntimeService(
+      httpClient: MockClient((request) async {
+        final page = int.parse(request.url.queryParameters['page_num']!);
+        expect(request.url.queryParameters['mid'], '123');
+        final pagination = {'page_num': page, 'page_size': 1, 'total': 2};
+        if (request.url.path.endsWith('/seasons_series_list')) {
+          return response({
+            'items_lists': {
+              'page': pagination,
+              'series_list': [
+                if (page == 1)
+                  {
+                    'meta': {'series_id': 1},
+                  },
+              ],
+              'seasons_list': [
+                if (page == 2)
+                  {
+                    'meta': {'season_id': 2, 'title': '合集一', 'total': 2},
+                  },
+              ],
+            },
+          });
+        }
+        expect(request.url.path, '/x/polymer/web-space/seasons_archives_list');
+        expect(request.url.queryParameters['season_id'], '2');
+        return response({
+          'page': pagination,
+          'archives': [
+            {'aid': 100 + page, 'title': '作品 $page', 'duration': 60},
+          ],
+        });
+      }),
+    );
+    addTearDown(service.dispose);
+
+    final collection = (await service.getBilibiliArtistCollections(
+      '123',
+    )).single;
+    expect(collection.title, '合集一');
+    final songs = await service.getBilibiliCollectionSongs(
+      plugin,
+      '123',
+      '测试作者',
+      collection,
+    );
+    expect(songs.map((song) => song.title), ['作品 1', '作品 2']);
+    expect(songs.map((song) => song.id), ['101', '102']);
+  });
+
   test('分页重复按加载故障处理，重试可以恢复', () async {
     var broken = true;
     final service = PluginRuntimeService(httpClient: MockClient((request) async {

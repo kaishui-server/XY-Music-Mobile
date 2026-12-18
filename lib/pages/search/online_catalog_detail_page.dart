@@ -40,6 +40,7 @@ class OnlineCatalogDetailPage extends ConsumerStatefulWidget {
     required this.loadSongs,
     this.resolveCoverUrl,
     this.coverIsFallback = false,
+    this.bilibiliArtist,
   });
 
   final String title;
@@ -58,6 +59,8 @@ class OnlineCatalogDetailPage extends ConsumerStatefulWidget {
   /// 于真实平台头像，见 _resolveCover 内注释。用户反馈详情页一直显示
   /// 专辑封面的根因就是把兜底图当成了平台头像）。
   final bool coverIsFallback;
+  final ({EnabledMusicPlugin plugin, PluginCatalogResult artist})?
+  bilibiliArtist;
 
   @override
   ConsumerState<OnlineCatalogDetailPage> createState() =>
@@ -76,6 +79,10 @@ class _OnlineCatalogDetailPageState
 
   /// 当前展示封面：平台值优先，缺失时由补查结果补齐。
   late String _coverUrl;
+  BilibiliArtistProfile? _bilibiliProfile;
+  late Future<String> _bilibiliMid;
+  List<BilibiliCollection> _collections = const [];
+  bool _collectionsFailed = false;
 
   // 批量换源进度（右上角「更多」菜单触发）。
   bool _switchingSource = false;
@@ -89,7 +96,184 @@ class _OnlineCatalogDetailPageState
     _loadSongs();
     // 跟随页面自身加载流程：只在这一页首次打开时补查一次，重建/翻页
     // 不重复请求；解析器侧还有缓存与并发去重。
-    unawaited(_resolveCover());
+    final bilibili = widget.bilibiliArtist;
+    if (bilibili == null) {
+      unawaited(_resolveCover());
+    } else {
+      final runtime = ref.read(pluginRuntimeProvider);
+      _bilibiliMid = runtime.resolveBilibiliArtistMid(bilibili.artist);
+      unawaited(_loadBilibiliProfile());
+      unawaited(_loadBilibiliCollections());
+    }
+  }
+
+  Future<void> _loadBilibiliProfile() async {
+    final runtime = ref.read(pluginRuntimeProvider);
+    try {
+      final profile = await runtime.getBilibiliArtistProfile(
+        await _bilibiliMid,
+      );
+      if (!mounted) return;
+      setState(() {
+        _bilibiliProfile = profile;
+        if (profile.avatar.isNotEmpty) _coverUrl = profile.avatar;
+      });
+    } catch (_) {
+      if (mounted) unawaited(_resolveCover());
+    }
+  }
+
+  Future<void> _loadBilibiliCollections() async {
+    final runtime = ref.read(pluginRuntimeProvider);
+    try {
+      final collections = await runtime.getBilibiliArtistCollections(
+        await _bilibiliMid,
+      );
+      if (mounted) setState(() => _collections = collections);
+    } catch (_) {
+      if (mounted) setState(() => _collectionsFailed = true);
+    }
+  }
+
+  Future<void> _openBilibiliCollection(BilibiliCollection collection) async {
+    final runtime = ref.read(pluginRuntimeProvider);
+    final plugin = widget.bilibiliArtist!.plugin;
+    final mid = await _bilibiliMid;
+    if (!mounted) return;
+    final author = _bilibiliProfile?.name ?? widget.title;
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => OnlineCatalogDetailPage(
+          title: collection.title,
+          subtitle: collection.description,
+          coverUrl: collection.cover,
+          categoryLabel: '歌单',
+          loadSongs: () async {
+            final songs = await runtime.getBilibiliCollectionSongs(
+              plugin,
+              mid,
+              author,
+              collection,
+            );
+            return [
+              for (final song in songs)
+                Song(
+                  path: pluginSongPath(plugin, song),
+                  title: song.title,
+                  artist: song.artist,
+                  album: song.album,
+                  albumKey: song.album,
+                  duration: (song.durationMs / 1000).round(),
+                  format: '网络',
+                  coverUrl: song.coverUrl,
+                  pluginId: plugin.id,
+                  pluginData: song.rawData,
+                ),
+            ];
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBilibiliHero() {
+    final profile = _bilibiliProfile;
+    final raw = widget.bilibiliArtist!.artist.rawData;
+    final followers = profile?.followers ?? (raw['fans'] ?? raw['follower']);
+    final posts = !_loading && _error == null
+        ? _songs.length
+        : profile?.posts ?? (raw['worksNum'] ?? raw['videos']);
+    final bio =
+        profile?.bio ??
+        (raw['description'] ?? raw['sign'] ?? raw['usign'] ?? '').toString();
+    final name = profile?.name ?? '';
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 12, 20, 14),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 92,
+            child: Column(
+              children: [
+                _CatalogCover(
+                  coverUrl: _coverUrl,
+                  isArtist: true,
+                  isPlaylist: false,
+                  size: 72,
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  name.isEmpty ? widget.title : name,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    fontWeight: FontWeight.normal,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 16),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Wrap(
+                  spacing: 16,
+                  runSpacing: 4,
+                  children: [
+                    Text('粉丝 ${followers ?? '—'}'),
+                    Text('作品 ${posts ?? '—'}'),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  bio.trim().isEmpty ? '暂无简介' : bio.trim(),
+                  maxLines: 4,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBilibiliCollections(bool current) {
+    return ListView.builder(
+      padding: EdgeInsets.only(
+        bottom: MediaQuery.paddingOf(context).bottom + (current ? 100 : 16),
+      ),
+      itemCount: _collections.length,
+      itemBuilder: (context, index) {
+        final collection = _collections[index];
+        return ListTile(
+          leading: _CatalogCover(
+            coverUrl: collection.cover,
+            isArtist: false,
+            isPlaylist: true,
+            size: 48,
+          ),
+          title: Text(
+            collection.title,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+          ),
+          subtitle: collection.count == null
+              ? null
+              : Text('${collection.count} 个作品'),
+          trailing: const Icon(Icons.chevron_right_rounded),
+          onTap: () => unawaited(_openBilibiliCollection(collection)),
+        );
+      },
+    );
   }
 
   /// 歌手页封面补查：只补缺、不覆盖。
@@ -154,17 +338,56 @@ class _OnlineCatalogDetailPageState
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final isPlaylist = widget.categoryLabel == '歌单';
+    final isBilibili = widget.bilibiliArtist != null;
+    final hasCollections = _collections.isNotEmpty;
     final current = ref.watch(
       playerProvider.select((state) => state.current != null),
     );
-    return Scaffold(
+    final posts = _loading
+        ? const Center(child: CircularProgressIndicator())
+        : _error != null
+        ? _LoadError(
+            message: _error.toString().replaceFirst('Exception: ', ''),
+            onRetry: _loadSongs,
+          )
+        : _songs.isEmpty
+        ? Center(
+            child: Text(
+              isBilibili ? '暂无投稿' : '未找到“${widget.title}”的歌曲',
+              style: TextStyle(color: scheme.onSurfaceVariant),
+            ),
+          )
+        : SongsListView(
+            songs: _songs.take(_visibleSongCount).toList(),
+            controller: _songsController,
+            showFavoriteButton: true,
+            // 本页自绘迷你播放栏（未注入遮挡高度），浮动按钮组
+            // 需自行避让播放栏。
+            ownMiniPlayerBar: true,
+            padding: EdgeInsets.only(
+              top: 6,
+              // 底部留出迷你播放栏与浮动按钮组的空间。
+              bottom:
+                  MediaQuery.of(context).padding.bottom + (current ? 148 : 16),
+            ),
+            footer: _visibleSongCount < _songs.length
+                ? Padding(
+                    padding: const EdgeInsets.fromLTRB(0, 8, 0, 16),
+                    child: TextButton(
+                      onPressed: _showMoreSongs,
+                      child: const Text('继续显示'),
+                    ),
+                  )
+                : const SizedBox(height: 8),
+            onPlay: (list, index) =>
+                ref.read(libraryProvider.notifier).playList(list, index),
+          );
+    final page = Scaffold(
       appBar: AppBar(
         // 歌单名称已由顶部信息卡展示，顶栏不再重复；换源时临时显示进度。
         title: Text(
           isPlaylist
-              ? (_switchingSource
-                    ? '换源中 $_switchingDone/$_switchingTotal'
-                    : '')
+              ? (_switchingSource ? '换源中 $_switchingDone/$_switchingTotal' : '')
               : widget.categoryLabel,
         ),
         // 歌单页复用音乐库-歌单详情页的「更多」菜单。
@@ -198,6 +421,16 @@ class _OnlineCatalogDetailPageState
                   ],
                 ),
               ]
+            : isBilibili
+            ? [
+                IconButton(
+                  tooltip: '添加到歌单',
+                  icon: const Icon(Icons.playlist_add_rounded),
+                  onPressed: _loading || _error != null || _songs.isEmpty
+                      ? null
+                      : _showAddToPlaylist,
+                ),
+              ]
             : null,
       ),
       body: Stack(
@@ -220,6 +453,8 @@ class _OnlineCatalogDetailPageState
                           ? null
                           : _showAddToPlaylist,
                     )
+                  : isBilibili
+                  ? _buildBilibiliHero()
                   : Padding(
                       padding: const EdgeInsets.fromLTRB(20, 18, 20, 14),
                       child: Row(
@@ -279,52 +514,40 @@ class _OnlineCatalogDetailPageState
                         ],
                       ),
                     ),
-              const Divider(height: 1),
-              Expanded(
-                child: _loading
-                    ? const Center(child: CircularProgressIndicator())
-                    : _error != null
-                    ? _LoadError(
-                        message: _error.toString().replaceFirst(
-                          'Exception: ',
-                          '',
-                        ),
-                        onRetry: _loadSongs,
-                      )
-                    : _songs.isEmpty
-                    ? Center(
-                        child: Text(
-                          '未找到“${widget.title}”的歌曲',
-                          style: TextStyle(color: scheme.onSurfaceVariant),
-                        ),
-                      )
-                    : SongsListView(
-                        songs: _songs.take(_visibleSongCount).toList(),
-                        controller: _songsController,
-                        showFavoriteButton: true,
-                        // 本页自绘迷你播放栏（未注入遮挡高度），浮动按钮组
-                        // 需自行避让播放栏。
-                        ownMiniPlayerBar: true,
-                        padding: EdgeInsets.only(
-                          top: 6,
-                          // 底部留出迷你播放栏与浮动按钮组的空间。
-                          bottom:
-                              MediaQuery.of(context).padding.bottom +
-                              (current ? 148 : 16),
-                        ),
-                        footer: _visibleSongCount < _songs.length
-                            ? Padding(
-                                padding: const EdgeInsets.fromLTRB(0, 8, 0, 16),
-                                child: TextButton(
-                                  onPressed: _showMoreSongs,
-                                  child: const Text('继续显示'),
-                                ),
-                              )
-                            : const SizedBox(height: 8),
-                        onPlay: (list, index) => ref
-                            .read(libraryProvider.notifier)
-                            .playList(list, index),
+              if (isBilibili)
+                Row(
+                  children: [
+                    Expanded(
+                      child: TabBar(
+                        tabs: [
+                          const Tab(text: '投稿'),
+                          if (hasCollections) const Tab(text: '合集'),
+                        ],
                       ),
+                    ),
+                    if (_collectionsFailed)
+                      IconButton(
+                        tooltip: '重新加载合集',
+                        icon: const Icon(Icons.refresh_rounded),
+                        onPressed: () {
+                          setState(() => _collectionsFailed = false);
+                          final runtime = ref.read(pluginRuntimeProvider);
+                          _bilibiliMid = runtime.resolveBilibiliArtistMid(
+                            widget.bilibiliArtist!.artist,
+                          );
+                          unawaited(_loadBilibiliCollections());
+                        },
+                      ),
+                  ],
+                )
+              else
+                const Divider(height: 1),
+              Expanded(
+                child: hasCollections
+                    ? TabBarView(
+                        children: [posts, _buildBilibiliCollections(current)],
+                      )
+                    : posts,
               ),
             ],
           ),
@@ -338,6 +561,9 @@ class _OnlineCatalogDetailPageState
         ],
       ),
     );
+    return isBilibili
+        ? DefaultTabController(length: hasCollections ? 2 : 1, child: page)
+        : page;
   }
 
   Future<void> _showAddToPlaylist() async {
