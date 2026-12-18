@@ -197,6 +197,7 @@ typedef BilibiliArtistProfile = ({
 });
 
 typedef BilibiliCollection = ({
+  bool isSeries,
   String id,
   String title,
   String cover,
@@ -8977,19 +8978,24 @@ class PluginRuntimeService {
       );
       final items = data['items_lists'];
       if (items is! Map) throw Exception('B 站返回了无效的合集列表');
-      // B 站将「合集」和「系列」混合分页，作品页仅展示合集。
-      for (final entry in (items['seasons_list'] as List? ?? const [])) {
-        final meta = entry is Map ? entry['meta'] : null;
-        if (meta is! Map) continue;
-        final id = meta['season_id']?.toString() ?? '';
-        if (id.isEmpty) continue;
-        collections[id] = (
-          id: id,
-          title: (meta['title'] ?? meta['name'] ?? '合集').toString(),
-          cover: _normalizeImageUrl(meta['cover']?.toString() ?? ''),
-          description: meta['description']?.toString() ?? '',
-          count: int.tryParse('${meta['total']}'),
-        );
+      for (final (key, idKey, label, isSeries) in const [
+        ('seasons_list', 'season_id', '合集', false),
+        ('series_list', 'series_id', '系列', true),
+      ]) {
+        for (final entry in (items[key] as List? ?? const [])) {
+          final meta = entry is Map ? entry['meta'] : null;
+          if (meta is! Map) continue;
+          final id = meta[idKey]?.toString() ?? '';
+          if (id.isEmpty) continue;
+          collections['$key/$id'] = (
+            isSeries: isSeries,
+            id: id,
+            title: (meta['title'] ?? meta['name'] ?? label).toString(),
+            cover: _normalizeImageUrl(meta['cover']?.toString() ?? ''),
+            description: meta['description']?.toString() ?? '',
+            count: int.tryParse('${meta['total']}'),
+          );
+        }
       }
       if (!_hasNextBilibiliCollectionPage(items['page'], page)) {
         return collections.values.toList();
@@ -9006,9 +9012,23 @@ class PluginRuntimeService {
     final songs = <String, PluginSearchSong>{};
     for (var page = 1; ; page++) {
       final data = await _getBilibiliSpaceData(
-        mid, '/x/polymer/web-space/seasons_archives_list',
-        {'mid': mid, 'season_id': collection.id, 'page_num': '$page', 'page_size': '50'},
-        'B 站合集作品',
+        mid,
+        collection.isSeries
+            ? '/x/series/archives'
+            : '/x/polymer/web-space/seasons_archives_list',
+        {
+          'mid': mid,
+          if (collection.isSeries) ...{
+            'series_id': collection.id,
+            'pn': '$page',
+            'ps': '50',
+          } else ...{
+            'season_id': collection.id,
+            'page_num': '$page',
+            'page_size': '50',
+          },
+        },
+        collection.isSeries ? 'B 站系列作品' : 'B 站合集作品',
       );
       final archives = data['archives'];
       if (archives is! List) throw Exception('B 站返回了无效的合集作品');
@@ -9040,8 +9060,8 @@ class PluginRuntimeService {
 
   static bool _hasNextBilibiliCollectionPage(dynamic info, int page) {
     if (info is Map) {
-      final number = int.tryParse('${info['page_num']}');
-      final size = int.tryParse('${info['page_size']}');
+      final number = int.tryParse('${info['page_num'] ?? info['num']}');
+      final size = int.tryParse('${info['page_size'] ?? info['size']}');
       final total = int.tryParse('${info['total']}');
       if (number == page && size != null && size > 0 && total != null && total >= 0) {
         return page * size < total;
