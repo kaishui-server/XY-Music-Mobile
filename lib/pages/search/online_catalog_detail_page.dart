@@ -179,7 +179,13 @@ class _OnlineCatalogDetailPageState
   Widget _buildBilibiliHero() {
     final profile = _bilibiliProfile;
     final raw = widget.bilibiliArtist!.artist.rawData;
-    final followers = profile?.followers ?? (raw['fans'] ?? raw['follower']);
+    final followers =
+        profile?.followers ?? int.tryParse('${raw['fans'] ?? raw['follower']}');
+    final followerCount = followers == null
+        ? '—'
+        : followers > 9999
+        ? '${(followers / 10000).toStringAsFixed(1)}w'
+        : '$followers';
     final posts = !_loading && _error == null
         ? _songs.length
         : profile?.posts ?? (raw['worksNum'] ?? raw['videos']);
@@ -209,7 +215,7 @@ class _OnlineCatalogDetailPageState
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   textAlign: TextAlign.center,
-                  style: theme.textTheme.bodyMedium?.copyWith(
+                  style: theme.textTheme.titleMedium?.copyWith(
                     fontWeight: FontWeight.normal,
                   ),
                 ),
@@ -222,22 +228,15 @@ class _OnlineCatalogDetailPageState
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Wrap(
-                  spacing: 16,
-                  runSpacing: 4,
+                  spacing: 28,
+                  runSpacing: 8,
                   children: [
-                    Text('粉丝 ${followers ?? '—'}'),
-                    Text('作品 ${posts ?? '—'}'),
+                    _BilibiliStat(value: followerCount, label: '粉丝'),
+                    _BilibiliStat(value: '${posts ?? '—'}', label: '作品'),
                   ],
                 ),
-                const SizedBox(height: 8),
-                Text(
-                  bio.trim().isEmpty ? '暂无简介' : bio.trim(),
-                  maxLines: 4,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                ),
+                const SizedBox(height: 10),
+                _BilibiliBio(text: bio.trim().isEmpty ? '暂无简介' : bio.trim()),
               ],
             ),
           ),
@@ -847,6 +846,112 @@ class _LoadError extends StatelessWidget {
           OutlinedButton(onPressed: onRetry, child: const Text('重试')),
         ],
       ),
+    );
+  }
+}
+
+class _BilibiliStat extends StatelessWidget {
+  const _BilibiliStat({required this.value, required this.label});
+
+  final String value;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          value,
+          style: theme.textTheme.titleMedium?.copyWith(
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+        Text(
+          label,
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _BilibiliBio extends StatelessWidget {
+  const _BilibiliBio({required this.text});
+
+  static const _maxLines = 3;
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final style = theme.textTheme.bodySmall?.copyWith(
+      color: theme.colorScheme.onSurfaceVariant,
+    );
+    final more = TextSpan(
+      text: '查看更多',
+      style: TextStyle(color: theme.colorScheme.primary),
+    );
+    TextSpan preview(String prefix) =>
+        TextSpan(text: '$prefix...', style: style, children: [more]);
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final painter = TextPainter(
+          textDirection: Directionality.of(context),
+          textScaler: MediaQuery.textScalerOf(context),
+          maxLines: _maxLines,
+        );
+        bool fits(TextSpan span) {
+          painter.text = span;
+          painter.layout(maxWidth: constraints.maxWidth);
+          return !painter.didExceedMaxLines;
+        }
+
+        try {
+          if (fits(TextSpan(text: text, style: style))) {
+            return Text(text, style: style);
+          }
+          final characters = text.characters.toList();
+          var low = 0;
+          var high = characters.length;
+          while (low < high) {
+            final mid = (low + high + 1) ~/ 2;
+            final prefix = characters.take(mid).join().trimRight();
+            if (fits(preview(prefix))) {
+              low = mid;
+            } else {
+              high = mid - 1;
+            }
+          }
+          final span = preview(characters.take(low).join().trimRight());
+          return InkWell(
+            onTap: () => showDialog<void>(
+              context: context,
+              builder: (context) => AlertDialog(
+                title: const Text('作者简介'),
+                content: SingleChildScrollView(child: SelectableText(text)),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.of(context).pop(),
+                    child: const Text('关闭'),
+                  ),
+                ],
+              ),
+            ),
+            child: Text.rich(
+              span,
+              maxLines: _maxLines,
+              overflow: TextOverflow.ellipsis,
+            ),
+          );
+        } finally {
+          painter.dispose();
+        }
+      },
     );
   }
 }
