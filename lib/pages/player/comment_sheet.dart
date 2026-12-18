@@ -24,6 +24,8 @@ class CommentSheet extends ConsumerStatefulWidget {
 class _CommentSheetState extends ConsumerState<CommentSheet> {
   List<CommentItem> _comments = [];
   int _page = 1;
+  String? _nextCursor;
+  int _requestGeneration = 0;
   bool _isEnd = false;
   bool _loading = false;
   bool _loadingMore = false;
@@ -74,6 +76,10 @@ class _CommentSheetState extends ConsumerState<CommentSheet> {
   }
 
   Future<void> _fetch(int page) async {
+    if (page == 1) _requestGeneration++;
+    final generation = _requestGeneration;
+    final sortMode = _sortMode;
+    final cursor = page == 1 ? null : _nextCursor;
     final song = widget.song;
     final pluginId = song.pluginId?.trim() ?? '';
     final pluginData = song.pluginData;
@@ -84,6 +90,7 @@ class _CommentSheetState extends ConsumerState<CommentSheet> {
     setState(() {
       if (page == 1) {
         _loading = true;
+        _loadingMore = false;
         _error = null;
         _unsupported = false;
       } else {
@@ -93,12 +100,12 @@ class _CommentSheetState extends ConsumerState<CommentSheet> {
     });
     try {
       final plugins = await ref.read(enabledMusicPluginsProvider.future);
-      if (!mounted) return;
+      if (!mounted || generation != _requestGeneration) return;
       final plugin = plugins
           .where((p) => p.id == pluginId)
           .firstOrNull;
       if (plugin == null) {
-        if (!mounted) return;
+        if (!mounted || generation != _requestGeneration) return;
         setState(() {
           _loading = false;
           _loadingMore = false;
@@ -119,16 +126,17 @@ class _CommentSheetState extends ConsumerState<CommentSheet> {
         pluginData: pluginData,
         runtime: ref.read(pluginRuntimeProvider),
         page: page,
+        cursor: cursor,
         // 排序交给服务端（sort=hot/new/recommend），本地不再重排：
         // 分页拉取时本地排序会让「最多赞」的前几条永远来自已加载的部分。
-        sort: switch (_sortMode) {
+        sort: switch (sortMode) {
           1 => CommentSort.latest,
           2 => CommentSort.recommended,
           _ => CommentSort.hot,
         },
       );
       if (result == null) {
-        if (!mounted) return;
+        if (!mounted || generation != _requestGeneration) return;
         setState(() {
           _loading = false;
           _loadingMore = false;
@@ -137,12 +145,13 @@ class _CommentSheetState extends ConsumerState<CommentSheet> {
         });
         return;
       }
-      if (!mounted) return;
+      if (!mounted || generation != _requestGeneration) return;
       setState(() {
         if (page == 1) {
-          _comments = result.items;
+          _comments = [...result.items];
           _expandedReplies.clear();
           _replyItems.clear();
+          _replyPage.clear();
           _replyEnd.clear();
           _replyLoading.clear();
           _replyError.clear();
@@ -160,12 +169,13 @@ class _CommentSheetState extends ConsumerState<CommentSheet> {
           }
         }
         _page = page;
+        _nextCursor = result.nextCursor;
         _isEnd = result.isEnd || result.items.isEmpty;
         _loading = false;
         _loadingMore = false;
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || generation != _requestGeneration) return;
       setState(() {
         _loading = false;
         _loadingMore = false;

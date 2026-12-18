@@ -25,6 +25,7 @@
 // 调用方展示可重试的错误态。
 import 'dart:convert';
 
+import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 
 import 'plugin_runtime.dart';
@@ -198,9 +199,10 @@ class CommentItem {
 
 /// 评论分页结果。
 class CommentPage {
-  const CommentPage({required this.items, required this.isEnd});
+  const CommentPage({required this.items, required this.isEnd, this.nextCursor});
   final List<CommentItem> items;
   final bool isEnd;
+  final String? nextCursor;
 }
 
 /// 拉取一页主评论。
@@ -212,6 +214,7 @@ Future<CommentPage?> fetchSongComments({
   required Map<String, dynamic> pluginData,
   PluginRuntimeService? runtime,
   int page = 1,
+  String? cursor,
   CommentSort sort = CommentSort.hot,
 }) async {
   final lxInfo = pluginData['lx'];
@@ -224,7 +227,7 @@ Future<CommentPage?> fetchSongComments({
       isBilibiliPluginSource(plugin)) {
     final aid = await _bilibiliCommentAid(musicItem);
     if (aid == null) return null;
-    return _fetchBilibiliCommentPage(aid, page: page, sort: sort);
+    return _fetchBilibiliCommentPage(aid, page: page, sort: sort, cursor: cursor);
   }
 
   // 1) MusicFree 插件自带评论优先：插件明确返回（即便为空）即不再走平台接口。
@@ -373,13 +376,21 @@ Future<String?> _bilibiliCommentAid(Map<String, dynamic> item) async {
   return _digits(_textOf(data['aid']));
 }
 
-Future<Map> _bilibiliCommentData(String path, Map<String, String> params) async {
+Future<Map> _bilibiliCommentData(
+  String path,
+  Map<String, String> params, {
+  bool allowAnonymousNav = false,
+}) async {
   final uri = Uri.https('api.bilibili.com', path, params);
   final result = await _httpJson('GET', uri.toString(), headers: {
     'User-Agent': _uaChrome,
-    'Referer': 'https://www.bilibili.com/',
+    'Referer': params['oid'] == null
+        ? 'https://www.bilibili.com/'
+        : "https://www.bilibili.com/video/av${params['oid']}/",
   });
-  if (result is Map && result['code'] == 0 && result['data'] is Map) {
+  if (result is Map &&
+      (result['code'] == 0 || (allowAnonymousNav && result['code'] == -101)) &&
+      result['data'] is Map) {
     return result['data'] as Map;
   }
   final message = result is Map ? result['message'] : null;
@@ -388,23 +399,82 @@ Future<Map> _bilibiliCommentData(String path, Map<String, String> params) async 
       : 'B 站评论加载失败：$message');
 }
 
+const _bilibiliWbiOrder = [
+  46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+  27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
+];
+
+({String key, DateTime expires})? _bilibiliWbiKey;
+
+Future<Map<String, String>> _signBilibiliCommentParams(
+  Map<String, String> params,
+) async {
+  final now = DateTime.now();
+  var cached = _bilibiliWbiKey;
+  if (cached == null || !now.isBefore(cached.expires)) {
+    final nav = await _bilibiliCommentData(
+      '/x/web-interface/nav', {}, allowAnonymousNav: true,
+    );
+    final images = nav['wbi_img'];
+    String keyPart(Object? url) {
+      final path = Uri.tryParse(url?.toString() ?? '')?.pathSegments;
+      return path == null || path.isEmpty ? '' : path.last.split('.').first;
+    }
+
+    final source = images is Map
+        ? keyPart(images['img_url']) + keyPart(images['sub_url'])
+        : '';
+    if (source.length < 64) {
+      throw const _CommentNetworkException('B 站评论签名信息缺失，请稍后重试');
+    }
+    cached = (
+      key: _bilibiliWbiOrder.map((index) => source[index]).join(),
+      expires: now.add(const Duration(hours: 1)),
+    );
+    _bilibiliWbiKey = cached;
+  }
+  final filter = RegExp(r"[!'()*]");
+  final signed = {
+    for (final entry in params.entries) entry.key: entry.value.replaceAll(filter, ''),
+    'wts': '${now.millisecondsSinceEpoch ~/ 1000}',
+  };
+  final keys = signed.keys.toList()..sort();
+  final query = keys
+      .map((key) => '$key=${Uri.encodeComponent(signed[key]!)}')
+      .join('&');
+  signed['w_rid'] = md5.convert(utf8.encode('$query${cached.key}')).toString();
+  return signed;
+}
+
 Future<CommentPage> _fetchBilibiliCommentPage(
   String aid, {
   required int page,
   String? root,
+  String? cursor,
   CommentSort sort = CommentSort.hot,
 }) async {
-  final data = await _bilibiliCommentData(
-    root == null ? '/x/v2/reply' : '/x/v2/reply/reply',
-    {
-      'type': '1',
-      'oid': aid,
-      'pn': '$page',
-      'ps': '$_pageSize',
-      if (root == null) 'sort': sort == CommentSort.latest ? '0' : '1',
-      'root': ?root,
-    },
-  );
+  if (root == null && page > 1 && (cursor == null || cursor.isEmpty)) {
+    return const CommentPage(items: [], isEnd: true);
+  }
+  final data = root == null
+      ? await _bilibiliCommentData(
+          '/x/v2/reply/wbi/main',
+          await _signBilibiliCommentParams({
+            'type': '1',
+            'oid': aid,
+            'mode': sort == CommentSort.latest ? '2' : '3',
+            'pagination_str': jsonEncode({'offset': cursor ?? ''}),
+            'plat': '1',
+            'web_location': '1315875',
+          }),
+        )
+      : await _bilibiliCommentData('/x/v2/reply/reply', {
+          'type': '1',
+          'oid': aid,
+          'pn': '$page',
+          'ps': '$_pageSize',
+          'root': root,
+        });
   CommentItem mapReply(Map reply) {
     final member = reply['member'];
     final content = reply['content'];
@@ -424,6 +494,13 @@ Future<CommentPage> _fetchBilibiliCommentPage(
   }
   final raw = data['replies'];
   final items = raw is List ? raw.whereType<Map>().map(mapReply).toList() : <CommentItem>[];
+  if (root == null) {
+    final state = data['cursor'];
+    final pagination = state is Map ? state['pagination_reply'] : null;
+    final next = pagination is Map ? _textOf(pagination['next_offset']) : null;
+    final end = state is! Map || state['is_end'] == true || next == null || next == cursor;
+    return CommentPage(items: items, isEnd: end, nextCursor: end ? null : next);
+  }
   final info = data['page'];
   final size = info is Map ? _asInt(info['size']) ?? _pageSize : _pageSize;
   final count = info is Map ? _asInt(info['count'] ?? info['acount']) : null;
