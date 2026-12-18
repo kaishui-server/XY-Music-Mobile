@@ -1,6 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
+import '../ui/xy_surface.dart';
+import 'predictive_back.dart';
+
 /// 设置项 → 子页面的「卡片展开」转场时长：正向 620ms、反向 460ms，
 /// 缓动 FastOutSlowIn（对齐 CurrentMusicX 的 PageContainerTransform：
 /// 展开 600ms / 收起 460ms）。
@@ -55,8 +58,9 @@ class SettingsExpandOriginRegistry {
       radius: radius,
     );
     _pendingAt = _now;
-    _pendingSource =
-        GoRouter.maybeOf(context)?.routerDelegate.currentConfiguration.uri.path;
+    _pendingSource = GoRouter.maybeOf(
+      context,
+    )?.routerDelegate.currentConfiguration.uri.path;
   }
 
   static void _clearPending() {
@@ -192,7 +196,8 @@ Widget xySettingsExpandTransition(
   Widget child,
   SettingsExpandOrigin? origin,
 ) {
-  return AnimatedBuilder(
+  final route = ModalRoute.of(context);
+  final pageTransition = AnimatedBuilder(
     animation: animation,
     child: RepaintBoundary(child: child),
     builder: (context, child) {
@@ -220,12 +225,18 @@ Widget xySettingsExpandTransition(
           // 矩形之外什么都不画，留给根页露出。
           return ClipPath(
             clipper: _ExpandingRectClipper(rect: rect, radius: radius),
-            child: page,
+            child: XyRouteBackground(child: page),
           );
         },
       );
     },
   );
+  if (route is PageRoute<dynamic> &&
+      xyPredictiveBackEnabled &&
+      xyPredictiveBackSupported) {
+    return XyPredictiveBackScope(child: pageTransition);
+  }
+  return pageTransition;
 }
 
 /// 设置根页被展开详情页覆盖时的二级转场：按同一矩形做**挖洞互补裁剪**——
@@ -240,6 +251,7 @@ Widget xySettingsRootCoverTransition(
   Animation<double> secondaryAnimation,
   Widget child,
 ) {
+  final route = ModalRoute.of(context);
   return AnimatedBuilder(
     animation: secondaryAnimation,
     child: child,
@@ -256,9 +268,9 @@ Widget xySettingsRootCoverTransition(
       // 非展开覆盖（普通页面盖在设置根页上）：布尔阶跃显隐——0 值时 Opacity
       // 直接跳过绘制，不产生每帧 saveLayer 的合成开销。
       if (origin == null) {
+        if (route?.popGestureInProgress == true) return child!;
         final hidden =
-            secondary.status == AnimationStatus.forward ||
-            secondary.value >= 1;
+            secondary.status == AnimationStatus.forward || secondary.value >= 1;
         return Opacity(opacity: hidden ? 0.0 : 1.0, child: child);
       }
       final t = Curves.fastOutSlowIn.transform(secondary.value.clamp(0.0, 1.0));
@@ -312,8 +324,9 @@ class _HoleRoundedRectClipper extends CustomClipper<Path> {
     final effective = radius.clamp(0.0, rect.shortestSide / 2);
     final hole = radius <= .5
         ? (Path()..addRect(rect))
-        : (Path()
-          ..addRRect(RRect.fromRectAndRadius(rect, Radius.circular(effective))));
+        : (Path()..addRRect(
+            RRect.fromRectAndRadius(rect, Radius.circular(effective)),
+          ));
     return Path.combine(PathOperation.difference, outer, hole);
   }
 

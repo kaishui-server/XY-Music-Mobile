@@ -79,18 +79,41 @@ class XyBackgroundScope extends InheritedWidget {
     super.key,
     required this.path,
     required this.image,
+    required this.layer,
     required super.child,
   });
 
   final String path;
   final ui.Image? image;
+  final Widget layer;
 
   static XyBackgroundScope? maybeOf(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<XyBackgroundScope>();
 
   @override
   bool updateShouldNotify(XyBackgroundScope oldWidget) =>
-      path != oldWidget.path || !identical(image, oldWidget.image);
+      path != oldWidget.path ||
+      !identical(image, oldWidget.image) ||
+      !identical(layer, oldWidget.layer);
+}
+
+/// 跟随页面卡片一起移动或裁剪的主题背景。
+class XyRouteBackground extends StatelessWidget {
+  const XyRouteBackground({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final layer = XyBackgroundScope.maybeOf(context)?.layer;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        layer ?? ColoredBox(color: Theme.of(context).colorScheme.surface),
+        child,
+      ],
+    );
+  }
 }
 
 /// 应用级背景。用户选择的图片只保存在本机应用目录，不会上传到服务器。
@@ -262,6 +285,7 @@ class _XyAppBackgroundState extends State<XyAppBackground> {
         XyBackgroundScope(
           path: widget.imagePath.trim(),
           image: _layerImage,
+          layer: _backgroundLayer!,
           child: widget.child,
         ),
       ],

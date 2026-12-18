@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../src/favorites/favorites_provider.dart';
 import '../../src/library/library_provider.dart';
+import '../../src/navigation/animated_page_route.dart';
 import '../../src/player/player_provider.dart';
 import '../../src/playlists/playlists_provider.dart';
 import '../../src/plugins/artist_avatar_resolver.dart';
@@ -147,7 +148,7 @@ class _OnlineCatalogDetailPageState
     if (!mounted) return;
     final author = _bilibiliProfile?.name ?? widget.title;
     await Navigator.of(context).push<void>(
-      MaterialPageRoute(
+      XyAnimatedPageRoute<void>(
         builder: (_) => OnlineCatalogDetailPage(
           title: collection.title,
           subtitle: collection.description,
@@ -464,8 +465,9 @@ class _OnlineCatalogDetailPageState
                           : Icons.search_rounded,
                     ),
                     onPressed: () {
-                      if (!_searchingPosts)
+                      if (!_searchingPosts) {
                         DefaultTabController.of(context).animateTo(0);
+                      }
                       setState(() {
                         _searchingPosts = !_searchingPosts;
                         _postQuery = '';

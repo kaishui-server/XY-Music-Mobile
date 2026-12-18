@@ -1,8 +1,11 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:xy_music/src/core/settings.dart';
 import 'package:xy_music/src/navigation/animated_page_route.dart';
+import 'package:xy_music/src/navigation/predictive_back.dart';
+import 'package:xy_music/src/ui/xy_surface.dart';
 
 /// 与 routes.dart 的 _instantPage 完全一致的页面构造方式。
 Page<void> _transitionPage(GoRouterState state, Widget child) =>
@@ -15,6 +18,52 @@ Page<void> _transitionPage(GoRouterState state, Widget child) =>
     );
 
 void main() {
+  testWidgets('预测返回保留背景，提交从当前进度退出', (tester) async {
+    final navigator = GlobalKey<NavigatorState>();
+    await tester.pumpWidget(
+      MaterialApp(
+        navigatorKey: navigator,
+        builder: (context, child) => XyAppBackground(child: child!),
+        home: const Scaffold(body: Text('上一页')),
+      ),
+    );
+    final route = XyAnimatedPageRoute<void>(
+      builder: (_) => const Scaffold(body: Text('当前页面')),
+    );
+    navigator.currentState!.push(route);
+    await tester.pumpAndSettle();
+
+    PredictiveBackEvent event(double progress) => PredictiveBackEvent.fromMap({
+      'progress': progress,
+      'swipeEdge': 0,
+      'touchOffset': [progress * 200, 200],
+    });
+    final binding =
+        tester.state(find.byType(XyPredictiveBackScope).last)
+            as WidgetsBindingObserver;
+    expect(binding.handleStartBackGesture(event(.1)), isTrue);
+    binding.handleUpdateBackGestureProgress(event(.65));
+    await tester.pump();
+    expect(find.byType(XyRouteBackground), findsOneWidget);
+    expect(find.text('上一页'), findsOneWidget);
+    binding.handleCancelBackGesture();
+    await tester.pumpAndSettle();
+    expect(route.animation!.value, 1);
+    expect(navigator.currentState!.userGestureInProgress, isFalse);
+
+    expect(binding.handleStartBackGesture(event(.1)), isTrue);
+    binding.handleUpdateBackGestureProgress(event(.7));
+    await tester.pump();
+    final before = route.animation!.value;
+    expect(before, lessThan(1));
+    binding.handleCommitBackGesture();
+    expect(route.animation!.value, closeTo(before, .001));
+    await tester.pumpAndSettle();
+    expect(find.text('当前页面'), findsNothing);
+    expect(find.text('上一页').hitTestable(), findsOneWidget);
+    expect(navigator.currentState!.userGestureInProgress, isFalse);
+  });
+
   for (final mode in PageTransitionMode.values) {
     testWidgets('$mode 模式动画落定后按钮仍可点击', (tester) async {
       xyPageTransitionMode = mode;

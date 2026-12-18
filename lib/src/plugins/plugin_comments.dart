@@ -402,7 +402,7 @@ Future<CommentPage> _fetchBilibiliCommentPage(
       'pn': '$page',
       'ps': '$_pageSize',
       if (root == null) 'sort': sort == CommentSort.latest ? '0' : '1',
-      if (root != null) 'root': root,
+      'root': ?root,
     },
   );
   CommentItem mapReply(Map reply) {

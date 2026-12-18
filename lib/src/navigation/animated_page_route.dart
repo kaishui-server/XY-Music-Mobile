@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../core/settings.dart';
+import '../ui/xy_surface.dart';
 import 'player_sheet_morph.dart';
 import 'predictive_back.dart';
 
@@ -100,6 +101,7 @@ Widget xyPageTransition(
       // 无关，统一走「随手指线性右移、露出下一层页面」的跟手形态，松手
       // 后由路由控制器补间（撤销回到原位 / 提交完成 pop）。
       if (_xyBackGestureDriving(route)) {
+        if (animation.value >= 1) return child!;
         return _XyBackGestureTransition(
           animation: animation,
           child: RepaintBoundary(child: child!),
@@ -210,7 +212,7 @@ class _XyBackGestureTransition extends StatelessWidget {
                 left: Radius.circular(radius),
               ),
               clipBehavior: radius > .5 ? Clip.antiAlias : Clip.none,
-              child: child,
+              child: XyRouteBackground(child: child),
             ),
             if (p > 0)
               IgnorePointer(
@@ -614,44 +616,6 @@ class XyPlayerSheetRoute<T> extends PageRouteBuilder<T> {
         curve: Curves.linear,
       ),
     );
-  }
-
-  /// 预测性返回提交（侧滑松手返回）：从手势当前进度续播收起动画。
-  ///
-  /// 基类 [TransitionRoute.handleCommitBackGesture] 在 `navigator.pop()`
-  /// 之后还会再判一次 controller 是否在动画：`didPop` 已经让它从当前值
-  /// 反向，基类随后又执行 `reverse(from: upperBound)`，把转场值强行拉
-  /// 回 1.0——这正是"松手后页面先弹回完整全屏、再重播一遍整段返回动画"
-  /// 的直接来源（形变面板每帧由 animation 值驱动，值回 1 即完整展开）。
-  /// 这里在基类处理完毕后把反向动画起点改回手势当前值：同一帧内完成，
-  /// 视觉位置连续，不重置到 1.0，也不新增 controller 或额外延迟帧。
-  @override
-  void handleCommitBackGesture() {
-    // pop/收起已由其他路径发起（面板拖拽收起、上一次返回事件的重复
-    // 提交）：路由在退出动画期间仍是 isCurrent（`pop` 状态算 isPresent），
-    // 框架默认的 navigator.pop() 会第二次 pop 并落到下一层路由——表现为
-    // 一次返回手势连退两页。这里必须直接吞掉。
-    if (_popIssued || _dismissing) {
-      // 不重复 pop，但要把可能悬空的全局用户手势计数收尾：控制器已静止
-      // 却停在 reverse 上，说明框架挂在 dismissed 上的收尾回调
-      // （didStopUserGesture）永远不会执行，Navigator 的
-      // userGestureInProgress 会永久为 true——此后所有路由的
-      // popGestureInProgress 恒为 true，预返回手势被当成上一个手势的余波
-      // 整体吸收，侧滑返回只生效一次。写终点值让状态真正落定即可。
-      final stale = isActive ? this.controller : null;
-      if (stale != null &&
-          !stale.isAnimating &&
-          stale.status == AnimationStatus.reverse) {
-        stale.value = 0;
-      }
-      return;
-    }
-    final controller = this.controller;
-    final from = controller?.value ?? 1.0;
-    super.handleCommitBackGesture();
-    if (controller != null && controller.isAnimating && from > 0 && from < 1) {
-      controller.reverse(from: from);
-    }
   }
 
   @override

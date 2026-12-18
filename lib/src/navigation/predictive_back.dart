@@ -11,6 +11,26 @@ import '../logging/app_log_store.dart';
 /// 关闭时路由层不再向系统注册手势监听，侧滑退回系统默认的「直接返回」。
 bool xyPredictiveBackEnabled = true;
 
+/// 让路由的 didPop 从当前进度继续反向，避免框架把控制器重置到全屏。
+void xyCommitPredictiveBack(PageRoute<dynamic> route) {
+  final navigator = route.navigator;
+  if (navigator == null || !route.isCurrent) return;
+  final animation = route.animation;
+  navigator.pop();
+  if (animation == null || !animation.isAnimating) {
+    if (navigator.userGestureInProgress) navigator.didStopUserGesture();
+    return;
+  }
+
+  void finish(AnimationStatus status) {
+    if (status != AnimationStatus.dismissed) return;
+    animation.removeStatusListener(finish);
+    if (navigator.userGestureInProgress) navigator.didStopUserGesture();
+  }
+
+  animation.addStatusListener(finish);
+}
+
 /// 预测性返回松手后的补间路由。系统会在 commit/cancel 回调刚触发时关闭
 /// `popGestureInProgress`，但路由动画仍在从当前手势进度继续运行。保留这个
 /// 引用可以让转场继续使用跟手位移，避免松手瞬间切回普通页面动画而重播。
@@ -285,7 +305,10 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
     if (route == null) return false;
     // 系统可能在快速侧滑时还没来得及更新 popGestureEnabled。只要当前路由
     // 仍在栈顶且存在上一页，就提前接管，保证快速返回也能进入跟手动画。
-    return route.isCurrent && route.navigator?.canPop() == true;
+    return route.isCurrent &&
+        !route.willHandlePopInternally &&
+        route.popDisposition == RoutePopDisposition.pop &&
+        route.navigator?.canPop() == true;
   }
 
   /// 修复系统返回手势计数的残留。
@@ -558,7 +581,7 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
     final route = _route;
     if (route == null || !route.popGestureInProgress) return;
     _keepPredictiveTransitionDuringSettle(route);
-    route.handleCommitBackGesture();
+    xyCommitPredictiveBack(route);
     // 提交后路由随即出栈，overlay 条目随路由销毁一并移除，无需还原。
   }
 
