@@ -2306,17 +2306,20 @@ class _InstallPanel extends StatelessWidget {
           const SizedBox(height: 6),
           // 关闭时（默认）同 ID 插件的新内容版本更低则不覆盖，避免多个
           // 订阅源互相覆盖；开启后始终以最新拉取的内容覆盖。
-          SwitchListTile.adaptive(
-            value: skipVersionCheck,
-            onChanged: busy ? null : onSkipVersionCheckChanged,
-            contentPadding: EdgeInsets.zero,
-            dense: true,
-            title: const Text('安装插件不校验版本', style: TextStyle(fontSize: 14)),
-            subtitle: Text(
-              '开启后新内容始终覆盖同 ID 插件（可能被低版本订阅源覆盖）',
-              style: TextStyle(
-                fontSize: 11,
-                color: Theme.of(context).colorScheme.onSurfaceVariant,
+          Material(
+            type: MaterialType.transparency,
+            child: SwitchListTile.adaptive(
+              value: skipVersionCheck,
+              onChanged: busy ? null : onSkipVersionCheckChanged,
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              title: const Text('安装插件不校验版本', style: TextStyle(fontSize: 14)),
+              subtitle: Text(
+                '开启后新内容始终覆盖同 ID 插件（可能被低版本订阅源覆盖）',
+                style: TextStyle(
+                  fontSize: 11,
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
               ),
             ),
           ),

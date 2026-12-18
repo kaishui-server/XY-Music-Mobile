@@ -86,7 +86,7 @@ class _OnlineCatalogDetailPageState
   BilibiliArtistProfile? _bilibiliProfile;
   BilibiliArtistPublicStats? _bilibiliPublicStats;
   List<BilibiliCollection> _collections = const [];
-  bool _collectionsFailed = false;
+  String? _collectionsError;
   bool _searchingPosts = false;
   String _postQuery = '';
 
@@ -151,9 +151,20 @@ class _OnlineCatalogDetailPageState
         artist.plugin,
         artist.artist,
       );
-      if (mounted) setState(() => _collections = collections);
-    } catch (_) {
-      if (mounted) setState(() => _collectionsFailed = true);
+      if (mounted) {
+        setState(() {
+          _collections = collections;
+          _collectionsError = null;
+        });
+      }
+    } catch (error) {
+      if (!mounted) return;
+      final detail = error.toString().replaceFirst('Exception: ', '');
+      setState(() {
+        _collectionsError = detail.contains('未提供')
+            ? '当前插件不支持合集和系列，请更新哔哩哔哩Pro'
+            : '合集和系列加载失败';
+      });
     }
   }
 
@@ -523,18 +534,19 @@ class _OnlineCatalogDetailPageState
                             ],
                           ),
                         ),
-                        if (_collectionsFailed)
-                          IconButton(
-                            tooltip: '重新加载合集和系列',
-                            icon: const Icon(Icons.refresh_rounded),
-                            onPressed: () {
-                              setState(() => _collectionsFailed = false);
-                              unawaited(_loadBilibiliCollections());
-                            },
-                          ),
                       ],
                     ),
                   ),
+                  if (_collectionsError case final message?)
+                    TextButton.icon(
+                      onPressed: () {
+                        setState(() => _collectionsError = null);
+                        unawaited(_loadBilibiliProfile());
+                        unawaited(_loadBilibiliCollections());
+                      },
+                      icon: const Icon(Icons.refresh_rounded, size: 18),
+                      label: Text(message),
+                    ),
                   Expanded(
                     child: TabBarView(
                       children: [

@@ -11,24 +11,40 @@ import '../logging/app_log_store.dart';
 /// 关闭时路由层不再向系统注册手势监听，侧滑退回系统默认的「直接返回」。
 bool xyPredictiveBackEnabled = true;
 
-/// 让路由的 didPop 从当前进度继续反向，避免框架把控制器重置到全屏。
+PageRoute<dynamic>? _predictiveBackExitRoute;
+_XyPredictiveBackScopeState? _predictiveBackOwner;
+
+/// 从当前进度提交一次返回，并在该路由离场期间吸收重复的系统返回。
 void xyCommitPredictiveBack(PageRoute<dynamic> route) {
   final navigator = route.navigator;
-  if (navigator == null || !route.isCurrent) return;
+  if (navigator == null || !route.isCurrent || _predictiveBackExitRoute != null)
+    return;
   final animation = route.animation;
+  _predictiveBackExitRoute = route;
+  _markBackGestureCommitted();
+
+  void finish() {
+    if (identical(_predictiveBackExitRoute, route)) {
+      _predictiveBackExitRoute = null;
+      _markBackGestureCommitted();
+    }
+    if (navigator.mounted && navigator.userGestureInProgress) {
+      navigator.didStopUserGesture();
+    }
+  }
+
   navigator.pop();
   if (animation == null || !animation.isAnimating) {
-    if (navigator.userGestureInProgress) navigator.didStopUserGesture();
+    finish();
     return;
   }
-
-  void finish(AnimationStatus status) {
+  void onStatus(AnimationStatus status) {
     if (status != AnimationStatus.dismissed) return;
-    animation.removeStatusListener(finish);
-    if (navigator.userGestureInProgress) navigator.didStopUserGesture();
+    animation.removeStatusListener(onStatus);
+    finish();
   }
 
-  animation.addStatusListener(finish);
+  animation.addStatusListener(onStatus);
 }
 
 /// 预测性返回松手后的补间路由。系统会在 commit/cancel 回调刚触发时关闭
@@ -98,7 +114,7 @@ bool withinPhantomBackGestureWindow() {
 
 /// 记录一次「真实接管的 commit」，开启兜底吸收窗口。
 ///
-/// 唯一调用点是 [handleCommitBackGesture] 的真实接管路径。吸收路径与
+/// 仅在真实返回提交及该路由退场落定时记录。吸收路径与
 /// cancel 路径一律不调用，因此窗口不会被补发事件、也不会被取消手势
 /// 自我续期（旧版把 mark 放在 cancel 开头，ACE5 日志里窗口被续到 3.4 秒）。
 void _markBackGestureCommitted() {
@@ -153,7 +169,14 @@ class _PhantomBackGestureAbsorber with WidgetsBindingObserver {
   @override
   bool handleStartBackGesture(PredictiveBackEvent backEvent) {
     if (backEvent.isButtonEvent) return false;
-    return withinPhantomBackGestureWindow();
+    return _predictiveBackExitRoute != null || withinPhantomBackGestureWindow();
+  }
+
+  @override
+  Future<bool> didPopRoute() async {
+    // 部分系统会在预测返回提交后再发一个旧式 popRoute。
+    return xyPredictiveBackSupported &&
+        (_predictiveBackExitRoute != null || withinPhantomBackGestureWindow());
   }
 }
 
@@ -298,6 +321,22 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
     _route = route is PageRoute<dynamic> ? route : null;
   }
 
+  bool _isForeground(PageRoute<dynamic> route) {
+    if (!route.isCurrent) return false;
+    // 分支 Navigator 的栈顶仍可能被根 Navigator 的另一页覆盖。
+    // 上层路由不在前台时，分支不能同时提交同一次手势。
+    var navigator = route.navigator;
+    while (navigator != null) {
+      final parent = ModalRoute.of(navigator.context);
+      if (parent == null) break;
+      if (!parent.isCurrent) return false;
+      final outer = parent.navigator;
+      if (identical(outer, navigator)) break;
+      navigator = outer;
+    }
+    return true;
+  }
+
   /// 本次手势是否该由当前路由接管：必须仍在栈顶，且没有被 PopScope、
   /// 内部 pop 拦截等条件否决（复用 Flutter 自身的 popGestureEnabled 判定，
   /// 与系统侧滑语义保持一致）。
@@ -306,7 +345,7 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
     if (route == null) return false;
     // 系统可能在快速侧滑时还没来得及更新 popGestureEnabled。只要当前路由
     // 仍在栈顶且存在上一页，就提前接管，保证快速返回也能进入跟手动画。
-    return route.isCurrent &&
+    return _isForeground(route) &&
         !route.willHandlePopInternally &&
         route.popDisposition == RoutePopDisposition.pop &&
         route.navigator?.canPop() == true;
@@ -377,12 +416,20 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
     // 驱动跟手，也不该替别人的退出动画吸收手势——放行后若栈顶确实无人
     // 认领（栈顶是对话框等没有 scope 的路由），binding 的 handlePopRoute
     // 兜底才是正确出路。
-    if (!route.isCurrent) {
+    if (!_isForeground(route)) {
       _logGesture('start.out', extra: 'branch=not-current');
       return false;
     }
     // 先修掉上一次手势遗留的全局计数，再判定是否处于退出态（见方法注释）。
-    _healStaleUserGesture(route);
+    final owner = _predictiveBackOwner;
+    if (owner != null &&
+        !identical(owner, this) &&
+        owner._route != null &&
+        owner._isForeground(owner._route!)) {
+      return false;
+    }
+    final exitInProgress = _predictiveBackExitRoute != null;
+    if (!exitInProgress) _healStaleUserGesture(route);
     // 路由正在退出动画中：pop 已提交后框架会保持用户手势标记
     // （popGestureInProgress）直到动画播完；反向状态判定额外覆盖非预测性
     // 路径发起的 pop（面板拖拽收起、代理 pop 等，用户手势标记为 false 时
@@ -390,6 +437,7 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
     // claimant 列表非空，阻断其 `handlePopRoute()` 兜底把下一层路由弹掉），
     // 不驱动控制器、不再 pop，让退出动画自行播完。
     final exiting =
+        exitInProgress ||
         route.popGestureInProgress ||
         route.animation?.status == AnimationStatus.reverse;
     // 兜底窗口（见文件头 _lastBackGestureCommittedAt）：只在真实 commit
@@ -464,6 +512,7 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
   }
 
   void _beginTracking(PageRoute<dynamic> route, PredictiveBackEvent event) {
+    _predictiveBackOwner = this;
     _gestureStartProgress = event.progress;
     _filter.reset();
     // ROM 的 start 可能带着已经累积的进度，首帧仍停在当前页。
@@ -520,7 +569,10 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
     _absorbWatchStart = null;
     _absorbFirstProgress = null;
     _beginTracking(route, backEvent);
-    _logGesture('heal.absorb', extra: 'raw=${backEvent.progress.toStringAsFixed(3)}');
+    _logGesture(
+      'heal.absorb',
+      extra: 'raw=${backEvent.progress.toStringAsFixed(3)}',
+    );
   }
 
   @override
@@ -539,7 +591,8 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
       _absorbWatchStart = null;
       return;
     }
-    if (_gestureCommitted) return;
+    if (_gestureCommitted || !identical(_predictiveBackOwner, this)) return;
+    _predictiveBackOwner = null;
     // 第一层：**cancel 不开窗**。取消意味着「用户改主意、很可能立刻重滑」，
     // 若在这里开窗，紧接着的重滑会被判成补发整段吞掉——这正是 ACE5 上
     // 「连滑三四次没反应」的主因之一。只有 commit（pop 已发生）才开窗。
@@ -562,14 +615,19 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
       _gestureCommitted = true;
       return;
     }
-    if (_gestureCommitted) return;
+    if (_gestureCommitted || !identical(_predictiveBackOwner, this)) return;
+    _predictiveBackOwner = null;
     _gestureCommitted = true;
     // 与 cancel 相反：只有真实接管的 commit 才开启兜底吸收窗口（commit 时
     // pop 已发生，窗口从这一刻起覆盖可能迟到、且旧 scope 已卸载的补发序列）。
-    _markBackGestureCommitted();
     final route = _route;
     if (route == null || !route.popGestureInProgress) return;
     _keepPredictiveTransitionDuringSettle(route);
+    if (!_canTakeOver) {
+      route.handleCancelBackGesture();
+      _restoreOverlayOpaqueWhenSettled();
+      return;
+    }
     xyCommitPredictiveBack(route);
     // 提交后路由随即出栈，overlay 条目随路由销毁一并移除，无需还原。
   }
@@ -685,6 +743,9 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
     if (identical(xyPredictiveBackSettlingRoute, _route)) {
       xyPredictiveBackSettlingRoute = null;
     }
+    if (identical(_predictiveBackOwner, this)) _predictiveBackOwner = null;
+    if (identical(_predictiveBackExitRoute, _route))
+      _predictiveBackExitRoute = null;
     WidgetsBinding.instance.removeObserver(this);
     // 兜底：手势被异常中断（路由重建、父级销毁）时还原不透明性，
     // 避免该路由此后一直以双层方式绘制。

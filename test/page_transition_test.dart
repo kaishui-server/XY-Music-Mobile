@@ -19,14 +19,21 @@ Page<void> _transitionPage(GoRouterState state, Widget child) =>
 
 void main() {
   testWidgets('预测返回保留背景，提交从当前进度退出', (tester) async {
+    ensurePhantomBackGestureAbsorber();
     final navigator = GlobalKey<NavigatorState>();
     await tester.pumpWidget(
       MaterialApp(
         navigatorKey: navigator,
         builder: (context, child) => XyAppBackground(child: child!),
-        home: const Scaffold(body: Text('上一页')),
+        home: const Scaffold(body: Text('起始页')),
       ),
     );
+    navigator.currentState!.push(
+      XyAnimatedPageRoute<void>(
+        builder: (_) => const Scaffold(body: Text('上一页')),
+      ),
+    );
+    await tester.pumpAndSettle();
     var mounts = 0;
     final route = XyAnimatedPageRoute<void>(
       builder: (_) => _TrackedPage(onInit: () => mounts++),
@@ -66,9 +73,13 @@ void main() {
     expect(before, lessThan(1));
     binding.handleCommitBackGesture();
     expect(route.animation!.value, closeTo(before, .001));
+    // 同一手势可能随后又经旧的系统返回通道到达。
+    expect(await tester.binding.handlePopRoute(), isTrue);
     await tester.pumpAndSettle();
     expect(find.text('当前页面'), findsNothing);
+    expect(await tester.binding.handlePopRoute(), isTrue);
     expect(find.text('上一页').hitTestable(), findsOneWidget);
+    expect(find.text('起始页'), findsNothing);
     expect(navigator.currentState!.userGestureInProgress, isFalse);
   });
 
@@ -98,6 +109,44 @@ void main() {
     expect(route.animation!.value, 1);
     navigator.currentState!.pop();
     await tester.pumpAndSettle();
+  });
+
+  testWidgets('根页面覆盖分支时，分支路由不重复接管返回', (tester) async {
+    final root = GlobalKey<NavigatorState>();
+    final branch = GlobalKey<NavigatorState>();
+    await tester.pumpWidget(
+      MaterialApp(
+        navigatorKey: root,
+        home: Navigator(
+          key: branch,
+          onGenerateRoute: (_) => MaterialPageRoute<void>(
+            builder: (_) => const Scaffold(body: Text('分支首页')),
+          ),
+        ),
+      ),
+    );
+    branch.currentState!.push(
+      XyAnimatedPageRoute<void>(
+        builder: (_) => const Scaffold(body: Text('分支详情')),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final branchScope =
+        tester.state(find.byType(XyPredictiveBackScope))
+            as WidgetsBindingObserver;
+    root.currentState!.push(
+      XyAnimatedPageRoute<void>(
+        builder: (_) => const Scaffold(body: Text('根导航覆盖页')),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final event = PredictiveBackEvent.fromMap({
+      'progress': .2,
+      'swipeEdge': 0,
+      'touchOffset': [40, 200],
+    });
+    expect(branchScope.handleStartBackGesture(event), isFalse);
+    expect(branch.currentState!.canPop(), isTrue);
   });
 
   for (final mode in PageTransitionMode.values) {
