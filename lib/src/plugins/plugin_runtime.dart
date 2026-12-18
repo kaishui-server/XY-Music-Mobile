@@ -8812,6 +8812,10 @@ class PluginRuntimeService {
     return PluginVideoSource(
       url: url,
       backupUrls: backups,
+      selectedQuality: value['selectedQuality']?.toString(),
+      availableQualities: (value['availableQualities'] as List? ?? const [])
+          .whereType<String>()
+          .toList(),
       headers: headers,
       mimeType: value['mimeType']?.toString().trim().isNotEmpty == true
           ? value['mimeType'].toString().trim()
@@ -9046,6 +9050,7 @@ class PluginRuntimeService {
             'artist': author,
             'album': collection.title,
             'duration': row['duration'],
+            'pubdate': row['pubdate'] ?? row['ctime'],
             'artwork': _normalizeImageUrl(row['pic']?.toString() ?? ''),
             'singerList': [{'id': mid, 'mid': mid, 'name': author}],
           };
@@ -9134,7 +9139,6 @@ class PluginRuntimeService {
         throw Exception('B 站主页投稿返回了无效分页数据');
       }
       expected ??= count;
-      if (count != expected) throw Exception('投稿数量已变化，请重试');
       for (final row in (batch as List? ?? const [])) {
         if (row is! Map) throw Exception('B 站返回了无效投稿');
         oid = row['id']?.toString() ?? '';
@@ -9161,16 +9165,18 @@ class PluginRuntimeService {
           ],
         });
       }
-      if (posts.length == expected) {
+      final stalled = oid.isEmpty || !cursors.add('$oid/$otype');
+      // B 站各页的合计可能来自不同缓存。优先跟随游标到末页，
+      // 用末页最新的总数检查是否还有稿件缺失。
+      if ((!more && posts.length >= count) ||
+          (stalled && posts.length >= count && posts.length >= expected)) {
         return [
           ...posts.values.where((row) => musicTids.contains(row['tid'])),
           ...posts.values.where((row) => !musicTids.contains(row['tid'])),
         ];
       }
-      if (posts.length > expected || !more || oid.isEmpty ||
-          !cursors.add('$oid/$otype')) {
-        final loaded = posts.length;
-        throw Exception('B 站投稿分页中断，已核对 $loaded/$expected 条');
+      if (!more || stalled) {
+        throw Exception('B 站投稿分页中断，已核对 ${posts.length}/$count 条');
       }
     }
   }

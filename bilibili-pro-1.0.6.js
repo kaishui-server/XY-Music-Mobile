@@ -1,0 +1,370 @@
+"use strict";
+
+// MusicFree plugin for Bilibili.
+// It uses Bilibili's public web APIs and does not require a server or login.
+// The plugin deliberately returns the original Bilibili media URL and the
+// Referer header required by Bilibili's CDN.
+
+const axios = require("axios");
+const CryptoJS = require("crypto-js");
+
+const API = "https://api.bilibili.com";
+const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/121 Safari/537.36";
+const PAGE_SIZE = 30;
+const HTTP_HEADERS = {
+  "user-agent": UA,
+  accept: "application/json, text/plain, */*",
+  "accept-language": "zh-CN,zh;q=0.9,en;q=0.8",
+};
+const SEARCH_HEADERS = {
+  ...HTTP_HEADERS,
+  origin: "https://search.bilibili.com",
+  referer: "https://search.bilibili.com/",
+};
+
+let anonymousCookie;
+let wbiKeys;
+let wbiKeysAt = 0;
+
+function imageUrl(value) {
+  if (!value) return "";
+  return String(value).startsWith("//") ? `https:${value}` : String(value);
+}
+
+function stripHtml(value) {
+  return String(value || "")
+    .replace(/<em class="keyword">/gi, "")
+    .replace(/<\/em>/gi, "")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
+}
+
+function seconds(value) {
+  if (typeof value === "number") return value;
+  if (typeof value !== "string") return 0;
+  return value.split(":").reduce((total, part) => total * 60 + Number(part || 0), 0);
+}
+
+function pageNumber(page) {
+  const value = Number(page);
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : 1;
+}
+
+async function request(path, options = {}) {
+  const response = await axios.get(`${API}${path}`, {
+    timeout: 15000,
+    ...options,
+  });
+  const body = response.data;
+  if (!body || body.code !== 0) {
+    throw new Error(body && body.message ? body.message : `Bilibili request failed: ${path}`);
+  }
+  return body.data;
+}
+
+async function getAnonymousCookie() {
+  if (anonymousCookie) return anonymousCookie;
+  const data = await request("/x/frontend/finger/spi", { headers: HTTP_HEADERS });
+  anonymousCookie = `buvid3=${data.b_3};buvid4=${data.b_4}`;
+  return anonymousCookie;
+}
+
+function mixinKey(source) {
+  const order = [46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+    27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48,
+    7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54, 21,
+    56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52];
+  return order.map((index) => source[index] || "").join("").slice(0, 32);
+}
+
+async function getWbiKeys() {
+  if (wbiKeys && Date.now() - wbiKeysAt < 12 * 60 * 60 * 1000) return wbiKeys;
+  let nav;
+  try {
+    const ts = Math.floor(Date.now() / 1000);
+    const ticket = CryptoJS.HmacSHA256(`ts${ts}`, "XgwSnGZ1p").toString(CryptoJS.enc.Hex);
+    const response = await axios.post(
+      `${API}/bapis/bilibili.api.ticket.v1.Ticket/GenWebTicket`,
+      null,
+      { params: { key_id: "ec02", hexsign: ticket, "context[ts]": ts, csrf: "" }, headers: HTTP_HEADERS, timeout: 15000 },
+    );
+    nav = response.data && response.data.data && response.data.data.nav;
+  } catch (_) {
+    // Older or restricted networks may still expose the public nav endpoint.
+    const fallback = await request("/x/web-interface/nav", { headers: HTTP_HEADERS });
+    nav = fallback && fallback.wbi_img;
+  }
+  if (nav && nav.img_url && nav.sub_url) nav = { img: nav.img_url, sub: nav.sub_url };
+  if (!nav || !nav.img || !nav.sub) throw new Error("Bilibili WBI keys unavailable");
+  const keyName = (url) => String(url).split("/").pop().split(".")[0];
+  wbiKeys = { img: keyName(nav.img), sub: keyName(nav.sub) };
+  wbiKeysAt = Date.now();
+  return wbiKeys;
+}
+
+async function signedParams(params) {
+  const keys = await getWbiKeys();
+  const query = Object.keys(params)
+    .sort()
+    .map((key) => {
+      let value = params[key];
+      if (typeof value === "string") value = value.replace(/[!'()*]/g, "");
+      return `${encodeURIComponent(key)}=${encodeURIComponent(value)}`;
+    })
+    .join("&");
+  return { ...params, w_rid: CryptoJS.MD5(`${query}${mixinKey(keys.img + keys.sub)}`).toString() };
+}
+
+function media(result) {
+  const title = stripHtml(result.title);
+  return {
+    id: result.cid || result.bvid || result.aid,
+    aid: result.aid,
+    bvid: result.bvid,
+    cid: result.cid,
+    title,
+    alias: (title.match(/《(.+?)》/) || [])[1],
+    artist: result.author || (result.owner && result.owner.name) || "",
+    mid: result.mid || (result.owner && result.owner.mid),
+    album: result.bvid || result.aid,
+    artwork: imageUrl(result.pic),
+    duration: seconds(result.duration),
+    pubdate: Number(result.pubdate || result.created) || undefined,
+    date: result.pubdate || result.created ? new Date(Number(result.pubdate || result.created) * 1000).toISOString().slice(0, 10) : "",
+    description: result.description || result.desc || "",
+    tags: typeof result.tag === "string" ? result.tag.split(",").filter(Boolean) : [],
+  };
+}
+
+async function searchBase(keyword, page, searchType) {
+  const cookie = await getAnonymousCookie();
+  const params = {
+    context: "", page: pageNumber(page), order: "", page_size: PAGE_SIZE,
+    keyword, duration: "", tids_1: "", tids_2: "", __refresh__: true,
+    _extra: "", highlight: 1, single_column: 0, platform: "pc",
+    from_source: "", search_type: searchType, dynamic_offset: 0,
+  };
+  return request("/x/web-interface/search/type", {
+    params,
+    headers: { ...SEARCH_HEADERS, cookie },
+  });
+}
+
+async function searchVideos(keyword, page) {
+  const result = await searchBase(keyword, page, "video");
+  return { isEnd: Number(result.numResults || 0) <= pageNumber(page) * PAGE_SIZE, data: (result.result || []).map(media) };
+}
+
+async function searchArtists(keyword, page) {
+  const result = await searchBase(keyword, page, "bili_user");
+  return {
+    isEnd: Number(result.numResults || 0) <= pageNumber(page) * PAGE_SIZE,
+    data: (result.result || []).map((item) => ({
+      id: item.mid,
+      mid: item.mid,
+      uid: item.mid,
+      userId: item.mid,
+      name: item.uname,
+      avatar: imageUrl(item.upic),
+      description: item.usign || "",
+      fans: item.fans,
+      worksNum: item.videos,
+      platform: "bilibili",
+    })),
+  };
+}
+
+async function getVideoView(item) {
+  const params = item.bvid ? { bvid: item.bvid } : { aid: item.aid || item.id };
+  return request("/x/web-interface/view", { params, headers: HTTP_HEADERS });
+}
+
+async function getArtistInfo(artistItem) {
+  const mid = artistItem.id || artistItem.mid;
+  const cookie = await getAnonymousCookie();
+  const params = await signedParams({
+    mid,
+    platform: "web",
+    web_location: 1550101,
+    dm_img_list: "[]",
+    dm_img_str: "V2ViR0wgMS4wIChPcGVuR0wgRVMgMi4wIENocm9taXVtKQ",
+    dm_cover_img_str: "QU5HTEUgKE5WSURJQSwgTlZJRElBIEdlRm9yY2UgR1RYIDE2NTAgKDB4MDAwMDFGOTEpIERpcmVjdDNEMTEgdnNfNV8wIHBzXzVfMCwgRDNEMTEpR29vZ2xlIEluYy4gKE5WSURJQS",
+    dm_img_inter: '{"ds":[],"wh":[0,0,0],"of":[0,0,0]}',
+    wts: Math.floor(Date.now() / 1000),
+  });
+  const data = await request("/x/space/wbi/acc/info", {
+    params,
+    headers: { ...HTTP_HEADERS, cookie, referer: `https://space.bilibili.com/${mid}/` },
+  });
+  return {
+    ...artistItem,
+    id: data.mid || mid,
+    mid: data.mid || mid,
+    uid: data.mid || mid,
+    userId: data.mid || mid,
+    name: data.name || artistItem.name,
+    avatar: imageUrl(data.face) || artistItem.avatar,
+    description: data.sign || artistItem.description || "",
+    level: data.level,
+    sex: data.sex,
+    birthday: data.birthday,
+    official: data.official,
+    vip: data.vip,
+    pendant: data.pendant,
+    liveRoom: data.live_room,
+    topPhoto: imageUrl(data.top_photo),
+  };
+}
+
+async function getArtistWorks(artistItem, page, type) {
+  if (type === "album" || pageNumber(page) > 1) return { isEnd: true, data: [] };
+  const mid = [artistItem.mid, artistItem.uid, artistItem.userId, artistItem.id]
+    .map((id) => String(id || "").trim())
+    .find((id) => /^[1-9]\d{0,15}$/.test(id));
+  if (!mid) throw new Error("无法确认该 UP 主的 B 站 UID");
+
+  // 个人空间「播放全部」按稿件 ID 续页，分页边界可能重复一个稿件。
+  const seen = new Set();
+  const musicPosts = [];
+  const otherPosts = [];
+  const musicTids = new Set([3, 28, 29, 30, 31, 59, 130, 193, 243]);
+  const cursors = new Set();
+  let cursor = {};
+  let total;
+  for (;;) {
+    const data = await request("/x/v2/medialist/resource/list", {
+      params: { type: 1, biz_id: mid, ps: 50, direction: "false", ...cursor },
+      headers: HTTP_HEADERS,
+    });
+    const count = data && data.total_count != null ? Number(data.total_count) : NaN;
+    const more = data && data.has_more;
+    const rows = data && data.media_list;
+    if (!Number.isSafeInteger(count) || count < 0 || typeof more !== "boolean" ||
+        (!Array.isArray(rows) && !(rows == null && count === 0 && !more))) {
+      throw new Error("B 站主页投稿返回了无效分页数据");
+    }
+    if (total === undefined) total = count;
+    for (const row of rows || []) {
+      if (!row || !row.id || !row.type || typeof row.title !== "string") {
+        throw new Error("B 站投稿缺少编号或标题");
+      }
+      const aid = String(row.id);
+      cursor = { oid: aid, otype: String(row.type) };
+      if (seen.has(aid)) continue;
+      seen.add(aid);
+      const post = media({
+        aid,
+        bvid: row.bv_id,
+        title: row.title,
+        author: (row.upper && row.upper.name) || artistItem.name,
+        mid: (row.upper && row.upper.mid) || mid,
+        pic: row.cover,
+        duration: row.duration,
+        pubdate: row.pubtime,
+        description: row.intro,
+      });
+      (musicTids.has(Number(row.tid)) ? musicPosts : otherPosts).push(post);
+    }
+    const cursorKey = cursor.oid + "/" + cursor.otype;
+    const stalled = !cursor.oid || cursors.has(cursorKey);
+    // 以游标和末页为准，允许不同页的合计来自不同缓存。
+    if ((!more && seen.size >= count) || (stalled && seen.size >= count && seen.size >= total)) {
+      return { isEnd: true, data: musicPosts.concat(otherPosts) };
+    }
+    if (!more || stalled) {
+      throw new Error("B 站投稿分页中断，已核对 " + seen.size + "/" + count + " 条");
+    }
+    cursors.add(cursorKey);
+  }
+}
+
+async function getMediaSource(item, quality) {
+  let cid = item.cid;
+  if (!cid) {
+    const view = await getVideoView(item);
+    cid = view.cid || (view.pages && view.pages[0] && view.pages[0].cid);
+  }
+  const params = { ...(item.bvid ? { bvid: item.bvid } : { aid: item.aid || item.id }), cid, fnval: 16, fnver: 0, fourk: 1 };
+  const data = await request("/x/player/playurl", { params, headers: HTTP_HEADERS });
+  const audios = data.dash && Array.isArray(data.dash.audio) ? [...data.dash.audio].sort((a, b) => a.bandwidth - b.bandwidth) : [];
+  const index = quality === "low" ? 0 : quality === "standard" ? 1 : quality === "high" ? 2 : 3;
+  const selected = audios[Math.min(index, Math.max(0, audios.length - 1))];
+  const url = selected ? (selected.baseUrl || selected.base_url) : data.durl && data.durl[0] && data.durl[0].url;
+  if (!url) throw new Error("Bilibili audio stream unavailable");
+  return {
+    url,
+    headers: { "user-agent": UA, referer: `https://www.bilibili.com/video/${item.bvid || `av${item.aid || item.id}`}` },
+  };
+}
+
+async function getMvSource(item, quality) {
+  const detail = item.cid ? item : await getVideoView(item);
+  const cid = detail.cid || (detail.pages && detail.pages[0] && detail.pages[0].cid);
+  if (!cid) throw new Error("B 站视频缺少 CID");
+  const bvid = detail.bvid || item.bvid;
+  const aid = detail.aid || item.aid || item.id;
+  const qn = { "1080P": 80, "720P": 64, "480P": 32, "360P": 16 }[quality] || 64;
+  const data = await request("/x/player/playurl", {
+    headers: HTTP_HEADERS,
+    params: { ...(bvid ? { bvid } : { aid }), cid, qn, fnval: 1 },
+  });
+  const segments = data.durl || [];
+  if (segments.length !== 1 || !segments[0].url) {
+    throw new Error("B 站未返回可直接播放的单段视频");
+  }
+  const labels = { 80: "1080P", 64: "720P", 32: "480P", 16: "360P" };
+  return {
+    url: segments[0].url,
+    backupUrls: segments[0].backup_url || [],
+    selectedQuality: labels[data.quality],
+    availableQualities: (data.accept_quality || []).map(id => labels[id]).filter(Boolean),
+    headers: { "User-Agent": UA, Referer: `https://www.bilibili.com/video/${bvid || "av" + aid}/` },
+  };
+}
+
+async function getMusicInfo(item) {
+  const detail = await getVideoView(item);
+  return media(detail);
+}
+
+async function getAlbumInfo(item) {
+  const detail = await getVideoView(item);
+  const pages = detail.pages || [];
+  const list = pages.length ? pages.map((part) => ({ ...media(detail), id: part.cid, cid: part.cid, title: part.part || detail.title, duration: seconds(part.duration) })) : [media(detail)];
+  return { isEnd: true, musicList: list, albumItem: { ...item, title: detail.title, artwork: imageUrl(detail.pic), description: detail.desc || "" } };
+}
+
+async function importMusicItem(urlLike) {
+  const text = String(urlLike || "");
+  const bvid = (text.match(/\bBV[a-zA-Z0-9]{10}\b/) || [])[0];
+  const aid = (text.match(/(?:av|aid[=/])([0-9]+)/i) || [])[1] || (/^\d+$/.test(text.trim()) ? text.trim() : "");
+  if (!bvid && !aid) return undefined;
+  return getMusicInfo({ id: bvid || aid, bvid, aid });
+}
+
+module.exports = {
+  id: "bilibili-home-complete",
+  platform: "哔哩哔哩Pro",
+  appVersion: ">=0.0",
+  version: "1.0.6",
+  author: "XYMusic-Firefox",
+  remark: "更强的哔哩哔哩插件，支持获取作者完整作品、合集等更多信息。音乐交流群656117919",
+  cacheControl: "no-cache",
+  primaryKey: ["id", "aid", "bvid", "cid"],
+  srcUrl: "",
+  hints: {
+    getArtistWorks: ["作者页按 UID 读取 B 站个人空间投稿列表。"],
+    importMusicItem: ["支持 B 站视频链接、BV 号、av 号或纯数字 aid。"],
+  },
+  supportedSearchType: ["music", "album", "artist"],
+  search: async (keyword, page, type) => (type === "artist" || type === "user") ? searchArtists(keyword, page) : searchVideos(keyword, page),
+  getArtistInfo,
+  getArtistWorks,
+  getMediaSource,
+  getMvSource,
+  getMusicInfo,
+  getAlbumInfo,
+  importMusicItem,
+};

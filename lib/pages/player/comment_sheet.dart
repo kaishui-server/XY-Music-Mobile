@@ -93,6 +93,7 @@ class _CommentSheetState extends ConsumerState<CommentSheet> {
     });
     try {
       final plugins = await ref.read(enabledMusicPluginsProvider.future);
+      if (!mounted) return;
       final plugin = plugins
           .where((p) => p.id == pluginId)
           .firstOrNull;
@@ -464,7 +465,12 @@ class _CommentSheetState extends ConsumerState<CommentSheet> {
               ),
             );
           }
-          return const SizedBox.shrink();
+          return Center(
+            child: TextButton(
+              onPressed: () => _fetch(_page + 1),
+              child: const Text('加载更多评论'),
+            ),
+          );
         }
         final item = sorted[i];
         final key = '${item.id}_$i';

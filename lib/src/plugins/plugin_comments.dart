@@ -1,6 +1,6 @@
 // 歌曲评论服务。
 //
-// 数据来源两级：
+// B 站评论由宿主直连视频评论区。其他平台的来源：
 // 1. MusicFree 插件的 getMusicComments(musicItem, page)——插件自带评论优先；
 // 2. 惜梦洛雪源平台评论接口（宿主直连，其余场景统一走这里）：
 //    GET https://anime.xisb.cn/anime/yuan/comment
@@ -220,6 +220,13 @@ Future<CommentPage?> fetchSongComments({
       ? _commentMusicInfo(lxInfo)
       : _normalizeMusicItem(plugin, pluginData);
 
+  if (commentPlatformOf(plugin: plugin, pluginData: pluginData) == 'bili' ||
+      isBilibiliPluginSource(plugin)) {
+    final aid = await _bilibiliCommentAid(musicItem);
+    if (aid == null) return null;
+    return _fetchBilibiliCommentPage(aid, page: page, sort: sort);
+  }
+
   // 1) MusicFree 插件自带评论优先：插件明确返回（即便为空）即不再走平台接口。
   //    惜梦聚合插件本体不含评论方法，直接走平台接口。
   if (!isLx && !plugin.isAnimemusic && runtime != null) {
@@ -315,6 +322,9 @@ Future<CommentPage?> fetchCommentReplies(
   if (!supportsCommentPlatform(platform)) return null;
   if (comment.id.isEmpty) return null;
   // 网易云主评论每条的 replies 就是回复，不需要单独调楼层。
+  if (platform == 'bili') {
+    return _fetchBilibiliCommentPage(songId, page: page, root: comment.id);
+  }
   if (platform == 'wy') {
     return CommentPage(items: comment.replies, isEnd: true);
   }
@@ -344,6 +354,83 @@ Future<CommentPage?> fetchCommentReplies(
   );
   final hasMore = _asInt(data['has_more']) ?? 0;
   return CommentPage(items: items, isEnd: hasMore == 0 || items.isEmpty);
+}
+
+Future<String?> _bilibiliCommentAid(Map<String, dynamic> item) async {
+  String? bvid;
+  for (final raw in [item, item['rawData'], item['musicInfo']]) {
+    if (raw is! Map) continue;
+    for (final field in ['aid', 'id', 'bvid', 'bvid2', 'songmid']) {
+      final value = raw[field]?.toString() ?? '';
+      if (field == 'aid' && RegExp(r'^[1-9]\d*$').hasMatch(value)) return value;
+      final av = RegExp(r'^av([1-9]\d*)$', caseSensitive: false).firstMatch(value);
+      if (av != null) return av[1];
+      if (RegExp(r'^BV[0-9A-Za-z]{10}$').hasMatch(value)) bvid = value;
+    }
+  }
+  if (bvid == null) return _digits(_textOf(item['id']));
+  final data = await _bilibiliCommentData('/x/web-interface/view', {'bvid': bvid});
+  return _digits(_textOf(data['aid']));
+}
+
+Future<Map> _bilibiliCommentData(String path, Map<String, String> params) async {
+  final uri = Uri.https('api.bilibili.com', path, params);
+  final result = await _httpJson('GET', uri.toString(), headers: {
+    'User-Agent': _uaChrome,
+    'Referer': 'https://www.bilibili.com/',
+  });
+  if (result is Map && result['code'] == 0 && result['data'] is Map) {
+    return result['data'] as Map;
+  }
+  final message = result is Map ? result['message'] : null;
+  throw _CommentNetworkException(message == null
+      ? 'B 站评论暂时无法加载，请稍后重试'
+      : 'B 站评论加载失败：$message');
+}
+
+Future<CommentPage> _fetchBilibiliCommentPage(
+  String aid, {
+  required int page,
+  String? root,
+  CommentSort sort = CommentSort.hot,
+}) async {
+  final data = await _bilibiliCommentData(
+    root == null ? '/x/v2/reply' : '/x/v2/reply/reply',
+    {
+      'type': '1',
+      'oid': aid,
+      'pn': '$page',
+      'ps': '$_pageSize',
+      if (root == null) 'sort': sort == CommentSort.latest ? '0' : '1',
+      if (root != null) 'root': root,
+    },
+  );
+  CommentItem mapReply(Map reply) {
+    final member = reply['member'];
+    final content = reply['content'];
+    final nested = reply['replies'];
+    return CommentItem(
+      id: '${reply['rpid_str'] ?? reply['rpid'] ?? ''}',
+      nickName: member is Map ? '${member['uname'] ?? ''}' : '',
+      avatar: member is Map ? _textOf(member['avatar']) : null,
+      comment: content is Map ? '${content['message'] ?? ''}' : '',
+      like: _asInt(reply['like']),
+      createAt: _asInt(reply['ctime']),
+      platform: 'bili',
+      songId: aid,
+      replyCount: _asInt(reply['rcount']) ?? 0,
+      replies: nested is List ? nested.whereType<Map>().map(mapReply).toList() : const [],
+    );
+  }
+  final raw = data['replies'];
+  final items = raw is List ? raw.whereType<Map>().map(mapReply).toList() : <CommentItem>[];
+  final info = data['page'];
+  final size = info is Map ? _asInt(info['size']) ?? _pageSize : _pageSize;
+  final count = info is Map ? _asInt(info['count'] ?? info['acount']) : null;
+  return CommentPage(
+    items: items,
+    isEnd: items.isEmpty || (count == null ? items.length < size : page * size >= count),
+  );
 }
 
 /// 拉取一页主评论并规范化。
@@ -569,7 +656,7 @@ String? detectCommentPlatform({
     ('tx', RegExp(r'qq', caseSensitive: false)),
     ('kg', RegExp(r'酷狗|kugou|\bkg\b', caseSensitive: false)),
     ('kw', RegExp(r'酷我|kuwo|\bkw\b', caseSensitive: false)),
-    ('bili', RegExp(r'bilibili|b站|\bbili\b', caseSensitive: false)),
+    ('bili', RegExp(r'bilibili|哔哩哔哩|b站|\bbili\b', caseSensitive: false)),
     ('mg', RegExp(r'咪咕|migu|\bmg\b', caseSensitive: false)),
     ('qishui', RegExp(r'汽水|qishui', caseSensitive: false)),
     ('jo', RegExp(r'joox', caseSensitive: false)),

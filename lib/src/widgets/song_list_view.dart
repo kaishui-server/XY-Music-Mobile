@@ -32,6 +32,7 @@ class SongsListView extends ConsumerStatefulWidget {
   final bool Function(Song song)? isSelected;
   final ValueChanged<Song>? onToggleSelection;
   final ScrollController? controller;
+  final bool showBilibiliPostDate;
   final Widget? footer;
 
   /// 开启后列表支持拖拽排序（行首出现手柄）。回调语义与
@@ -73,6 +74,7 @@ class SongsListView extends ConsumerStatefulWidget {
     this.isSelected,
     this.onToggleSelection,
     this.controller,
+    this.showBilibiliPostDate = false,
     this.footer,
     this.onReorder,
     this.onRemoveAction,
@@ -253,11 +255,23 @@ class _SongsListViewState extends ConsumerState<SongsListView> {
     }
     final s = widget.songs[i];
     final isFavorite = favorites.contains(s.path);
+    final favoriteButton = IconButton(
+      tooltip: isFavorite ? '取消收藏' : '收藏',
+      icon: Icon(
+        isFavorite ? Icons.favorite : Icons.favorite_border,
+        size: 21,
+        color: const Color(0xFFEC4141),
+      ),
+      onPressed: () => _toggleFavorite(context, ref, s),
+    );
+    final showFavorite = !widget.selectionMode && widget.showFavoriteButton;
     final highlighted = _highlightPath == s.path;
     // 正在播放的歌曲歌名以主题色显示，便于在各歌单中快速辨认。
     final isPlaying = playingPath != null && playingPath == s.path;
     // 来源插件名（与导入的插件名一致），以标签形式展示在歌名旁。
-    final sourceTag = _sourceTagLabel(s, pluginNames, lxPlugins);
+    final sourceTag = widget.showBilibiliPostDate
+        ? null
+        : _sourceTagLabel(s, pluginNames, lxPlugins);
     // RepaintBoundary 把每行圈成独立重绘范围：多选勾选或收藏状态
     // 变化时只重绘对应行，避免整个列表跟着重绘造成卡顿。
     return RepaintBoundary(
@@ -360,17 +374,7 @@ class _SongsListViewState extends ConsumerState<SongsListView> {
                     ),
                   ),
                   const SizedBox(width: 8),
-                  // 收藏按钮置于来源&时长左侧（时长&来源 → 收藏 → 更多）。
-                  if (!widget.selectionMode && widget.showFavoriteButton)
-                    IconButton(
-                      tooltip: isFavorite ? '取消收藏' : '收藏',
-                      icon: Icon(
-                        isFavorite ? Icons.favorite : Icons.favorite_border,
-                        size: 21,
-                        color: const Color(0xFFEC4141),
-                      ),
-                      onPressed: () => _toggleFavorite(context, ref, s),
-                    ),
+                  if (showFavorite && !widget.showBilibiliPostDate) favoriteButton,
                   // 来源插件名标签（参考 MusicFree）置于时长上端、右对齐，
                   // 与时长组成右侧纵向小列，不再挤压副标题行。
                   Column(
@@ -391,6 +395,7 @@ class _SongsListViewState extends ConsumerState<SongsListView> {
                       ),
                     ],
                   ),
+                  if (showFavorite && widget.showBilibiliPostDate) favoriteButton,
                   if (!widget.selectionMode)
                     IconButton(
                       tooltip: '更多',
@@ -407,6 +412,16 @@ class _SongsListViewState extends ConsumerState<SongsListView> {
   }
 
   String _subtitle(Song song) {
+    if (widget.showBilibiliPostDate) {
+      final data = song.pluginData;
+      final timestamp = int.tryParse('${data?['pubdate']}');
+      final date = timestamp != null && timestamp > 0
+          ? DateTime.fromMillisecondsSinceEpoch(timestamp * 1000)
+          : DateTime.tryParse('${data?['date']}');
+      if (date == null) return '';
+      final year = date.year == DateTime.now().year ? '' : '${date.year}年';
+      return '$year${date.month}月${date.day}日';
+    }
     final parts = [
       song.artist,
       song.album,

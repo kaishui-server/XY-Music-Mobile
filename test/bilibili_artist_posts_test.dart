@@ -133,6 +133,25 @@ void main() {
     expect(songs.map((song) => song.id), ['101', '102']);
   });
 
+  test('1249 条投稿跨页且接口总数波动时仍然取齐', () async {
+    var requests = 0;
+    final service = PluginRuntimeService(httpClient: MockClient((request) async {
+      final cursor = request.url.queryParameters['oid'];
+      final first = int.tryParse(cursor ?? '') ?? 1;
+      final last = first + 49 < 1249 ? first + 49 : 1249;
+      requests++;
+      return response({
+        'total_count': requests.isEven ? 1248 : 1249,
+        'has_more': last < 1249,
+        'media_list': [for (var id = first; id <= last; id++) row(id)],
+      });
+    }));
+    addTearDown(service.dispose);
+    final songs = await service.getArtistSongs(plugin, artist({'mid': 123}));
+    expect(songs, hasLength(1249));
+    expect(requests, 26);
+  });
+
   test('分页重复按加载故障处理，重试可以恢复', () async {
     var broken = true;
     final service = PluginRuntimeService(httpClient: MockClient((request) async {

@@ -9,6 +9,7 @@ import '../../src/player/player_provider.dart';
 import '../../src/playlists/playlists_provider.dart';
 import '../../src/plugins/artist_avatar_resolver.dart';
 import '../../src/plugins/plugin_runtime.dart';
+import '../../src/ui/xy_surface.dart';
 import '../../src/widgets/batch_action_sheet.dart';
 import '../../src/widgets/batch_download.dart';
 import '../../src/widgets/batch_source_switch.dart';
@@ -41,6 +42,7 @@ class OnlineCatalogDetailPage extends ConsumerStatefulWidget {
     this.resolveCoverUrl,
     this.coverIsFallback = false,
     this.bilibiliArtist,
+    this.showBilibiliPostDate = false,
   });
 
   final String title;
@@ -59,6 +61,7 @@ class OnlineCatalogDetailPage extends ConsumerStatefulWidget {
   /// 于真实平台头像，见 _resolveCover 内注释。用户反馈详情页一直显示
   /// 专辑封面的根因就是把兜底图当成了平台头像）。
   final bool coverIsFallback;
+  final bool showBilibiliPostDate;
   final ({EnabledMusicPlugin plugin, PluginCatalogResult artist})?
   bilibiliArtist;
 
@@ -150,6 +153,7 @@ class _OnlineCatalogDetailPageState
           subtitle: collection.description,
           coverUrl: collection.cover,
           categoryLabel: '歌单',
+          showBilibiliPostDate: true,
           loadSongs: () async {
             final songs = await runtime.getBilibiliCollectionSongs(
               plugin,
@@ -376,6 +380,7 @@ class _OnlineCatalogDetailPageState
             controller: controller,
             showFloatingButtons: !isBilibili,
             showFavoriteButton: true,
+            showBilibiliPostDate: isBilibili || widget.showBilibiliPostDate,
             // 本页自绘迷你播放栏（未注入遮挡高度），浮动按钮组
             // 需自行避让播放栏。
             ownMiniPlayerBar: true,
@@ -489,7 +494,8 @@ class _OnlineCatalogDetailPageState
               body: Column(
                 children: [
                   Material(
-                    color: scheme.surface,
+                    color:
+                        xyTranslucentCardColor(context) ?? Colors.transparent,
                     child: Row(
                       children: [
                         Expanded(

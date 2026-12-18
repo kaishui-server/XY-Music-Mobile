@@ -1703,14 +1703,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         onUnlinkLyrics: () => unawaited(_unlinkLyrics(item)),
         onShowLyricsOffset: () => unawaited(_showLyricsOffsetSheet(item)),
         onCycleCoverStyle: _cycleCoverStyle,
-        onShowComments: () => unawaited(
-          showModalBottomSheet<void>(
-            context: context,
-            useRootNavigator: true,
-            isScrollControlled: true,
-            builder: (_) => CommentSheet(song: item),
-          ),
-        ),
+        onShowComments: () => _showComments(item),
         onPickSleepTimer: () => unawaited(_pickSleepTimer()),
         onShowSongInfo: () => unawaited(_showSongInfoSheet(item)),
         onShowSkipRange: () => unawaited(_showSkipRangeDialog()),
@@ -1934,6 +1927,16 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   /// 歌词偏移子面板：滑杆 + 细调按钮 + 重置，实时生效并保存。
+  void _showComments(QueueItem item) {
+    unawaited(showModalBottomSheet<void>(
+      context: context,
+      useRootNavigator: true,
+      isScrollControlled: true,
+      builder: (_) => CommentSheet(song: item),
+    ));
+  }
+
+  /// 歌词偏移子面板：滑杆 + 细调 + 重置，实时生效并保存。
   Future<void> _showLyricsOffsetSheet(QueueItem item) async {
     await showModalBottomSheet<void>(
       context: context,
@@ -3814,6 +3817,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
             : () => unawaited(_linkLyrics(current)),
         onDesktopLyrics: () => unawaited(_toggleDesktopLyrics()),
         onQuality: () => unawaited(_pickPlaybackQuality()),
+        onComments: current != null && _isBilibiliQueueItem(current)
+            ? () => _showComments(current)
+            : null,
         onLyricSettings: _showLyricSettings,
         onPlayMv: current == null || !_mvButtonVisible(current)
             ? null
@@ -3854,6 +3860,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
             : () => unawaited(_linkLyrics(current)),
         onDesktopLyrics: () => unawaited(_toggleDesktopLyrics()),
         onQuality: () => unawaited(_pickPlaybackQuality()),
+        onComments: current != null && _isBilibiliQueueItem(current)
+            ? () => _showComments(current)
+            : null,
         onLyricSettings: _showLyricSettings,
         onPlayMv: current == null || !_mvButtonVisible(current)
             ? null
@@ -11043,6 +11052,7 @@ class _GlassControlCard extends ConsumerWidget {
     this.onLinkLyrics,
     this.onDesktopLyrics,
     this.onQuality,
+    this.onComments,
     this.onLyricSettings,
     this.onPlayMv,
     this.onLyricsOffset,
@@ -11054,6 +11064,7 @@ class _GlassControlCard extends ConsumerWidget {
   final VoidCallback? onLinkLyrics;
   final VoidCallback? onDesktopLyrics;
   final VoidCallback? onQuality;
+  final VoidCallback? onComments;
   final VoidCallback? onLyricSettings;
   final VoidCallback? onPlayMv;
   final VoidCallback? onLyricsOffset;
@@ -11085,6 +11096,7 @@ class _GlassControlCard extends ConsumerWidget {
                   onLinkLyrics: onLinkLyrics,
                   onDesktopLyrics: onDesktopLyrics,
                   onQuality: onQuality,
+                  onComments: onComments,
                   onLyricSettings: onLyricSettings,
                   onPlayMv: onPlayMv,
                   onLyricsOffset: onLyricsOffset,
@@ -11223,6 +11235,7 @@ class _TitleRow extends ConsumerWidget {
     this.onLinkLyrics,
     this.onDesktopLyrics,
     this.onQuality,
+    this.onComments,
     this.onLyricSettings,
     this.onPlayMv,
     this.onLyricsOffset,
@@ -11233,6 +11246,7 @@ class _TitleRow extends ConsumerWidget {
   final VoidCallback? onLinkLyrics;
   final VoidCallback? onDesktopLyrics;
   final VoidCallback? onQuality;
+  final VoidCallback? onComments;
   final VoidCallback? onLyricSettings;
   final VoidCallback? onPlayMv;
 
@@ -11287,7 +11301,7 @@ class _TitleRow extends ConsumerWidget {
                     ),
                     if (onPlayMv != null)
                       IconButton(
-                        tooltip: '播放 MV',
+                        tooltip: _isBilibiliQueueItem(current) ? '播放视频' : '播放 MV',
                         icon: const Icon(
                           Icons.ondemand_video_outlined,
                           size: 18,
@@ -11323,12 +11337,20 @@ class _TitleRow extends ConsumerWidget {
         // 歌词页快捷按钮：音质（当前歌曲实际音质缩写）→ 下载（本地歌曲
         // 无下载意义，改为歌词偏移）→ 关联歌词 → 字号调整 → 桌面歌词。
         if (!showMetadata)
-          _qualityBadgeAction(
-            context,
-            ref,
-            tooltip: '音质调节',
-            onPressed: isLocal ? null : onQuality,
-          ),
+          if (onComments != null)
+            _quickAction(
+              context,
+              icon: Icons.mode_comment_outlined,
+              tooltip: '查看评论',
+              onPressed: onComments,
+            )
+          else
+            _qualityBadgeAction(
+              context,
+              ref,
+              tooltip: '音质调节',
+              onPressed: isLocal ? null : onQuality,
+            ),
         if (!showMetadata)
           isLocal
               ? _quickAction(
