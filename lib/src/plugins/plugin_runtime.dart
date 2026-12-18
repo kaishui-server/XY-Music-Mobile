@@ -9199,18 +9199,32 @@ class PluginRuntimeService {
         });
       }
       final stalled = oid.isEmpty || !cursors.add('$oid/$otype');
-      // B 站各页的合计可能来自不同缓存。优先跟随游标到末页，
-      // 用末页最新的总数检查是否还有稿件缺失。
-      if ((!more && posts.length >= count) ||
-          (stalled && posts.length >= count && posts.length >= expected)) {
+      if (more && !stalled) continue;
+
+      // 「播放全部」与个人空间统计可能采用不同口径。只有服务器明确
+      // 返回末页时，才用个人空间的投稿数核对差额。
+      final total = count > expected ? count : expected;
+      var complete = !more && posts.length >= total;
+      if (!complete && !more && posts.isNotEmpty) {
+        try {
+          final stats = await _getBilibiliSpaceData(
+            mid,
+            '/x/space/navnum',
+            {'mid': mid},
+            'B 站个人空间投稿数',
+          );
+          complete = int.tryParse('${stats['video']}') == posts.length;
+        } catch (_) {
+          // 无法独立核对时保留分页错误。
+        }
+      }
+      if (complete || (stalled && posts.length >= total)) {
         return [
           ...posts.values.where((row) => musicTids.contains(row['tid'])),
           ...posts.values.where((row) => !musicTids.contains(row['tid'])),
         ];
       }
-      if (!more || stalled) {
-        throw Exception('B 站投稿分页中断，已核对 ${posts.length}/$count 条');
-      }
+      throw Exception('B 站投稿分页中断，已核对 ${posts.length}/$total 条');
     }
   }
 

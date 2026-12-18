@@ -166,6 +166,42 @@ void main() {
     expect(requests, 26);
   });
 
+  test('播单计数 1717，空间投稿计数 1715，按末页结果展示', () async {
+    var statsRequests = 0;
+    var expectedPosts = 1715;
+    var emptyLastPage = false;
+    final service = PluginRuntimeService(httpClient: MockClient((request) async {
+      if (request.url.path == '/x/space/navnum') {
+        statsRequests++;
+        expect(request.url.queryParameters['mid'], '123');
+        return response({'video': expectedPosts});
+      }
+      final cursor = int.tryParse(request.url.queryParameters['oid'] ?? '') ?? 1;
+      final last = cursor + 49 < 1715 ? cursor + 49 : 1715;
+      final end = cursor == 1715 || (emptyLastPage && cursor > 1000);
+      return response({
+        'total_count': emptyLastPage && end ? 0 : 1717,
+        'has_more': !end,
+        'media_list': [
+          if (!emptyLastPage || !end)
+            for (var id = cursor; id <= last; id++) row(id),
+        ],
+      });
+    }));
+    addTearDown(service.dispose);
+
+    // 意外空页仍不足以将部分结果当成完整列表。
+    emptyLastPage = true;
+    await expectLater(service.getArtistSongs(plugin, artist({'mid': 123})), throwsException);
+    emptyLastPage = false;
+    expectedPosts = 1717;
+    await expectLater(service.getArtistSongs(plugin, artist({'mid': 123})), throwsException);
+    expectedPosts = 1715;
+    final songs = await service.getArtistSongs(plugin, artist({'mid': 123}));
+    expect(songs, hasLength(1715));
+    expect(statsRequests, 3);
+  });
+
   test('分页重复按加载故障处理，重试可以恢复', () async {
     var broken = true;
     final service = PluginRuntimeService(httpClient: MockClient((request) async {
