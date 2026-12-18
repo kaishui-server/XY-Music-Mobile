@@ -248,6 +248,9 @@ String _sleepTimerLabel(DateTime? endsAt) {
 
 bool _isBilibiliQueueItem(QueueItem item) {
   final raw = item.pluginData;
+  if (hasBilibiliOriginalAudio(pluginId: item.pluginId, rawData: raw)) {
+    return true;
+  }
   final values = <String>[
     item.path,
     item.pluginId ?? '',
@@ -2469,6 +2472,10 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   Future<void> _pickPlaybackQuality() async {
     final item = ref.read(playerProvider).current;
     if (item == null) return;
+    if (_isBilibiliQueueItem(item)) {
+      XyNotice.show(context, message: qualityDisplayLabel(bilibiliOriginalAudioQuality));
+      return;
+    }
     // 当前音质取播放器实际状态（正在播放歌曲的档位），无记录时回退
     // 设置的在线默认音质——弹窗勾选回显与播放页徽标保持一致。
     final playbackQuality = ref.read(playerProvider).currentQuality.trim();
@@ -2685,6 +2692,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     QueueItem item, {
     String? preferred,
   }) async {
+    if (_isBilibiliQueueItem(item)) return const [bilibiliOriginalAudioQuality];
     final current = preferred?.trim() ?? '';
     final fallback = <String>{if (current.isNotEmpty) current};
     final raw = item.pluginData;
@@ -2726,6 +2734,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   /// 不发起任何网络请求，保证下载弹窗立即弹出；完整列表随后由
   /// [_discoverQualityOptions] 在弹窗内异步补齐。
   List<String> _declaredQualityOptions(QueueItem item, String preferred) {
+    if (_isBilibiliQueueItem(item)) return const [bilibiliOriginalAudioQuality];
     final current = preferred.trim();
     final tokens = <String>{
       ...declaredQualityTokens(item.pluginData),
@@ -3116,6 +3125,10 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       if (!mounted || reDownload != true) return;
     }
     final playback = container.read(playerProvider);
+    final isBilibili = _isBilibiliQueueItem(item);
+    final initialQuality = isBilibili
+        ? bilibiliOriginalAudioQuality
+        : settings?.downloadQuality ?? playback.currentQuality;
     final shouldAsk = settings?.askDownloadDetails ?? true;
     _DownloadOptions? options;
     if (shouldAsk) {
@@ -3126,11 +3139,12 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         useRootNavigator: true,
         builder: (context) => _DownloadOptionsDialog(
           initialDirectory: initialDirectory,
-          initialQuality: settings?.downloadQuality ?? playback.currentQuality,
+          initialQuality: initialQuality,
           qualities: _declaredQualityOptions(item, playback.currentQuality),
           initialWriteMetadata: settings?.downloadWriteMetadata ?? true,
-          discoverQualities: () =>
-              _discoverQualityOptions(item, preferred: playback.currentQuality),
+          discoverQualities: isBilibili
+              ? null
+              : () => _discoverQualityOptions(item, preferred: playback.currentQuality),
           estimateSize: (quality) => _estimateDownloadSize(item, quality),
           probeSize: (quality) => _probeDownloadSize(item, quality),
           declaredSizes: _declaredQualitySizeMap(item),
@@ -3139,7 +3153,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     } else {
       options = _DownloadOptions(
         directory: initialDirectory,
-        quality: settings?.downloadQuality ?? playback.currentQuality,
+        quality: initialQuality,
         writeMetadata: settings?.downloadWriteMetadata ?? true,
       );
     }
@@ -3156,7 +3170,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     final directory = options.directory.trim();
     final settingsNotifier = container.read(settingsProvider.notifier);
     await settingsNotifier.setDownloadPath(directory);
-    await settingsNotifier.setDownloadQuality(quality);
+    if (!isBilibili) await settingsNotifier.setDownloadQuality(quality);
     await settingsNotifier.setDownloadWriteMetadata(options.writeMetadata);
     if (options.dontAskAgain) {
       await settingsNotifier.setAskDownloadDetails(false);

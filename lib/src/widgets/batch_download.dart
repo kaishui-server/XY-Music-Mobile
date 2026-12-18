@@ -15,6 +15,7 @@ import '../player/download_lyrics.dart';
 import '../plugins/plugin_runtime.dart'
     show
         enabledMusicPluginsProvider,
+        hasBilibiliOriginalAudio,
         pluginRuntimeProvider,
         qualityDisplayLabel;
 import '../player/download_quality.dart';
@@ -47,11 +48,13 @@ class BatchDownloadOptionsDialog extends StatefulWidget {
     required this.initialQuality,
     this.initialWriteMetadata = true,
     this.title = '批量下载',
+    this.bilibiliOnly = false,
   });
   final String initialDirectory;
   final String initialQuality;
   final bool initialWriteMetadata;
   final String title;
+  final bool bilibiliOnly;
 
   @override
   State<BatchDownloadOptionsDialog> createState() =>
@@ -94,7 +97,9 @@ class _BatchDownloadOptionsDialogState
     _directoryController = TextEditingController(
       text: AndroidStorage.displayPath(widget.initialDirectory),
     );
-    _quality = _normalize(widget.initialQuality);
+    _quality = widget.bilibiliOnly
+        ? bilibiliOriginalAudioQuality
+        : _normalize(widget.initialQuality);
   }
 
   @override
@@ -211,7 +216,9 @@ class _BatchDownloadOptionsDialogState
                 spacing: 6,
                 runSpacing: 5,
                 children: [
-                  for (final quality in _qualities)
+                  for (final quality in widget.bilibiliOnly
+                      ? const [bilibiliOriginalAudioQuality]
+                      : _qualities)
                     ChoiceChip(
                       label: Text(
                         _qualityLabel(quality),
@@ -328,6 +335,11 @@ Future<String?> ensureSafDirectoryAccess(
 /// 歌曲数 ≥ 2 时先创建一条批量任务（任务管理页「批量任务」可见进度、
 /// 可暂停 / 提前结束），逐首解析音源并下载，进度写回批量任务而不进入
 /// 「单项任务」；歌曲数为 1 时按单项下载写入下载历史（「单项任务」）。
+bool _isBilibiliSong(Song song) => hasBilibiliOriginalAudio(
+  pluginId: song.pluginId,
+  rawData: song.pluginData,
+);
+
 Future<void> runBatchDownload(
   BuildContext context,
   WidgetRef ref, {
@@ -340,6 +352,10 @@ Future<void> runBatchDownload(
   // ProviderContainer，整条下载链路都通过它读写 provider。
   final container = ProviderScope.containerOf(context, listen: false);
   final settings = container.read(settingsProvider).valueOrNull;
+  final bilibiliOnly = songs.isNotEmpty && songs.every(_isBilibiliSong);
+  final initialQuality = bilibiliOnly
+      ? bilibiliOriginalAudioQuality
+      : settings?.downloadQuality ?? '320k';
   final initialDirectory = await resolveMusicDownloadDirectory(settings);
   if (!context.mounted) return;
   // 指定音质（通用批量面板已选档位）时跳过选项对话框：直接用已保存的
@@ -356,19 +372,22 @@ Future<void> runBatchDownload(
           useRootNavigator: true,
           builder: (context) => BatchDownloadOptionsDialog(
             initialDirectory: initialDirectory,
-            initialQuality: settings?.downloadQuality ?? '320k',
+            initialQuality: initialQuality,
+            bilibiliOnly: bilibiliOnly,
             initialWriteMetadata: settings?.downloadWriteMetadata ?? true,
           ),
         )
       : BatchDownloadOptions(
           directory: initialDirectory,
-          quality: settings?.downloadQuality ?? '320k',
+          quality: initialQuality,
           writeMetadata: settings?.downloadWriteMetadata ?? true,
         );
   if (!context.mounted || options == null) return;
   final settingsNotifier = container.read(settingsProvider.notifier);
   await settingsNotifier.setDownloadPath(options.directory.trim());
-  await settingsNotifier.setDownloadQuality(options.quality);
+  if (!bilibiliOnly && options.quality != bilibiliOriginalAudioQuality) {
+    await settingsNotifier.setDownloadQuality(options.quality);
+  }
   await settingsNotifier.setDownloadWriteMetadata(options.writeMetadata);
   if (options.dontAskAgain) {
     await settingsNotifier.setAskDownloadDetails(false);
@@ -438,6 +457,9 @@ Future<void> runBatchDownload(
         break;
       }
       final song = songs[index];
+      final quality = _isBilibiliSong(song)
+          ? bilibiliOriginalAudioQuality
+          : options.quality;
       final failedBefore = failed;
       if (playbackSourceTypeFor(song.toQueueItem()) ==
           PlaybackSourceType.localFile) {
@@ -473,7 +495,7 @@ Future<void> runBatchDownload(
           title: song.title,
           artist: song.artist,
           album: song.album,
-          quality: options.quality,
+          quality: quality,
           durationMs: song.duration * 1000,
           sourcePath: song.path,
           pluginId: song.pluginId,
@@ -484,7 +506,7 @@ Future<void> runBatchDownload(
       try {
         final source = await notifier.resolveDownloadSourceFor(
           song.toQueueItem(),
-          options.quality,
+          quality,
         );
         // 文件名按设置页命名模板渲染（默认「歌手 - 标题」，与旧行为一致）。
         final filenameBase = renderDownloadFilename(
@@ -493,7 +515,7 @@ Future<void> runBatchDownload(
           title: song.title,
           artist: song.artist,
           album: song.album,
-          quality: options.quality,
+          quality: quality,
           platform: song.pluginId ?? '',
           pluginData: song.pluginData,
         );
@@ -503,7 +525,7 @@ Future<void> runBatchDownload(
           artist: '',
           album: '',
           url: source.url,
-          quality: options.quality,
+          quality: quality,
           keepSourceFilename: false,
           fileNameStyle: 'artist-title',
           overwriteExisting: false,
@@ -525,7 +547,7 @@ Future<void> runBatchDownload(
         // 校验真实音质：magic bytes 检测实际格式，纠正扩展名并记录降级。
         final verified = await verifyDownloadedAudioQuality(
           savedPath: savedPath,
-          selectedQuality: options.quality,
+          selectedQuality: quality,
           durationSec: song.duration,
           songTitle: song.title,
         );

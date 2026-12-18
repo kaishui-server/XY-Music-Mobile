@@ -1,5 +1,7 @@
 import 'dart:io';
 
+const bilibiliOriginalAudioQuality = 'bilibili_original_audio';
+
 /// 下载音质校验结果。
 class DownloadQualityVerification {
   const DownloadQualityVerification({
@@ -46,6 +48,8 @@ String qualityShortLabel(String quality) {
   final lower = quality.trim().toLowerCase();
   if (lower.isEmpty) return 'HQ';
   switch (lower) {
+    case bilibiliOriginalAudioQuality:
+      return '视频原声';
     case '96k':
     case '128k':
     case 'standard':
@@ -243,6 +247,13 @@ Future<DownloadQualityVerification> verifyDownloadedAudioQuality({
     } catch (_) {
       // 重命名失败时保留原文件名，仅影响展示，不影响内容。
     }
+  }
+
+  if (selectedQuality == bilibiliOriginalAudioQuality) {
+    return DownloadQualityVerification(
+      path: finalPath,
+      quality: bilibiliOriginalAudioQuality,
+    );
   }
 
   // 实际音质标识。

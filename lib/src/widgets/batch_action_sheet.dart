@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/settings.dart';
 import '../library/library_provider.dart';
+import '../player/download_quality.dart' show bilibiliOriginalAudioQuality;
 import '../plugins/lx_playlist_import.dart' show lxSourceLabel;
 import '../plugins/plugin_runtime.dart';
 import '../playlists/playlists_provider.dart';
@@ -204,11 +205,15 @@ class _BatchActionSheetState extends ConsumerState<_BatchActionSheet> {
 
   /// 先关闭面板再执行动作：下载/换源耗时较长，进度提示与结果回到宿主
   /// 页面展示，避免面板一直挂着一个遮罩。
+  bool get _bilibiliOnly => _selected.isNotEmpty && _selectedSongs.every(
+    (song) => hasBilibiliOriginalAudio(pluginId: song.pluginId, rawData: song.pluginData),
+  );
+
   Future<void> _submit() async {
     if (!_canSubmit) return;
     final selected = _selectedSongs;
     final kind = widget.kind;
-    final quality = _quality;
+    final quality = _bilibiliOnly ? bilibiliOriginalAudioQuality : _quality;
     final plugin = _plugin;
     final lxSource = _lxSource;
     final playlistId = _playlistId;
@@ -319,9 +324,11 @@ class _BatchActionSheetState extends ConsumerState<_BatchActionSheet> {
       child: switch (widget.kind) {
         BatchActionKind.download => _DropdownField<String>(
           label: '下载音质',
-          value: _quality,
+          value: _bilibiliOnly ? bilibiliOriginalAudioQuality : _quality,
           options: [
-            for (final quality in kBatchDownloadQualities)
+            for (final quality in _bilibiliOnly
+                ? const [bilibiliOriginalAudioQuality]
+                : kBatchDownloadQualities)
               (value: quality, label: qualityDisplayLabel(quality)),
           ],
           onChanged: (value) => setState(() => _quality = value),

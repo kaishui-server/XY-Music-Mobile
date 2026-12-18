@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:xy_music/src/plugins/plugin_runtime.dart';
+import 'package:xy_music/src/player/download_quality.dart' show bilibiliOriginalAudioQuality;
 
 const plugin = EnabledMusicPlugin(
   id: 'bilibili',
@@ -33,6 +34,19 @@ Map<String, dynamic> row(int id) => {
 };
 
 void main() {
+  test('旧版 B 站歌曲忽略全局下载档位，只显示视频原声', () async {
+    final service = PluginRuntimeService(httpClient: MockClient((_) async {
+      fail('声明的单档音质不需要联网探测');
+    }));
+    addTearDown(service.dispose);
+    final options = await service.discoverQualities(
+      plugin, {'id': '123', 'qualities': ['flac', '320k']},
+      preferredQuality: '320k',
+    );
+    expect(options, [bilibiliOriginalAudioQuality]);
+    expect(qualityDisplayLabel(options.single), '视频原声');
+  });
+
   test('从旧歌曲补查作者 UID 并合并跨页投稿', () async {
     final requested = <String>[];
     final service = PluginRuntimeService(httpClient: MockClient((request) async {

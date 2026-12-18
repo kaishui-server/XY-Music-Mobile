@@ -30,6 +30,22 @@ void main() {
     return file.path;
   }
 
+  test('视频原声保留音质名称并按实际容器修正扩展名', () async {
+    final path = await writeBytes(
+      'bilibili.mp3',
+      [0, 0, 0, 24, ...'ftypM4A '.codeUnits, ...List.filled(40, 0)],
+    );
+    final result = await verifyDownloadedAudioQuality(
+      savedPath: path,
+      selectedQuality: bilibiliOriginalAudioQuality,
+      durationSec: 60,
+      songTitle: 'B 站投稿',
+    );
+    expect(result.quality, bilibiliOriginalAudioQuality);
+    expect(result.path, endsWith('.m4a'));
+    expect(result.warning, isNull);
+  });
+
   test('Ogg FLAC 容器识别为 oggflac 而非有损 ogg', () async {
     // 汽水无损档以 Ogg 容器承载 FLAC 流：首个音频包以 0x7F 'FLAC' 开头。
     final path = await writeBytes(

@@ -13,6 +13,7 @@ import 'package:quickjs_engine/quickjs_engine.dart';
 import 'package:quickjs_engine/extensions/xhr.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../player/download_quality.dart' show bilibiliOriginalAudioQuality;
 import '../core/db_path.dart';
 import '../logging/app_log_store.dart';
 import '../rust/api.dart';
@@ -311,6 +312,23 @@ String pluginSongPath(EnabledMusicPlugin plugin, PluginSearchSong song) {
       '${Uri.encodeComponent(song.id)}';
 }
 
+bool hasBilibiliOriginalAudio({
+  String? pluginId,
+  Map<String, dynamic>? rawData,
+}) {
+  if (rawData?['quality'] == bilibiliOriginalAudioQuality) return true;
+  final lx = rawData?['lx'];
+  final raw = rawData?['rawData'];
+  final marker = RegExp(r'bilibili|哔哩|b站|^bili$', caseSensitive: false);
+  return [
+    pluginId,
+    rawData?['platform'],
+    rawData?['source'],
+    if (lx is Map) lx['source'],
+    if (raw is Map) raw['platform'],
+  ].whereType<String>().any(marker.hasMatch);
+}
+
 List<String> pluginQualityCandidates(String? preferredQuality) => <String>{
   if (preferredQuality?.trim().isNotEmpty == true) preferredQuality!.trim(),
   '320k',
@@ -337,6 +355,7 @@ typedef _QualityProbeOutcome = ({List<String> qualities, bool complete});
 /// 依赖标签去重；dolby 与 atmos 是两档不同音质，标签必须可区分。
 String qualityDisplayLabel(String quality) {
   final lower = quality.trim().toLowerCase();
+  if (lower == bilibiliOriginalAudioQuality) return '视频原声';
   // low/super 是 one 系（moro.cn.mt）等插件使用的 MusicFree 语义档：
   // low ≈ 96k 及以下，super 在 high 之上（多对应无损）。
   if (lower == 'low') return '低清 96k';
@@ -6019,7 +6038,12 @@ class PluginRuntimeService {
     String? preferredQuality,
     bool bypassCache = false,
   }) async {
-    final cacheKey = _mediaSourceCacheKey(plugin, rawData, preferredQuality);
+    final quality = !plugin.isLx && !plugin.isAnimemusic &&
+            (_isBilibiliPlugin(plugin) ||
+                hasBilibiliOriginalAudio(pluginId: plugin.id, rawData: rawData))
+        ? bilibiliOriginalAudioQuality
+        : preferredQuality;
+    final cacheKey = _mediaSourceCacheKey(plugin, rawData, quality);
     if (!bypassCache) {
       final entry = _mediaSourceCache[cacheKey];
       if (entry != null) {
@@ -6053,7 +6077,7 @@ class PluginRuntimeService {
       }
     }
 
-    final future = resolve(preferredQuality);
+    final future = resolve(quality);
     final entry = _mediaSourceCache.putIfAbsent(
       cacheKey,
       () => _MediaSourceCacheEntry(DateTime.now()),
@@ -6116,7 +6140,7 @@ class PluginRuntimeService {
         _mediaSourceCache.remove(cacheKey);
       }
       // 密文闸门已给出定论：再跑一遍 320k 兜底只会重复撞同一结果。
-      if (cipherBlocked) rethrow;
+      if (cipherBlocked || quality == bilibiliOriginalAudioQuality) rethrow;
       // 连接级错误（LX 音源服务器不可达）与音质无关：用 320k 兜底重试
       // 只会对同一台不可达服务器把整条音质链再撞一遍（多花数秒），直接
       // 上抛，交给 fallback 链换源与熔断处理。
@@ -6283,6 +6307,10 @@ class PluginRuntimeService {
     String? preferredQuality,
     bool bandwidthAware = false,
   }) {
+    if (_isBilibiliPlugin(plugin) ||
+        hasBilibiliOriginalAudio(pluginId: plugin.id, rawData: rawData)) {
+      return Future.value(const [bilibiliOriginalAudioQuality]);
+    }
     final key = _qualityCacheKey(plugin, rawData);
     var future = _qualityDiscoveryCache[key];
     if (future == null) {
@@ -7331,7 +7359,10 @@ class PluginRuntimeService {
   }) async {
     final direct = _extractDirectUrl(rawData);
     Object? lastError;
-    for (final quality in pluginQualityCandidates(preferredQuality)) {
+    final qualities = preferredQuality == bilibiliOriginalAudioQuality
+        ? const [bilibiliOriginalAudioQuality]
+        : pluginQualityCandidates(preferredQuality);
+    for (final quality in qualities) {
       try {
         final response = await _callOnCurrentIsolate(plugin, 'getMediaSource', [
           rawData,
@@ -9051,6 +9082,7 @@ class PluginRuntimeService {
             'album': collection.title,
             'duration': row['duration'],
             'pubdate': row['pubdate'] ?? row['ctime'],
+            'quality': bilibiliOriginalAudioQuality,
             'artwork': _normalizeImageUrl(row['pic']?.toString() ?? ''),
             'singerList': [{'id': mid, 'mid': mid, 'name': author}],
           };
@@ -9159,6 +9191,7 @@ class PluginRuntimeService {
           'duration': row['duration'],
           'artwork': row['cover'],
           'pubdate': row['pubtime'],
+          'quality': bilibiliOriginalAudioQuality,
           'tid': int.tryParse(row['tid']?.toString() ?? ''),
           if (upper is Map) 'singerList': [
             {'id': upper['mid'], 'mid': upper['mid'], 'name': author, 'avatar': upper['face']},
