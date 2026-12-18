@@ -84,7 +84,7 @@ class _OnlineCatalogDetailPageState
   /// 当前展示封面：平台值优先，缺失时由补查结果补齐。
   late String _coverUrl;
   BilibiliArtistProfile? _bilibiliProfile;
-  late Future<String> _bilibiliMid;
+  BilibiliArtistPublicStats? _bilibiliPublicStats;
   List<BilibiliCollection> _collections = const [];
   bool _collectionsFailed = false;
   bool _searchingPosts = false;
@@ -106,34 +106,50 @@ class _OnlineCatalogDetailPageState
     if (bilibili == null) {
       unawaited(_resolveCover());
     } else {
-      final runtime = ref.read(pluginRuntimeProvider);
-      _bilibiliMid = runtime.resolveBilibiliArtistMid(bilibili.artist);
+      unawaited(_loadBilibiliPublicStats());
       unawaited(_loadBilibiliProfile());
       unawaited(_loadBilibiliCollections());
     }
   }
 
-  Future<void> _loadBilibiliProfile() async {
+  Future<void> _loadBilibiliPublicStats() async {
     final runtime = ref.read(pluginRuntimeProvider);
     try {
-      final profile = await runtime.getBilibiliArtistProfile(
-        await _bilibiliMid,
+      final mid = await runtime.resolveBilibiliArtistMid(
+        widget.bilibiliArtist!.artist,
       );
+      final stats = await runtime.getBilibiliArtistPublicStats(mid);
       if (!mounted) return;
       setState(() {
-        _bilibiliProfile = profile;
-        if (profile.avatar.isNotEmpty) _coverUrl = profile.avatar;
+        _bilibiliPublicStats = stats;
+        if (stats.avatar.isNotEmpty) _coverUrl = stats.avatar;
       });
     } catch (_) {
-      if (mounted) unawaited(_resolveCover());
+      // 保留进入详情页时已有的头像和粉丝数据。
+    }
+  }
+
+  Future<void> _loadBilibiliProfile() async {
+    final runtime = ref.read(pluginRuntimeProvider);
+    final artist = widget.bilibiliArtist!;
+    try {
+      final profile = await runtime.getBilibiliArtistProfile(
+        artist.plugin,
+        artist.artist,
+      );
+      if (mounted) setState(() => _bilibiliProfile = profile);
+    } catch (_) {
+      // 资料接口失败时沿用插件搜索返回的昵称和简介。
     }
   }
 
   Future<void> _loadBilibiliCollections() async {
     final runtime = ref.read(pluginRuntimeProvider);
     try {
+      final artist = widget.bilibiliArtist!;
       final collections = await runtime.getBilibiliArtistCollections(
-        await _bilibiliMid,
+        artist.plugin,
+        artist.artist,
       );
       if (mounted) setState(() => _collections = collections);
     } catch (_) {
@@ -143,10 +159,8 @@ class _OnlineCatalogDetailPageState
 
   Future<void> _openBilibiliCollection(BilibiliCollection collection) async {
     final runtime = ref.read(pluginRuntimeProvider);
-    final plugin = widget.bilibiliArtist!.plugin;
-    final mid = await _bilibiliMid;
-    if (!mounted) return;
-    final author = _bilibiliProfile?.name ?? widget.title;
+    final artist = widget.bilibiliArtist!;
+    final plugin = artist.plugin;
     await Navigator.of(context).push<void>(
       XyAnimatedPageRoute<void>(
         builder: (_) => OnlineCatalogDetailPage(
@@ -158,8 +172,7 @@ class _OnlineCatalogDetailPageState
           loadSongs: () async {
             final songs = await runtime.getBilibiliCollectionSongs(
               plugin,
-              mid,
-              author,
+              artist.artist,
               collection,
             );
             return [
@@ -187,7 +200,8 @@ class _OnlineCatalogDetailPageState
     final profile = _bilibiliProfile;
     final raw = widget.bilibiliArtist!.artist.rawData;
     final followers =
-        profile?.followers ?? int.tryParse('${raw['fans'] ?? raw['follower']}');
+        _bilibiliPublicStats?.followers ??
+        int.tryParse('${raw['fans'] ?? raw['follower']}');
     final followerCount = followers == null
         ? '—'
         : followers > 9999
@@ -515,11 +529,6 @@ class _OnlineCatalogDetailPageState
                             icon: const Icon(Icons.refresh_rounded),
                             onPressed: () {
                               setState(() => _collectionsFailed = false);
-                              _bilibiliMid = ref
-                                  .read(pluginRuntimeProvider)
-                                  .resolveBilibiliArtistMid(
-                                    widget.bilibiliArtist!.artist,
-                                  );
                               unawaited(_loadBilibiliCollections());
                             },
                           ),

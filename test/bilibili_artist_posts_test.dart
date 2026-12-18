@@ -1,16 +1,14 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:xy_music/src/plugins/plugin_runtime.dart';
-import 'package:xy_music/src/player/download_quality.dart' show bilibiliOriginalAudioQuality;
+import 'package:xy_music/src/player/download_quality.dart'
+    show bilibiliOriginalAudioQuality;
 
-const plugin = EnabledMusicPlugin(
-  id: 'bilibili',
-  name: '哔哩哔哩',
-  path: '',
-);
+const plugin = EnabledMusicPlugin(id: 'bilibili', name: '哔哩哔哩', path: '');
 
 PluginCatalogResult artist(Map<String, dynamic> raw, {String id = '测试作者'}) =>
     PluginCatalogResult(
@@ -22,8 +20,10 @@ PluginCatalogResult artist(Map<String, dynamic> raw, {String id = '测试作者'
       rawData: raw,
     );
 
-http.Response response(Map<String, dynamic> data) =>
-    http.Response.bytes(utf8.encode(jsonEncode({'code': 0, 'data': data})), 200);
+http.Response response(Map<String, dynamic> data) => http.Response.bytes(
+  utf8.encode(jsonEncode({'code': 0, 'data': data})),
+  200,
+);
 
 Map<String, dynamic> row(int id) => {
   'id': id,
@@ -34,56 +34,115 @@ Map<String, dynamic> row(int id) => {
 };
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  final sources = {plugin.id: File('bilibili-pro-1.0.9.js').readAsStringSync()};
   test('旧版 B 站歌曲忽略全局下载档位，只显示视频原声', () async {
-    final service = PluginRuntimeService(httpClient: MockClient((_) async {
-      fail('声明的单档音质不需要联网探测');
-    }));
-    addTearDown(service.dispose);
-    final options = await service.discoverQualities(
-      plugin, {'id': '123', 'qualities': ['flac', '320k']},
-      preferredQuality: '320k',
+    final service = PluginRuntimeService(
+      pluginSources: sources,
+      httpClient: MockClient((_) async {
+        fail('声明的单档音质不需要联网探测');
+      }),
     );
+    addTearDown(service.dispose);
+    final options = await service.discoverQualities(plugin, {
+      'id': '123',
+      'qualities': ['flac', '320k'],
+    }, preferredQuality: '320k');
     expect(options, [bilibiliOriginalAudioQuality]);
     expect(qualityDisplayLabel(options.single), '视频原声');
   });
 
-  test('从旧歌曲补查作者 UID 并合并跨页投稿', () async {
-    final requested = <String>[];
-    final service = PluginRuntimeService(httpClient: MockClient((request) async {
-      final uri = request.url;
-      if (uri.path == '/x/web-interface/view') {
-        expect(uri.queryParameters['aid'], '456');
-        return response({'owner': {'mid': 123}});
-      }
-      expect(uri.path, '/x/v2/medialist/resource/list');
-      expect(uri.queryParameters['biz_id'], '123');
-      final oid = uri.queryParameters['oid'] ?? '';
-      requested.add(oid);
-      return response({
-        'total_count': 34,
-        'has_more': oid.isEmpty,
-        'media_list': [
-          for (var id = oid.isEmpty ? 1 : 30; id <= (oid.isEmpty ? 30 : 34); id++)
-            row(id),
-        ],
-      });
-    }));
+  test('宿主只获取头像和粉丝，其余作者资料由插件返回', () async {
+    int directCalls = 0;
+    final service = PluginRuntimeService(
+      pluginSources: {
+        plugin.id:
+            "module.exports = { search: async () => [], getArtistInfo: async () => "
+            "({name:'插件昵称', description:'插件简介', worksNum:7}) };",
+      },
+      httpClient: MockClient((request) async {
+        directCalls++;
+        expect(request.url.path, '/x/web-interface/card');
+        return response({
+          'card': {
+            'name': '接口昵称',
+            'face': 'https://example.org/avatar.jpg',
+            'sign': '接口简介',
+          },
+          'follower': 123,
+          'archive_count': 999,
+        });
+      }),
+    );
     addTearDown(service.dispose);
 
-    final songs = await service.getArtistSongs(plugin, artist({
-      'name': '测试作者',
-      'bilibiliVideo': {'aid': '456'},
-    }));
+    final profile = await service.getBilibiliArtistProfile(
+      plugin,
+      artist({'mid': 123}),
+    );
+    expect(directCalls, 0);
+    expect(profile, (name: '插件昵称', posts: 7, bio: '插件简介'));
+    final stats = await service.getBilibiliArtistPublicStats('123');
+    expect(directCalls, 1);
+    expect(stats, (avatar: 'https://example.org/avatar.jpg', followers: 123));
+  });
+
+  test('从旧歌曲补查作者 UID 并合并跨页投稿', () async {
+    final requested = <String>[];
+    final service = PluginRuntimeService(
+      pluginSources: sources,
+      httpClient: MockClient((request) async {
+        final uri = request.url;
+        if (uri.path == '/x/web-interface/view') {
+          expect(uri.queryParameters['aid'], '456');
+          return response({
+            'owner': {'mid': 123},
+          });
+        }
+        expect(uri.path, '/x/v2/medialist/resource/list');
+        expect(uri.queryParameters['biz_id'], '123');
+        final oid = uri.queryParameters['oid'] ?? '';
+        requested.add(oid);
+        return response({
+          'total_count': 34,
+          'has_more': oid.isEmpty,
+          'media_list': [
+            for (
+              var id = oid.isEmpty ? 1 : 30;
+              id <= (oid.isEmpty ? 30 : 34);
+              id++
+            )
+              row(id),
+          ],
+        });
+      }),
+    );
+    addTearDown(service.dispose);
+
+    final songs = await service.getArtistSongs(
+      plugin,
+      artist({
+        'name': '测试作者',
+        'bilibiliVideo': {'aid': '456'},
+      }),
+    );
     expect(songs.map((song) => song.title), [
       '投稿 34',
       for (var i = 1; i <= 33; i++) '投稿 $i',
     ]);
-    await service.getArtistSongs(plugin, artist({'mid': 123}));
+    await service.getArtistSongs(
+      plugin,
+      artist({
+        'name': '测试作者',
+        'bilibiliVideo': {'aid': '456'},
+      }),
+    );
     expect(requested, ['', '30']);
   });
 
   test('合集列表跨过只有系列的页，合集作品完整分页', () async {
     final service = PluginRuntimeService(
+      pluginSources: sources,
       httpClient: MockClient((request) async {
         final params = request.url.queryParameters;
         final page = int.parse((params['page_num'] ?? params['pn'])!);
@@ -129,18 +188,20 @@ void main() {
     );
     addTearDown(service.dispose);
 
-    final catalog = await service.getBilibiliArtistCollections('123');
+    final profile = artist({'mid': 123, 'name': '测试作者'});
+    final catalog = await service.getBilibiliArtistCollections(plugin, profile);
     final series = catalog.where((item) => item.isSeries).single;
     final seriesSongs = await service.getBilibiliCollectionSongs(
-      plugin, '123', '测试作者', series,
+      plugin,
+      profile,
+      series,
     );
     expect(seriesSongs.map((song) => song.id), ['201', '202']);
     final collection = catalog.where((item) => !item.isSeries).single;
     expect(collection.title, '合集一');
     final songs = await service.getBilibiliCollectionSongs(
       plugin,
-      '123',
-      '测试作者',
+      profile,
       collection,
     );
     expect(songs.map((song) => song.title), ['作品 1', '作品 2']);
@@ -149,17 +210,20 @@ void main() {
 
   test('1249 条投稿跨页且接口总数波动时仍然取齐', () async {
     var requests = 0;
-    final service = PluginRuntimeService(httpClient: MockClient((request) async {
-      final cursor = request.url.queryParameters['oid'];
-      final first = int.tryParse(cursor ?? '') ?? 1;
-      final last = first + 49 < 1249 ? first + 49 : 1249;
-      requests++;
-      return response({
-        'total_count': requests.isEven ? 1248 : 1249,
-        'has_more': last < 1249,
-        'media_list': [for (var id = first; id <= last; id++) row(id)],
-      });
-    }));
+    final service = PluginRuntimeService(
+      pluginSources: sources,
+      httpClient: MockClient((request) async {
+        final cursor = request.url.queryParameters['oid'];
+        final first = int.tryParse(cursor ?? '') ?? 1;
+        final last = first + 49 < 1249 ? first + 49 : 1249;
+        requests++;
+        return response({
+          'total_count': requests.isEven ? 1248 : 1249,
+          'has_more': last < 1249,
+          'media_list': [for (var id = first; id <= last; id++) row(id)],
+        });
+      }),
+    );
     addTearDown(service.dispose);
     final songs = await service.getArtistSongs(plugin, artist({'mid': 123}));
     expect(songs, hasLength(1249));
@@ -170,32 +234,42 @@ void main() {
     var statsRequests = 0;
     var expectedPosts = 1715;
     var emptyLastPage = false;
-    final service = PluginRuntimeService(httpClient: MockClient((request) async {
-      if (request.url.path == '/x/space/navnum') {
-        statsRequests++;
-        expect(request.url.queryParameters['mid'], '123');
-        return response({'video': expectedPosts});
-      }
-      final cursor = int.tryParse(request.url.queryParameters['oid'] ?? '') ?? 1;
-      final last = cursor + 49 < 1715 ? cursor + 49 : 1715;
-      final end = cursor == 1715 || (emptyLastPage && cursor > 1000);
-      return response({
-        'total_count': emptyLastPage && end ? 0 : 1717,
-        'has_more': !end,
-        'media_list': [
-          if (!emptyLastPage || !end)
-            for (var id = cursor; id <= last; id++) row(id),
-        ],
-      });
-    }));
+    final service = PluginRuntimeService(
+      pluginSources: sources,
+      httpClient: MockClient((request) async {
+        if (request.url.path == '/x/space/navnum') {
+          statsRequests++;
+          expect(request.url.queryParameters['mid'], '123');
+          return response({'video': expectedPosts});
+        }
+        final cursor =
+            int.tryParse(request.url.queryParameters['oid'] ?? '') ?? 1;
+        final last = cursor + 49 < 1715 ? cursor + 49 : 1715;
+        final end = cursor == 1715 || (emptyLastPage && cursor > 1000);
+        return response({
+          'total_count': emptyLastPage && end ? 0 : 1717,
+          'has_more': !end,
+          'media_list': [
+            if (!emptyLastPage || !end)
+              for (var id = cursor; id <= last; id++) row(id),
+          ],
+        });
+      }),
+    );
     addTearDown(service.dispose);
 
     // 意外空页仍不足以将部分结果当成完整列表。
     emptyLastPage = true;
-    await expectLater(service.getArtistSongs(plugin, artist({'mid': 123})), throwsException);
+    await expectLater(
+      service.getArtistSongs(plugin, artist({'mid': 123})),
+      throwsException,
+    );
     emptyLastPage = false;
     expectedPosts = 1717;
-    await expectLater(service.getArtistSongs(plugin, artist({'mid': 123})), throwsException);
+    await expectLater(
+      service.getArtistSongs(plugin, artist({'mid': 123})),
+      throwsException,
+    );
     expectedPosts = 1715;
     final songs = await service.getArtistSongs(plugin, artist({'mid': 123}));
     expect(songs, hasLength(1715));
@@ -204,15 +278,18 @@ void main() {
 
   test('分页重复按加载故障处理，重试可以恢复', () async {
     var broken = true;
-    final service = PluginRuntimeService(httpClient: MockClient((request) async {
-      expect(request.url.path, '/x/v2/medialist/resource/list');
-      final first = request.url.queryParameters['oid'] == null;
-      return response({
-        'total_count': 2,
-        'has_more': first || broken,
-        'media_list': [row(first || broken ? 1 : 2)],
-      });
-    }));
+    final service = PluginRuntimeService(
+      pluginSources: sources,
+      httpClient: MockClient((request) async {
+        expect(request.url.path, '/x/v2/medialist/resource/list');
+        final first = request.url.queryParameters['oid'] == null;
+        return response({
+          'total_count': 2,
+          'has_more': first || broken,
+          'media_list': [row(first || broken ? 1 : 2)],
+        });
+      }),
+    );
     addTearDown(service.dispose);
     final catalog = artist({}, id: '123');
     await expectLater(service.getArtistSongs(plugin, catalog), throwsException);

@@ -189,13 +189,8 @@ class PluginCatalogResult {
   final Map<String, dynamic> rawData;
 }
 
-typedef BilibiliArtistProfile = ({
-  String name,
-  String avatar,
-  int? followers,
-  int? posts,
-  String bio,
-});
+typedef BilibiliArtistProfile = ({String name, int? posts, String bio});
+typedef BilibiliArtistPublicStats = ({String avatar, int? followers});
 
 typedef BilibiliCollection = ({
   bool isSeries,
@@ -2662,8 +2657,9 @@ class PluginRuntimeService {
   Future<dynamic> _callOnCurrentIsolate(
     EnabledMusicPlugin plugin,
     String method,
-    List<dynamic> args,
-  ) async {
+    List<dynamic> args, {
+    Duration timeout = const Duration(seconds: 30),
+  }) async {
     _activeRuntimeOperations++;
     try {
       await _ensurePlugin(plugin);
@@ -2676,7 +2672,7 @@ class PluginRuntimeService {
       }
       final result = await _runtime!.handlePromise(
         promise,
-        timeout: const Duration(seconds: 30),
+        timeout: timeout,
       );
       if (result.isError) {
         throw Exception(_friendlyError(result.stringResult));
@@ -8989,139 +8985,118 @@ class PluginRuntimeService {
     return _parseBilibiliResponse(response, label);
   }
 
-  Future<BilibiliArtistProfile> getBilibiliArtistProfile(String mid) async {
+  Future<BilibiliArtistPublicStats> getBilibiliArtistPublicStats(String mid) async {
     final data = await _getBilibiliSpaceData(
-      mid, '/x/web-interface/card', {'mid': mid}, 'B 站 UP 主资料',
+      mid, '/x/web-interface/card', {'mid': mid}, 'B 站 UP 主头像和粉丝数',
     );
     final card = data['card'];
     if (card is! Map) throw Exception('B 站返回了无效的 UP 主资料');
     return (
-      name: card['name']?.toString() ?? '',
       avatar: _normalizeImageUrl(card['face']?.toString() ?? ''),
       followers: int.tryParse('${data['follower'] ?? card['fans']}'),
-      posts: int.tryParse('${data['archive_count']}'),
-      bio: card['sign']?.toString() ?? '',
     );
   }
 
-  Future<List<BilibiliCollection>> getBilibiliArtistCollections(String mid) async {
-    final collections = <String, BilibiliCollection>{};
-    for (var page = 1; ; page++) {
-      final data = await _getBilibiliSpaceData(
-        mid, '/x/polymer/web-space/seasons_series_list',
-        {'mid': mid, 'page_num': '$page', 'page_size': '20'}, 'B 站合集列表',
-      );
-      final items = data['items_lists'];
-      if (items is! Map) throw Exception('B 站返回了无效的合集列表');
-      for (final (key, idKey, label, isSeries) in const [
-        ('seasons_list', 'season_id', '合集', false),
-        ('series_list', 'series_id', '系列', true),
-      ]) {
-        for (final entry in (items[key] as List? ?? const [])) {
-          final meta = entry is Map ? entry['meta'] : null;
-          if (meta is! Map) continue;
-          final id = meta[idKey]?.toString() ?? '';
-          if (id.isEmpty) continue;
-          collections['$key/$id'] = (
-            isSeries: isSeries,
-            id: id,
-            title: (meta['title'] ?? meta['name'] ?? label).toString(),
-            cover: _normalizeImageUrl(meta['cover']?.toString() ?? ''),
-            description: meta['description']?.toString() ?? '',
-            count: int.tryParse('${meta['total']}'),
-          );
-        }
-      }
-      if (!_hasNextBilibiliCollectionPage(items['page'], page)) {
-        return collections.values.toList();
-      }
+  Future<dynamic> _callBilibiliArtistPlugin(
+    EnabledMusicPlugin plugin, String method, List<dynamic> args,
+  ) {
+    if (plugin.isLx) {
+      throw Exception('此插件未提供 B 站作者详情，请使用新版哔哩哔哩Pro');
     }
+    return _runsPluginsInBackground
+        ? _runPluginOperation(plugin, 'bilibiliArtistCatalog', {'method': method, 'args': args})
+        : _callOnCurrentIsolate(plugin, method, args, timeout: const Duration(seconds: 100));
+  }
+
+  static Map<String, dynamic> _bilibiliPluginArtistItem(PluginCatalogResult artist) => {
+    'id': artist.id,
+    'name': artist.title,
+    ...artist.rawData,
+  };
+
+  Future<BilibiliArtistProfile> getBilibiliArtistProfile(
+    EnabledMusicPlugin plugin, PluginCatalogResult artist,
+  ) async {
+    final data = await _callBilibiliArtistPlugin(plugin, 'getArtistInfo', [_bilibiliPluginArtistItem(artist)]);
+    if (data is! Map) throw Exception('插件返回的 UP 主资料格式无效');
+    return (
+      name: (data['name'] ?? data['title'] ?? '').toString(),
+      posts: int.tryParse('${data['worksNum']}'),
+      bio: (data['description'] ?? data['sign'] ?? '').toString(),
+    );
+  }
+
+  Future<List<BilibiliCollection>> getBilibiliArtistCollections(
+    EnabledMusicPlugin plugin, PluginCatalogResult artist,
+  ) async {
+    final data = await _callBilibiliArtistPlugin(plugin, 'getArtistCollections', [_bilibiliPluginArtistItem(artist)]);
+    return [
+      for (final row in _extractResultList(data))
+        if (row['id']?.toString().isNotEmpty == true)
+          (
+            id: row['id'].toString(),
+            isSeries: row['isSeries'] == true,
+            title: row['title']?.toString() ?? '',
+            cover: _normalizeImageUrl(row['artwork']?.toString() ?? ''),
+            description: row['description']?.toString() ?? '',
+            count: int.tryParse('${row['count']}'),
+          ),
+    ];
   }
 
   Future<List<PluginSearchSong>> getBilibiliCollectionSongs(
-    EnabledMusicPlugin plugin,
-    String mid,
-    String author,
-    BilibiliCollection collection,
+    EnabledMusicPlugin plugin, PluginCatalogResult artist, BilibiliCollection collection,
   ) async {
-    final songs = <String, PluginSearchSong>{};
-    for (var page = 1; ; page++) {
-      final data = await _getBilibiliSpaceData(
-        mid,
-        collection.isSeries
-            ? '/x/series/archives'
-            : '/x/polymer/web-space/seasons_archives_list',
-        {
-          'mid': mid,
-          if (collection.isSeries) ...{
-            'series_id': collection.id,
-            'pn': '$page',
-            'ps': '50',
-          } else ...{
-            'season_id': collection.id,
-            'page_num': '$page',
-            'page_size': '50',
-          },
-        },
-        collection.isSeries ? 'B 站系列作品' : 'B 站合集作品',
-      );
-      final archives = data['archives'];
-      if (archives is! List) throw Exception('B 站返回了无效的合集作品');
-      for (final row in archives.whereType<Map>()) {
-        final aid = row['aid']?.toString() ?? '';
-        final bvid = row['bvid']?.toString() ?? '';
-        final id = bvid.isEmpty ? aid : bvid;
-        if (id.isEmpty || row['title'] is! String) continue;
-        songs.putIfAbsent(id, () {
-          final raw = <String, dynamic>{
-            'id': id,
-            'aid': aid,
-            if (bvid.isNotEmpty) 'bvid': bvid,
-            'title': row['title'],
-            'artist': author,
-            'album': collection.title,
-            'duration': row['duration'],
-            'pubdate': row['pubdate'] ?? row['ctime'],
-            'quality': bilibiliOriginalAudioQuality,
-            'artwork': _normalizeImageUrl(row['pic']?.toString() ?? ''),
-            'singerList': [{'id': mid, 'mid': mid, 'name': author}],
-          };
-          return _toSearchSong(plugin.id, _resetMediaItem(plugin, raw));
-        });
-      }
-      if (!_hasNextBilibiliCollectionPage(data['page'], page)) {
-        return songs.values.toList();
-      }
-    }
+    final data = await _callBilibiliArtistPlugin(plugin, 'getCollectionWorks', [
+      _bilibiliPluginArtistItem(artist),
+      {'id': collection.id, 'isSeries': collection.isSeries, 'title': collection.title},
+    ]);
+    return _extractResultList(data)
+        .map((row) => _toSearchSong(plugin.id, _resetMediaItem(plugin, row)))
+        .toList();
   }
 
-  static bool _hasNextBilibiliCollectionPage(dynamic info, int page) {
-    if (info is Map) {
-      final number = int.tryParse('${info['page_num'] ?? info['num']}');
-      final size = int.tryParse('${info['page_size'] ?? info['size']}');
-      final total = int.tryParse('${info['total']}');
-      if (number == page && size != null && size > 0 && total != null && total >= 0) {
-        return page * size < total;
+  Future<List<Map<String, dynamic>>> _getBilibiliPluginPosts(
+    EnabledMusicPlugin plugin, PluginCatalogResult artist,
+  ) async {
+    final rows = <String, Map<String, dynamic>>{};
+    for (var page = 1; page <= 100; page++) {
+      final result = await _callBilibiliArtistPlugin(
+        plugin, 'getArtistWorks', [_bilibiliPluginArtistItem(artist), page, 'music'],
+      );
+      final batch = _extractResultList(result);
+      final before = rows.length;
+      for (final row in batch) {
+        final identity = row['aid'] ?? row['bvid'] ?? row['id'];
+        if (identity != null) rows.putIfAbsent(identity.toString(), () => row);
+      }
+      if (result is Map && result['isEnd'] == true) return rows.values.toList();
+      if (batch.isEmpty || rows.length == before) {
+        throw Exception('插件未能完成 B 站投稿分页，请使用新版哔哩哔哩Pro');
       }
     }
-    throw Exception('B 站返回了无效的合集分页信息');
+    throw Exception('插件未能完成 B 站投稿分页');
   }
 
   Future<List<PluginSearchSong>> _getBilibiliArtistSongs(
     EnabledMusicPlugin plugin,
     PluginCatalogResult artist,
   ) async {
-    final mid = await resolveBilibiliArtistMid(artist);
-    final cached = _bilibiliArtistCache[mid];
+    final mid = _extractBilibiliMid(artist.rawData);
+    final video = artist.rawData['bilibiliVideo'];
+    final key = mid.isNotEmpty
+        ? '${plugin.id}/$mid'
+        : '${plugin.id}/${artist.id}/${video is Map ? video['bvid'] ?? video['aid'] ?? '' : ''}';
+    final cached = _bilibiliArtistCache[key];
     final now = DateTime.now();
     var rows = cached?.rows;
     if (cached == null ||
         now.difference(cached.fetchedAt) >= const Duration(minutes: 5)) {
-      final uid = mid;
+      final uid = key;
       try {
         rows = await _bilibiliArtistRequests.putIfAbsent(uid, () async {
           try {
-            final posts = await _fetchBilibiliHomepagePosts(uid);
+            final posts = await _getBilibiliPluginPosts(plugin, artist);
             _bilibiliArtistCache.remove(uid);
             _bilibiliArtistCache[uid] = (fetchedAt: DateTime.now(), rows: posts);
             if (_bilibiliArtistCache.length > 16) {
@@ -9143,89 +9118,6 @@ class PluginRuntimeService {
     return rows!
         .map((raw) => _toSearchSong(plugin.id, _resetMediaItem(plugin, {...raw})))
         .toList();
-  }
-
-  /// 个人空间「播放全部」的投稿列表会在下一页重复上一页的末条。
-  Future<List<Map<String, dynamic>>> _fetchBilibiliHomepagePosts(String mid) async {
-    const musicTids = {3, 28, 29, 30, 31, 59, 130, 193, 243};
-    final posts = <String, Map<String, dynamic>>{};
-    final cursors = <String>{};
-    var oid = '';
-    var otype = '';
-    int? expected;
-    while (true) {
-      final url = Uri.https('api.bilibili.com', '/x/v2/medialist/resource/list', {
-        'type': '1',
-        'biz_id': mid,
-        'ps': '50',
-        'direction': 'false',
-        if (oid.isNotEmpty) ...{'oid': oid, 'otype': otype},
-      });
-      final response = await _rawGet(url);
-      final data = _parseBilibiliResponse(response, 'B 站主页投稿');
-      final batch = data['media_list'];
-      final more = data['has_more'];
-      final count = int.tryParse(data['total_count']?.toString() ?? '');
-      if (more is! bool || count == null || count < 0 ||
-          (batch is! List && !(batch == null && count == 0 && !more))) {
-        throw Exception('B 站主页投稿返回了无效分页数据');
-      }
-      expected ??= count;
-      for (final row in (batch as List? ?? const [])) {
-        if (row is! Map) throw Exception('B 站返回了无效投稿');
-        oid = row['id']?.toString() ?? '';
-        otype = row['type']?.toString() ?? '';
-        final bvid = row['bv_id']?.toString() ?? '';
-        final upper = row['upper'];
-        final author = upper is Map ? upper['name'] : null;
-        if (oid.isEmpty || otype.isEmpty || row['title'] is! String) {
-          throw Exception('B 站投稿缺少编号或标题');
-        }
-        posts.putIfAbsent(oid, () => {
-          'id': bvid.isNotEmpty ? bvid : oid,
-          if (bvid.isNotEmpty) 'bvid': bvid,
-          'aid': oid,
-          'title': row['title'],
-          'artist': author,
-          'album': 'B站投稿',
-          'duration': row['duration'],
-          'artwork': row['cover'],
-          'pubdate': row['pubtime'],
-          'quality': bilibiliOriginalAudioQuality,
-          'tid': int.tryParse(row['tid']?.toString() ?? ''),
-          if (upper is Map) 'singerList': [
-            {'id': upper['mid'], 'mid': upper['mid'], 'name': author, 'avatar': upper['face']},
-          ],
-        });
-      }
-      final stalled = oid.isEmpty || !cursors.add('$oid/$otype');
-      if (more && !stalled) continue;
-
-      // 「播放全部」与个人空间统计可能采用不同口径。只有服务器明确
-      // 返回末页时，才用个人空间的投稿数核对差额。
-      final total = count > expected ? count : expected;
-      var complete = !more && posts.length >= total;
-      if (!complete && !more && posts.isNotEmpty) {
-        try {
-          final stats = await _getBilibiliSpaceData(
-            mid,
-            '/x/space/navnum',
-            {'mid': mid},
-            'B 站个人空间投稿数',
-          );
-          complete = int.tryParse('${stats['video']}') == posts.length;
-        } catch (_) {
-          // 无法独立核对时保留分页错误。
-        }
-      }
-      if (complete || (stalled && posts.length >= total)) {
-        return [
-          ...posts.values.where((row) => musicTids.contains(row['tid'])),
-          ...posts.values.where((row) => !musicTids.contains(row['tid'])),
-        ];
-      }
-      throw Exception('B 站投稿分页中断，已核对 ${posts.length}/$total 条');
-    }
   }
 
   Future<PluginVideoSource?> _resolveBilibiliVideoSource(
@@ -10227,6 +10119,18 @@ class PluginRuntimeService {
           ]);
           break;
         }
+      case 'bilibiliArtistCatalog':
+        if (payload is! Map ||
+            !const {'getArtistInfo', 'getArtistWorks', 'getArtistCollections', 'getCollectionWorks'}
+                .contains(payload['method']) ||
+            payload['args'] is! List) {
+          throw Exception('插件作者详情参数无效');
+        }
+        data = await service._callOnCurrentIsolate(
+          plugin, payload['method'] as String, List<dynamic>.from(payload['args'] as List),
+          timeout: const Duration(seconds: 100),
+        );
+        break;
       case 'getArtistWorks':
         {
           if (payload is! Map || payload['rawData'] is! Map) {
