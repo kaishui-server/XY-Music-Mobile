@@ -1,0 +1,88 @@
+import 'dart:convert';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:xy_music/src/plugins/plugin_runtime.dart';
+
+const plugin = EnabledMusicPlugin(
+  id: 'bilibili',
+  name: '哔哩哔哩',
+  path: '',
+);
+
+PluginCatalogResult artist(Map<String, dynamic> raw, {String id = '测试作者'}) =>
+    PluginCatalogResult(
+      pluginId: plugin.id,
+      id: id,
+      title: '测试作者',
+      subtitle: '',
+      coverUrl: '',
+      rawData: raw,
+    );
+
+http.Response response(Map<String, dynamic> data) =>
+    http.Response.bytes(utf8.encode(jsonEncode({'code': 0, 'data': data})), 200);
+
+Map<String, dynamic> row(int id) => {
+  'id': id,
+  'type': 2,
+  'tid': id == 34 ? '28' : 95,
+  'title': '投稿 $id',
+  'duration': 60,
+};
+
+void main() {
+  test('从旧歌曲补查作者 UID 并合并跨页投稿', () async {
+    final requested = <String>[];
+    final service = PluginRuntimeService(httpClient: MockClient((request) async {
+      final uri = request.url;
+      if (uri.path == '/x/web-interface/view') {
+        expect(uri.queryParameters['aid'], '456');
+        return response({'owner': {'mid': 123}});
+      }
+      expect(uri.path, '/x/v2/medialist/resource/list');
+      expect(uri.queryParameters['biz_id'], '123');
+      final oid = uri.queryParameters['oid'] ?? '';
+      requested.add(oid);
+      return response({
+        'total_count': 34,
+        'has_more': oid.isEmpty,
+        'media_list': [
+          for (var id = oid.isEmpty ? 1 : 30; id <= (oid.isEmpty ? 30 : 34); id++)
+            row(id),
+        ],
+      });
+    }));
+    addTearDown(service.dispose);
+
+    final songs = await service.getArtistSongs(plugin, artist({
+      'name': '测试作者',
+      'bilibiliVideo': {'aid': '456'},
+    }));
+    expect(songs.map((song) => song.title), [
+      '投稿 34',
+      for (var i = 1; i <= 33; i++) '投稿 $i',
+    ]);
+    await service.getArtistSongs(plugin, artist({'mid': 123}));
+    expect(requested, ['', '30']);
+  });
+
+  test('分页重复按加载故障处理，重试可以恢复', () async {
+    var broken = true;
+    final service = PluginRuntimeService(httpClient: MockClient((request) async {
+      expect(request.url.path, '/x/v2/medialist/resource/list');
+      final first = request.url.queryParameters['oid'] == null;
+      return response({
+        'total_count': 2,
+        'has_more': first || broken,
+        'media_list': [row(first || broken ? 1 : 2)],
+      });
+    }));
+    addTearDown(service.dispose);
+    final catalog = artist({}, id: '123');
+    await expectLater(service.getArtistSongs(plugin, catalog), throwsException);
+    broken = false;
+    expect(await service.getArtistSongs(plugin, catalog), hasLength(2));
+  });
+}

@@ -1847,7 +1847,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   /// 查看作者发布的歌曲：以歌曲数据里的歌手条目为目录项，复用搜索页
-  /// 的歌手详情页加载作品；插件未实现详情接口时由运行时回退按名搜索。
+  /// 的歌手详情页加载作品。
   Future<void> _openArtistWorks(QueueItem item, SongArtistInfo artist) async {
     // 与 _showSongInfoSheet 一致：识曲歌曲按完整回退链兜底，保证
     // 「作品」入口打开后仍能定位到实际解析该歌的插件。
@@ -1875,6 +1875,15 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     }
     if (artist.artistId.isNotEmpty) {
       raw.putIfAbsent('id', () => artist.artistId);
+    }
+    if (isBilibiliPluginSource(plugin)) {
+      final video = item.pluginData;
+      if (video != null) {
+        final owner = video['owner'];
+        final mid = video['mid'] ?? (owner is Map ? owner['mid'] : null);
+        if (mid != null) raw.putIfAbsent('mid', () => mid);
+        raw['bilibiliVideo'] = video;
+      }
     }
     final catalog = PluginCatalogResult(
       pluginId: plugin.id,

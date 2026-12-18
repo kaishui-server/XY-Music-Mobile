@@ -1657,6 +1657,9 @@ class PluginRuntimeService {
   final Map<String, Future<void>> _loadTasks = {};
   final Map<String, Future<String>> _pluginSourceTasks = {};
   final Map<String, _NeteaseTrackMeta> _neteaseTrackMetaCache = {};
+  final _bilibiliArtistCache =
+      <String, ({DateTime fetchedAt, List<Map<String, dynamic>> rows})>{};
+  final _bilibiliArtistRequests = <String, Future<List<Map<String, dynamic>>>>{};
   final Map<String, Future<_QualityProbeOutcome>> _qualityDiscoveryCache = {};
 
   /// 已完成的音质探测结果（同步可读）：正式解析音质链时用它裁剪候选档位，
@@ -2932,6 +2935,9 @@ class PluginRuntimeService {
     PluginCatalogResult artist, {
     String? lxSource,
   }) async {
+    if (_isBilibiliPlugin(plugin) || lxSource == 'bili') {
+      return _getBilibiliArtistSongs(plugin, artist);
+    }
     if (plugin.isLx) {
       return _searchLxPlugin(plugin, artist.title, onlySource: lxSource);
     }
@@ -2993,16 +2999,10 @@ class PluginRuntimeService {
         return _extractResultList(response);
       }
 
-      // B 站用户作品接口默认每页约 20～30 首，必须继续请求后续页。
-      // 不能用“本页少于 20 首”作为结束条件：不同版本插件的 page size
-      // 不一致，恰好 20 首时会被误认为只有一页。发现空页或重复页后停止，
-      // 避免某些旧插件忽略 page 参数时死循环。
       final pages = <Map<String, dynamic>>[];
       final seenItemKeys = <String>{};
       Object? pageError;
-      // B 站 UP 主作品数量可能远超一页；上限只用于防止异常插件忽略
-      // page 参数时无限请求，正常情况下会在空页或重复页提前结束。
-      final maxPages = _isBilibiliPlugin(plugin) ? 100 : 1;
+      const maxPages = 1;
       for (var page = 1; page <= maxPages; page++) {
         late final List<Map<String, dynamic>> current;
         try {
@@ -3016,8 +3016,6 @@ class PluginRuntimeService {
         if (current.isEmpty) break;
         final newItems = current
             .where((item) {
-              // B 站部分插件会把 UP 主 mid 放进通用 id 字段，导致同一
-              // 页内所有作品被误判为重复；视频 ID 必须优先使用。
               final id =
                   item['bvid'] ??
                   item['aid'] ??
@@ -3032,14 +3030,7 @@ class PluginRuntimeService {
                   '${item['title'] ?? item['name'] ?? ''}|'
                   '${item['artist'] ?? item['author'] ?? ''}|'
                   '${item['duration'] ?? item['length'] ?? ''}';
-              // 某些 B 站插件的通用 id 实际是 UP 主 mid；把标题等
-              // 描述字段并入去重键，既能保留同一 UP 主的不同作品，
-              // 又能识别后续页是否只是重复返回第一页。
-              final key = identity.isNotEmpty
-                  ? (_isBilibiliPlugin(plugin)
-                        ? '$identity|$description'
-                        : identity)
-                  : description;
+              final key = identity.isNotEmpty ? identity : description;
               return seenItemKeys.add(key);
             })
             .toList(growable: false);
@@ -3052,24 +3043,6 @@ class PluginRuntimeService {
         // al.picUrl 缺失时只剩数值 picId），这里与搜索路径保持一致补全。
         if (_isNeteaseMusicPlugin(plugin) || list.any(_looksLikeNeteaseTrack)) {
           list = await _backfillNeteaseTrackMeta(list);
-        }
-        // 常见的 B 站插件忽略 page 参数，getArtistWorks 只返回第一页
-        // （约 30 条）。检测到翻页没有新增内容时，改由宿主直接调用
-        // B 站空间投稿接口拉取 UP 主的全部投稿。
-        if (_isBilibiliPlugin(plugin) && list.length <= 30) {
-          try {
-            final direct = await _fetchBilibiliSpaceArcs(artist.rawData);
-            if (direct.length > list.length) {
-              return direct
-                  .map(
-                    (raw) =>
-                        _toSearchSong(plugin.id, _resetMediaItem(plugin, raw)),
-                  )
-                  .toList();
-            }
-          } catch (_) {
-            // 直连接口不可用时保留插件返回的第一页结果。
-          }
         }
         return list
             .map(
@@ -8916,170 +8889,135 @@ class PluginRuntimeService {
     );
   }
 
-  static const _bilibiliSpaceHeaders = {
-    'User-Agent':
-        'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 '
-        '(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
-    'Referer': 'https://www.bilibili.com/',
-    'Origin': 'https://www.bilibili.com',
-  };
-
-  /// B 站 wbi 签名混淆表。签名算法：取 imgKey+subKey 按本表取前 32 位
-  /// 得 mixinKey，查询参数按 key 排序拼接后追加 mixinKey 取 md5。
-  static const _wbiMixinTable = [
-    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5,
-    49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55,
-    40, 61, 26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54, 21, 56, 59, 6, 63, 57,
-    62, 11, 36, 20, 34, 44, 52,
-  ];
-
-  static String? _cachedWbiMixinKey;
-  static DateTime? _cachedWbiMixinKeyAt;
-
-  Future<String?> _bilibiliWbiMixinKey() async {
-    // wbi 密钥每天轮换，缓存一小时足够。
-    final cachedAt = _cachedWbiMixinKeyAt;
-    if (_cachedWbiMixinKey != null &&
-        cachedAt != null &&
-        DateTime.now().difference(cachedAt) < const Duration(hours: 1)) {
-      return _cachedWbiMixinKey;
-    }
-    final response = await _rawGet(
-      Uri.https('api.bilibili.com', '/x/web-interface/nav'),
-      headers: _bilibiliSpaceHeaders,
-    );
-    final decoded = jsonDecode(
-      utf8.decode(response.bodyBytes, allowMalformed: true),
-    );
-    if (decoded is! Map || decoded['data'] is! Map) return null;
-    final wbi = (decoded['data'] as Map)['wbi_img'];
-    if (wbi is! Map) return null;
-    String keyFromUrl(dynamic url) =>
-        url?.toString().split('/').last.split('.').first ?? '';
-    final combined =
-        keyFromUrl(wbi['img_url']) + keyFromUrl(wbi['sub_url']);
-    if (combined.length < 64) return null;
-    final buffer = StringBuffer();
-    for (final index in _wbiMixinTable) {
-      buffer.write(combined[index]);
-      if (buffer.length == 32) break;
-    }
-    final key = buffer.toString();
-    if (key.length != 32) return null;
-    _cachedWbiMixinKey = key;
-    _cachedWbiMixinKeyAt = DateTime.now();
-    return key;
-  }
-
-  String _wbiSignedQuery(Map<String, String> params, String mixinKey) {
-    final sortedKeys = params.keys.toList()..sort();
-    final query = sortedKeys
-        .map((key) => '$key=${Uri.encodeComponent(params[key]!)}')
-        .join('&');
-    final wRid = md5.convert(utf8.encode('$query$mixinKey')).toString();
-    return '$query&w_rid=$wRid';
-  }
-
-  /// 从 UP 主条目中提取 mid。
   static String _extractBilibiliMid(Map<String, dynamic> raw) {
-    bool isMid(String value) => RegExp(r'^\d{2,16}$').hasMatch(value);
-    for (final key in const ['mid', 'uid', 'userId']) {
+    for (final key in const ['mid', 'uid', 'userId', 'user_id', 'artistId', 'id']) {
       final value = raw[key]?.toString().trim() ?? '';
-      if (isMid(value)) return value;
-    }
-    for (final node in _nestedTrackNodes(raw)) {
-      for (final key in const ['mid', 'uid', 'userId']) {
-        final value = node[key]?.toString().trim() ?? '';
-        if (isMid(value)) return value;
-      }
-    }
-    // 兜底：某些插件把 mid 放在通用 id 字段。
-    for (final node in _nestedTrackNodes(raw)) {
-      final value = node['id']?.toString().trim() ?? '';
-      if (isMid(value)) return value;
+      if (RegExp(r'^[1-9]\d{0,15}$').hasMatch(value)) return value;
     }
     return '';
   }
 
-  /// 直接调用 B 站空间投稿接口，分页拉取 UP 主的全部投稿视频。
-  /// 插件的 getArtistWorks 大多忽略 page 参数只返回第一页，这里在
-  /// 翻页检测失效时作为兜底，保证可以看到 UP 主的更多作品。
-  Future<List<Map<String, dynamic>>> _fetchBilibiliSpaceArcs(
-    Map<String, dynamic> rawData,
+  Future<List<PluginSearchSong>> _getBilibiliArtistSongs(
+    EnabledMusicPlugin plugin,
+    PluginCatalogResult artist,
   ) async {
-    final mid = _extractBilibiliMid(rawData);
-    if (mid.isEmpty) return const [];
-    final mixinKey = await _bilibiliWbiMixinKey();
-    final result = <Map<String, dynamic>>[];
-    const ps = 30;
-    // 上限 50 页（1500 个投稿）防止异常数据导致无限请求。
-    for (var pn = 1; pn <= 50; pn++) {
-      final params = <String, String>{
-        'mid': mid,
-        'pn': '$pn',
-        'ps': '$ps',
-        'order': 'pubdate',
-        'platform': 'web',
-        'web_location': '1550101',
-        'order_avoided': 'true',
-      };
-      final query = mixinKey == null
-          ? params.entries
-                .map((entry) => '${entry.key}=${entry.value}')
-                .join('&')
-          : _wbiSignedQuery(params, mixinKey);
-      final queryMap = <String, String>{};
-      for (final pair in query.split('&')) {
-        final index = pair.indexOf('=');
-        if (index > 0) {
-          queryMap[pair.substring(0, index)] = pair.substring(index + 1);
+    var mid = _extractBilibiliMid(artist.rawData);
+    if (mid.isEmpty) mid = _extractBilibiliMid({'id': artist.id});
+    final video = artist.rawData['bilibiliVideo'];
+    if (mid.isEmpty && video is Map) {
+      final identity = _extractBilibiliIdentity(Map<String, dynamic>.from(video));
+      if (identity.bvid.isNotEmpty || identity.aid.isNotEmpty) {
+        final response = await _rawGet(
+          Uri.https('api.bilibili.com', '/x/web-interface/view',
+            identity.bvid.isNotEmpty ? {'bvid': identity.bvid} : {'aid': identity.aid},
+          ),
+        );
+        final owner = _parseBilibiliResponse(response, 'B 站视频作者查询')['owner'];
+        if (owner is Map) {
+          mid = _extractBilibiliMid(Map<String, dynamic>.from(owner));
         }
       }
-      final response = await _rawGet(
-        Uri.https('api.bilibili.com', '/x/space/wbi/arc/search', queryMap),
-        headers: _bilibiliSpaceHeaders,
-      );
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        throw Exception('Bilibili 空间接口失败：HTTP ${response.statusCode}');
+    }
+    if (mid.isEmpty) throw Exception('无法确认该 UP 主的 B 站 UID');
+
+    final cached = _bilibiliArtistCache[mid];
+    final now = DateTime.now();
+    var rows = cached?.rows;
+    if (cached == null ||
+        now.difference(cached.fetchedAt) >= const Duration(minutes: 5)) {
+      final uid = mid;
+      try {
+        rows = await _bilibiliArtistRequests.putIfAbsent(uid, () async {
+          try {
+            final posts = await _fetchBilibiliHomepagePosts(uid);
+            _bilibiliArtistCache.remove(uid);
+            _bilibiliArtistCache[uid] = (fetchedAt: DateTime.now(), rows: posts);
+            if (_bilibiliArtistCache.length > 16) {
+              _bilibiliArtistCache.remove(_bilibiliArtistCache.keys.first);
+            }
+            return posts;
+          } finally {
+            _bilibiliArtistRequests.remove(uid);
+          }
+        });
+      } catch (error) {
+        if (cached == null ||
+            now.difference(cached.fetchedAt) >= const Duration(hours: 24)) {
+          final detail = _friendlyError(error.toString());
+          throw Exception('B 站投稿暂时无法加载。$detail');
+        }
       }
-      final decoded = jsonDecode(
-        utf8.decode(response.bodyBytes, allowMalformed: true),
-      );
-      if (decoded is! Map) {
-        throw Exception('Bilibili 空间接口返回了无效数据');
+    }
+    return rows!
+        .map((raw) => _toSearchSong(plugin.id, _resetMediaItem(plugin, {...raw})))
+        .toList();
+  }
+
+  /// 个人空间「播放全部」的投稿列表会在下一页重复上一页的末条。
+  Future<List<Map<String, dynamic>>> _fetchBilibiliHomepagePosts(String mid) async {
+    const musicTids = {3, 28, 29, 30, 31, 59, 130, 193, 243};
+    final posts = <String, Map<String, dynamic>>{};
+    final cursors = <String>{};
+    var oid = '';
+    var otype = '';
+    int? expected;
+    while (true) {
+      final url = Uri.https('api.bilibili.com', '/x/v2/medialist/resource/list', {
+        'type': '1',
+        'biz_id': mid,
+        'ps': '50',
+        'direction': 'false',
+        if (oid.isNotEmpty) ...{'oid': oid, 'otype': otype},
+      });
+      final response = await _rawGet(url);
+      final data = _parseBilibiliResponse(response, 'B 站主页投稿');
+      final batch = data['media_list'];
+      final more = data['has_more'];
+      final count = int.tryParse(data['total_count']?.toString() ?? '');
+      if (more is! bool || count == null || count < 0 ||
+          (batch is! List && !(batch == null && count == 0 && !more))) {
+        throw Exception('B 站主页投稿返回了无效分页数据');
       }
-      final code = decoded['code'];
-      if (code is num && code != 0) {
-        throw Exception(
-          'Bilibili 空间接口失败'
-          '${decoded['message'] == null ? '' : '：${decoded['message']}'}',
-        );
-      }
-      final data = decoded['data'];
-      final vlist = data is Map && data['list'] is Map
-          ? (data['list'] as Map)['vlist']
-          : null;
-      if (vlist is! List || vlist.isEmpty) break;
-      for (final item in vlist) {
-        if (item is! Map) continue;
-        final bvid = item['bvid']?.toString().trim() ?? '';
-        if (bvid.isEmpty) continue;
-        result.add({
-          'id': bvid,
-          'bvid': bvid,
-          'title': item['title'],
-          'artist': item['author'],
-          'author': item['author'],
+      expected ??= count;
+      if (count != expected) throw Exception('投稿数量已变化，请重试');
+      for (final row in (batch as List? ?? const [])) {
+        if (row is! Map) throw Exception('B 站返回了无效投稿');
+        oid = row['id']?.toString() ?? '';
+        otype = row['type']?.toString() ?? '';
+        final bvid = row['bv_id']?.toString() ?? '';
+        final upper = row['upper'];
+        final author = upper is Map ? upper['name'] : null;
+        if (oid.isEmpty || otype.isEmpty || row['title'] is! String) {
+          throw Exception('B 站投稿缺少编号或标题');
+        }
+        posts.putIfAbsent(oid, () => {
+          'id': bvid.isNotEmpty ? bvid : oid,
+          if (bvid.isNotEmpty) 'bvid': bvid,
+          'aid': oid,
+          'title': row['title'],
+          'artist': author,
           'album': 'B站投稿',
-          'length': item['length'],
-          'duration': item['length'],
-          'pic': item['pic'],
-          'cover': item['pic'],
+          'duration': row['duration'],
+          'artwork': row['cover'],
+          'pubdate': row['pubtime'],
+          'tid': int.tryParse(row['tid']?.toString() ?? ''),
+          if (upper is Map) 'singerList': [
+            {'id': upper['mid'], 'mid': upper['mid'], 'name': author, 'avatar': upper['face']},
+          ],
         });
       }
-      if (vlist.length < ps) break;
+      if (posts.length == expected) {
+        return [
+          ...posts.values.where((row) => musicTids.contains(row['tid'])),
+          ...posts.values.where((row) => !musicTids.contains(row['tid'])),
+        ];
+      }
+      if (posts.length > expected || !more || oid.isEmpty ||
+          !cursors.add('$oid/$otype')) {
+        final loaded = posts.length;
+        throw Exception('B 站投稿分页中断，已核对 $loaded/$expected 条');
+      }
     }
-    return result;
   }
 
   Future<PluginVideoSource?> _resolveBilibiliVideoSource(
