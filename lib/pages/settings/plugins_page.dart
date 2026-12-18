@@ -757,6 +757,19 @@ class _PluginsNotifier extends AsyncNotifier<List<_PluginInfo>> {
     }
   }
 
+  Future<_InstallSummary> _refreshInstalledPlugins(
+    _MutableInstallSummary summary,
+  ) async {
+    final items = await _load();
+    if (summary.installed > 0) {
+      // 同 ID 更新后，后台运行时仍持有旧脚本，刷新启用列表不足以重新载入。
+      ref.invalidate(pluginRuntimeProvider);
+    }
+    ref.invalidate(enabledMusicPluginsProvider);
+    state = AsyncData(items);
+    return summary.freeze();
+  }
+
   /// [kindHint] 为安装时用户所在分栏的分类标识：当前仅「其他」分栏的
   /// 手动归位语义生效（见 resolvePluginKindKey），其余分栏一律以脚本
   /// 内容契约判定归类。
@@ -806,9 +819,7 @@ class _PluginsNotifier extends AsyncNotifier<List<_PluginInfo>> {
             }
             await _yieldToUi();
           }
-          state = AsyncData(await _load());
-          ref.invalidate(enabledMusicPluginsProvider);
-          return summary.freeze();
+          return await _refreshInstalledPlugins(summary);
         }
       } catch (_) {
         // 不是插件索引时，继续按单个脚本处理并给出准确的格式错误。
@@ -829,9 +840,7 @@ class _PluginsNotifier extends AsyncNotifier<List<_PluginInfo>> {
       summary.failed++;
       summary.errors.add(error.toString());
     }
-    state = AsyncData(await _load());
-    ref.invalidate(enabledMusicPluginsProvider);
-    return summary.freeze();
+    return _refreshInstalledPlugins(summary);
   }
 
   Future<_InstallSummary> importPlugin({String? kindHint}) async {
@@ -890,9 +899,7 @@ class _PluginsNotifier extends AsyncNotifier<List<_PluginInfo>> {
         errors: [],
       );
     }
-    state = AsyncData(await _load());
-    ref.invalidate(enabledMusicPluginsProvider);
-    return summary.freeze();
+    return _refreshInstalledPlugins(summary);
   }
 
   Future<void> toggle(_PluginInfo plugin, bool value) async {
@@ -994,9 +1001,7 @@ class _PluginsNotifier extends AsyncNotifier<List<_PluginInfo>> {
       }
       await _yieldToUi();
     }
-    state = AsyncData(await _load());
-    ref.invalidate(enabledMusicPluginsProvider);
-    return summary.freeze();
+    return _refreshInstalledPlugins(summary);
   }
 
   /// 检测在线音源是否有新版本：只从来源地址拉取比对，**不写盘不安装**。
