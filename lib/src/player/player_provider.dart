@@ -6453,7 +6453,14 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
           androidAudioFocusGainType: allowOtherAudio
               ? AndroidAudioFocusGainType.gainTransientMayDuck
               : AndroidAudioFocusGainType.gain,
-          androidWillPauseWhenDucked: allowOtherAudio ? false : null,
+          // 必须显式置 true：置 false/null 时，其他应用发起
+          // AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK（导航播报、通知音、语音
+          // 助手等）会让系统直接对本应用这条音乐流施加 duck 衰减——那是
+          // 乘法压低 track 音量，应用侧 setVolume 无法抵消——表现为播放
+          // 中音量突然变小、对方结束后又自动回升的跳变。声明
+          // willPauseWhenDucked 后，框架改发 AUDIOFOCUS_LOSS_TRANSIENT，
+          // 由本应用自行决定是否让位（见 _handleAudioInterruption）。
+          androidWillPauseWhenDucked: true,
           avAudioSessionCategoryOptions: allowOtherAudio
               ? AVAudioSessionCategoryOptions.mixWithOthers
               : AVAudioSessionCategoryOptions.none,
@@ -6484,13 +6491,17 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       playbackChainLog('[中断] 决策：忽略（设置项允许与其他音频共存）');
       return;
     }
-    final shouldPause =
-        event.type == AudioInterruptionType.pause ||
-        event.type == AudioInterruptionType.unknown;
+    // pause 型中断在 Android 上有两个来源，且在 audio_session 的事件流里
+    // 无法区分：①别的应用请求 GAIN_TRANSIENT（导航播报、语音助手、录音）；
+    // ②别的应用想 duck 我们（已被 androidWillPauseWhenDucked 从 duck 语义
+    //    转成 pause 语义）。本应用的诉求是「其他应用发声时保持原音量继续
+    //    播放」，所以 pause 型只留痕不暂停；只有 unknown 型（真正的
+    //    AUDIOFOCUS_LOSS，例如另一个音乐应用开播把焦点拿走）才让位。
+    final shouldPause = event.type == AudioInterruptionType.unknown;
     if (event.begin) {
       if (shouldPause && _player.playing) {
         // 日志打点④：决策为暂停（这是「突然停播」最直接的动作源）。
-        playbackChainLog('[中断] 决策：暂停播放（pause 型中断）');
+        playbackChainLog('[中断] 决策：暂停播放（焦点被其他应用拿走）');
         _wasInterrupted = true;
         _flushCurrentPlaybackStats();
         unawaited(_player.pause());
@@ -6501,8 +6512,11 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
           'playing=${_player.playing}）',
         );
       }
-    } else if (shouldPause && _wasInterrupted) {
+    } else if (_wasInterrupted) {
       // 日志打点④：中断结束后的恢复决策。
+      // 注意：这里不能再要求 shouldPause。恢复事件由 audio_session 按
+      // 「是否 ducked」映射成 pause/gain 型，与开始时的 unknown 型不同名；
+      // 若沿用同一判定，因焦点被拿走而暂停的播放会在中断结束后再也起不来。
       playbackChainLog('[中断] 决策：中断结束，恢复播放');
       _wasInterrupted = false;
       // 与手动恢复播放一致走 _startPlayback：中断期间（通话/熄屏）
@@ -7468,6 +7482,14 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
           );
           await submitResolved(source);
         }
+        // 提交成功：给这条直链记上「已播过」的时刻。回播同一条目时，
+        // 运行时据此判断是否已超出复用窗口——播完一整首再点回来，旧地址
+        // 多半已过 CDN 时效，会重新解析而不是拿死链去建连空等。
+        runtime.markMediaSourceConsumed(
+          plugin,
+          pluginData,
+          quality: preferredQuality,
+        );
         playbackChainLog(
           '[播放链路] ${item.path} setUrl ${setUrlStopwatch.elapsedMilliseconds}ms',
         );
@@ -7593,6 +7615,18 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
             if (fresh == null) rethrow;
             owned = fresh;
             await submitOwnedUrl(owned);
+          }
+          // 同 plugin 分支：标记该直链已提交播放，回播超出复用窗口时
+          // 运行时重新解析，避免用整首歌之前的旧地址去建连空等。
+          final consumedPlugin = owned.plugin;
+          if (consumedPlugin != null) {
+            _ref
+                .read(pluginRuntimeProvider)
+                .markMediaSourceConsumed(
+                  consumedPlugin,
+                  item.pluginData ?? const <String, dynamic>{},
+                  quality: preferredQuality,
+                );
           }
           playbackChainLog(
             '[播放链路] ${item.path} setUrl ${setUrlStopwatch.elapsedMilliseconds}ms',

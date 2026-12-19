@@ -272,6 +272,14 @@ class _MediaSourceCacheEntry {
   DateTime cachedAt;
   Future<PluginMediaSource>? inFlight;
   PluginMediaSource? source;
+
+  /// 该条目的直链被真正提交给播放器（setUrl 成功）的时刻。
+  ///
+  /// 用于区分两种复用语义：
+  /// - 未消费（预取结果，还没播）：URL 刚解析出来，可以直接复用；
+  /// - 已消费：URL 已经被用来拉过一次流，之后每过一分钟都更接近
+  ///   CDN 签名失效边界。
+  DateTime? consumedAt;
 }
 
 /// Bilibili 视频流地址。DASH 视频通常需要 Referer 才能在 Android 播放器中
@@ -2181,6 +2189,21 @@ class PluginRuntimeService {
   /// 地址普遍只有几分钟时效，TTL 取保守的 5 分钟，并限制条目数量。
   static const Duration _mediaSourceCacheTtl = Duration(minutes: 5);
   static const int _mediaSourceCacheMaxEntries = 12;
+
+  /// 已播过的直链复用窗口：超过这个时长就不再「原样复用」。
+  ///
+  /// 真机症状（本次修复的目标）：一首歌自然播完 → 已切到下一曲 → 用户点
+  /// 回刚才那首，界面转半天才出声。原因是回播时命中了本条缓存，下发的却
+  /// 是「整首歌播放之前」解析出来的 CDN 直链——多数平台签名只有几分钟
+  /// 时效，正好一首歌的时长就把它熬到失效边界。于是起播先用一条注定
+  /// 失败的地址去建连（代理等上游、setUrl 还有 15s 超时），失败后才失效
+  /// 缓存重新解析，用户感受就是「总是等半天」。
+  ///
+  /// 这里给「已提交播放过」的条目加一个 90 秒的复用窗：窗内（刚开播马上
+  /// 重播、暂停后续播）照旧复用；超窗则重新向插件解析一次，拿新鲜直链。
+  /// 预取结果没被消费过（consumedAt == null），不受此限，切歌仍然秒开。
+  static const Duration _mediaSourceConsumedReuseWindow =
+      Duration(seconds: 90);
   final Map<String, _MediaSourceCacheEntry> _mediaSourceCache = {};
 
   // 【P0-1】解析失败账本：同一 (插件|歌曲|音质) 反复失败时不再重跑档位链。
@@ -6034,18 +6057,23 @@ class PluginRuntimeService {
     String? preferredQuality,
     bool bypassCache = false,
   }) async {
-    final quality = !plugin.isLx && !plugin.isAnimemusic &&
-            (_isBilibiliPlugin(plugin) ||
-                hasBilibiliOriginalAudio(pluginId: plugin.id, rawData: rawData))
-        ? bilibiliOriginalAudioQuality
-        : preferredQuality;
+    final quality = _effectiveResolveQuality(plugin, rawData, preferredQuality);
     final cacheKey = _mediaSourceCacheKey(plugin, rawData, quality);
     if (!bypassCache) {
       final entry = _mediaSourceCache[cacheKey];
       if (entry != null) {
         if (entry.source != null &&
             DateTime.now().difference(entry.cachedAt) < _mediaSourceCacheTtl) {
-          return entry.source!;
+          // 已播过的地址还要再验一次「复用窗口」：播完一首再回播时，
+          // 旧直链多半已过 CDN 时效，直接复用等于先让播放器等一次失败。
+          if (!_isCachedSourceStale(entry)) {
+            return entry.source!;
+          }
+          AppLogStore.instance.add(
+            '[播放链路] ${plugin.name} 直链已提交播放 '
+            '${DateTime.now().difference(entry.consumedAt!).inSeconds}s，'
+            '超出复用窗口，重新解析以拿到新鲜地址',
+          );
         }
         // 解析正在进行：并发调用（预取 + 用户点播）合并为同一请求。
         final inFlight = entry.inFlight;
@@ -6121,13 +6149,15 @@ class PluginRuntimeService {
         entry
           ..source = fallback
           ..cachedAt = DateTime.now()
-          ..inFlight = null;
+          ..inFlight = null
+          ..consumedAt = null;
         return fallback;
       }
       entry
         ..source = source
         ..cachedAt = DateTime.now()
-        ..inFlight = null;
+        ..inFlight = null
+        ..consumedAt = null;
       return source;
     } catch (error) {
       entry.inFlight = null;
@@ -6154,6 +6184,23 @@ class PluginRuntimeService {
     }
   }
 
+  /// 统一推导「解析时实际使用的音质档」，缓存键必须与之对齐。
+  ///
+  /// B 站音视频固定用原始音质档（不看用户偏好），如果缓存键仍按偏好档
+  /// 计算，失效与消费标记就会落到另一个键上：缓存永远删不掉，回播时
+  /// 每次都拿到同一条过期直链。
+  String? _effectiveResolveQuality(
+    EnabledMusicPlugin plugin,
+    Map<String, dynamic> rawData,
+    String? preferredQuality,
+  ) {
+    final bilibiliOnly = !plugin.isLx &&
+        !plugin.isAnimemusic &&
+        (_isBilibiliPlugin(plugin) ||
+            hasBilibiliOriginalAudio(pluginId: plugin.id, rawData: rawData));
+    return bilibiliOnly ? bilibiliOriginalAudioQuality : preferredQuality;
+  }
+
   /// 播放地址 setUrl 失败时使缓存条目失效（地址可能已过 CDN 时效），
   /// 强制下一次解析重新请求插件。
   void invalidateMediaSourceCache(
@@ -6161,7 +6208,40 @@ class PluginRuntimeService {
     Map<String, dynamic> rawData, {
     String? quality,
   }) {
-    _mediaSourceCache.remove(_mediaSourceCacheKey(plugin, rawData, quality));
+    _mediaSourceCache.remove(
+      _mediaSourceCacheKey(
+        plugin,
+        rawData,
+        _effectiveResolveQuality(plugin, rawData, quality),
+      ),
+    );
+  }
+
+  /// 标记「这条直链已经被真正提交给播放器」，供缓存复用窗口判定用。
+  ///
+  /// 只有提交成功（setUrl 返回）后才调用：预取与「解析了但没播」的条目
+  /// 不该被当成已消费，否则用户刚点开就切走再点回来会被无谓地重新解析。
+  /// 找不到对应条目时静默返回，不影响播放主链路。
+  void markMediaSourceConsumed(
+    EnabledMusicPlugin plugin,
+    Map<String, dynamic> rawData, {
+    String? quality,
+  }) {
+    final entry = _mediaSourceCache[_mediaSourceCacheKey(
+      plugin,
+      rawData,
+      _effectiveResolveQuality(plugin, rawData, quality),
+    )];
+    if (entry == null || entry.source == null) return;
+    entry.consumedAt = DateTime.now();
+  }
+
+  /// 缓存条目是否「已播过且超出复用窗口」：命中即为可能过期的直链。
+  bool _isCachedSourceStale(_MediaSourceCacheEntry entry) {
+    final consumedAt = entry.consumedAt;
+    if (consumedAt == null) return false;
+    return DateTime.now().difference(consumedAt) >
+        _mediaSourceConsumedReuseWindow;
   }
 
   Future<PluginMediaSource> _resolveMediaSourceUncached(
