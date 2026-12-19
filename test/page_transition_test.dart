@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:xy_music/src/core/settings.dart';
 import 'package:xy_music/src/navigation/animated_page_route.dart';
+import 'package:xy_music/src/navigation/player_bottom_sheet.dart';
 import 'package:xy_music/src/navigation/predictive_back.dart';
 import 'package:xy_music/src/ui/xy_surface.dart';
 
@@ -109,6 +110,50 @@ void main() {
     expect(route.animation!.value, 1);
     navigator.currentState!.pop();
     await tester.pumpAndSettle();
+  });
+
+  testWidgets('播放底部卡片跟手返回且只关闭卡片', (tester) async {
+    final navigator = GlobalKey<NavigatorState>();
+    await tester.pumpWidget(
+      MaterialApp(navigatorKey: navigator, home: const Scaffold()),
+    );
+    final player = XyPlayerSheetRoute<void>(
+      settings: const RouteSettings(name: '/player'),
+      builder: (context) => Scaffold(
+        body: TextButton(
+          onPressed: () => showXyPlayerBottomSheet<void>(
+            context: context,
+            builder: (_) =>
+                const SizedBox(height: 200, child: Center(child: Text('播放设置'))),
+          ),
+          child: const Text('播放页'),
+        ),
+      ),
+    );
+    navigator.currentState!.push(player);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('播放页'));
+    await tester.pumpAndSettle();
+    final sheet = find.text('播放设置');
+    final scope = find.ancestor(
+      of: sheet,
+      matching: find.byType(XyPredictiveBackScope),
+    );
+    final observer = tester.state(scope) as WidgetsBindingObserver;
+    PredictiveBackEvent event(double progress) => PredictiveBackEvent.fromMap({
+      'progress': progress,
+      'swipeEdge': 0,
+      'touchOffset': [progress * 200, 200],
+    });
+    final before = tester.getTopLeft(sheet).dy;
+    expect(observer.handleStartBackGesture(event(.1)), isTrue);
+    observer.handleUpdateBackGestureProgress(event(.7));
+    await tester.pump();
+    expect(tester.getTopLeft(sheet).dy, greaterThan(before));
+    observer.handleCommitBackGesture();
+    await tester.pumpAndSettle();
+    expect(sheet, findsNothing);
+    expect(player.isCurrent, isTrue);
   });
 
   testWidgets('根页面覆盖分支时，分支路由不重复接管返回', (tester) async {

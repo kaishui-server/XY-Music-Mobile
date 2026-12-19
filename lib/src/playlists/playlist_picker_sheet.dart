@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../navigation/player_bottom_sheet.dart';
 import '../player/player_provider.dart';
 import '../widgets/cover_image.dart';
 import 'playlists_provider.dart';
@@ -26,7 +27,7 @@ Future<PlaylistPickOutcome?> showPlaylistPicker(
   BuildContext context, {
   required List<QueueItem> items,
 }) {
-  return showModalBottomSheet<PlaylistPickOutcome>(
+  return showXyPlayerBottomSheet<PlaylistPickOutcome>(
     context: context,
     useRootNavigator: true,
     isScrollControlled: true,

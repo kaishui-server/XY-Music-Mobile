@@ -1,6 +1,8 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+
+import '../navigation/player_bottom_sheet.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
 
@@ -54,7 +56,7 @@ Future<String?> showCoverSearchSheet(
   int targetDurationMs = 0,
   String sheetTitle = '编辑封面',
 }) {
-  return showModalBottomSheet<String>(
+  return showXyPlayerBottomSheet<String>(
     context: context,
     useRootNavigator: true,
     showDragHandle: true,

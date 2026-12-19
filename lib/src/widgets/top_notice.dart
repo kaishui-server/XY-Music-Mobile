@@ -309,7 +309,7 @@ Future<bool?> showTopUpdateNotice(
   required String content,
   required String publishedAt,
   required String primaryLabel,
-  required VoidCallback onPrimary,
+  VoidCallback? onPrimary,
   bool dismissible = true,
 }) {
   return showGeneralDialog<bool>(
@@ -324,8 +324,8 @@ Future<bool?> showTopUpdateNotice(
       publishedAt: publishedAt,
       primaryLabel: primaryLabel,
       onPrimary: () {
-        onPrimary();
         Navigator.of(dialogContext).pop(true);
+        onPrimary?.call();
       },
     ),
     transitionBuilder: (_, animation, __, child) => SlideTransition(

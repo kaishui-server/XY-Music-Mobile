@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../navigation/player_bottom_sheet.dart';
 import '../library/library_provider.dart';
 import '../player/player_provider.dart';
 import '../plugins/lx_playlist_import.dart' show lxSourceLabel;
@@ -53,7 +54,7 @@ Future<EnabledMusicPlugin?> _pickPlugin(
     for (final plugin in plugins)
       if (plugin.id != excludePluginId) plugin,
   ];
-  return showModalBottomSheet<EnabledMusicPlugin>(
+  return showXyPlayerBottomSheet<EnabledMusicPlugin>(
     context: context,
     useRootNavigator: true,
     showDragHandle: true,
@@ -136,7 +137,7 @@ Future<String?> _pickLxSource(
 ) {
   final sources =
       plugin.lxSources.isEmpty ? kHostLxSearchSources : plugin.lxSources;
-  return showModalBottomSheet<String?>(
+  return showXyPlayerBottomSheet<String?>(
     context: context,
     useRootNavigator: true,
     showDragHandle: true,
@@ -374,7 +375,7 @@ Future<(EnabledMusicPlugin, PluginSearchSong)?> showSourceSwitchSheet(
   int durationMs = 0,
   String? excludePath,
 }) {
-  return showModalBottomSheet<(EnabledMusicPlugin, PluginSearchSong)>(
+  return showXyPlayerBottomSheet<(EnabledMusicPlugin, PluginSearchSong)>(
     context: context,
     useRootNavigator: true,
     showDragHandle: true,

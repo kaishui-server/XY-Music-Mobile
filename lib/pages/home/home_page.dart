@@ -22,6 +22,7 @@ import '../../src/core/settings.dart';
 import '../../src/ui/xy_surface.dart';
 import '../../src/ui/xy_theme.dart';
 import '../../src/update/app_update.dart';
+import '../../src/update/app_update_page.dart';
 import '../../src/widgets/top_notice.dart';
 import '../../src/widgets/user_avatar_image.dart';
 
@@ -142,9 +143,7 @@ class _HomePageState extends ConsumerState<HomePage> {
     try {
       final backend = ref.read(authProvider.notifier);
       final release = await backend.fetchLatestRelease();
-      if (!mounted || release == null || release.downloadUrl.trim().isEmpty) {
-        return;
-      }
+      if (!mounted || release == null) return;
       final currentVersion = await backend.currentAppVersion();
       if (compareAppVersions(release.version, currentVersion) <= 0) return;
 
@@ -161,77 +160,17 @@ class _HomePageState extends ConsumerState<HomePage> {
         content: release.content,
         publishedAt: release.publishedAt,
         primaryLabel: '查看详情/下载',
-        onPrimary: () => unawaited(downloadAndInstallRelease(context, release)),
         // 必须明确选「查看详情/下载」或「忽略」：点卡片以外区域不关闭。
         // 之前误触点屏会返回 null，被当成忽略把该版本永久压制掉。
         dismissible: false,
       );
-      if (updateChoice != true) {
+      if (updateChoice == true && mounted) {
+        await showAppUpdatePage(context, release: release, currentVersion: currentVersion);
+      } else if (updateChoice == false) {
         await prefs.setString(
           'xy_music_update_suppressed_version',
           release.version,
         );
-      }
-      return;
-
-      // 保留旧逻辑作为兼容参考，更新提示已由顶部卡片处理。
-      var suppress = false;
-      final shouldUpdate = await showDialog<bool>(
-        context: context,
-        barrierDismissible: false,
-        builder: (ctx) => StatefulBuilder(
-          builder: (ctx, setState) => AlertDialog(
-            icon: const Icon(Icons.system_update_rounded),
-            title: Text('发现新版本 ${release.version}'),
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text('当前版本：$currentVersion'),
-                if (release.content.trim().isNotEmpty) ...[
-                  const SizedBox(height: 12),
-                  const Text(
-                    '更新内容',
-                    style: TextStyle(fontWeight: FontWeight.w700),
-                  ),
-                  const SizedBox(height: 6),
-                  ConstrainedBox(
-                    constraints: const BoxConstraints(maxHeight: 180),
-                    child: SingleChildScrollView(child: Text(release.content)),
-                  ),
-                ],
-                const SizedBox(height: 8),
-                CheckboxListTile(
-                  contentPadding: EdgeInsets.zero,
-                  value: suppress,
-                  onChanged: (value) =>
-                      setState(() => suppress = value ?? false),
-                  title: const Text('此次版本更新不再提示'),
-                  controlAffinity: ListTileControlAffinity.leading,
-                ),
-              ],
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, false),
-                child: const Text('暂不更新'),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.pop(ctx, true),
-                child: const Text('立即更新'),
-              ),
-            ],
-          ),
-        ),
-      );
-      if (suppress) {
-        await prefs.setString(
-          'xy_music_update_suppressed_version',
-          release.version,
-        );
-      }
-      if (shouldUpdate == true && mounted) {
-        await downloadAndInstallRelease(context, release);
       }
     } catch (_) {
       // 启动更新检查失败不影响进入首页。

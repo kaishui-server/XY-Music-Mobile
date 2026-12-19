@@ -18,6 +18,7 @@ import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:video_player/video_player.dart';
 
+import '../../src/navigation/player_bottom_sheet.dart';
 import '../../src/core/db_path.dart';
 import '../../src/core/settings.dart';
 import '../../src/auth/auth_provider.dart';
@@ -362,6 +363,15 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   int _lyricsOffsetLoadRequest = 0;
   String? _lyricsCheckSongPath;
   String? _noLyricsNoticePath;
+  VideoPlayerController? _inlineVideoController;
+  String? _inlineVideoPath;
+  int _inlineVideoRequest = 0;
+  bool _inlineVideoControlsVisible = false;
+  Timer? _inlineVideoControlsTimer;
+  bool _inlineClockBusy = false;
+  bool _inlineClockDirty = false;
+  bool _inlineForceSeek = false;
+
   VideoPlayerController? _videoController;
   String? _videoSongPath;
   bool _videoLoading = false;
@@ -468,6 +478,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    _scheduleInlineVideoSync(forceSeek: state == AppLifecycleState.resumed);
     // 前台恢复/路由过渡后 insets 状态可能被重置，重新声明沉浸隐藏。
     if (state == AppLifecycleState.resumed) {
       if (_statusBarHidden) unawaited(_hideStatusBar());
@@ -1000,8 +1011,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   /// 解析播放地址并初始化控制器：主地址失败时逐一尝试备用地址。
   /// 全部失败时抛出最后一个错误。
   Future<VideoPlayerController> _initVideoController(
-    PluginVideoSource source,
-  ) async {
+    PluginVideoSource source, {
+    bool allowBackgroundPlayback = true,
+  }) async {
     Object? lastVideoError;
     for (final url in <String>[source.url, ...source.backupUrls]) {
       VideoPlayerController? candidate;
@@ -1012,7 +1024,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
           videoPlayerOptions: VideoPlayerOptions(
             // video_player 默认会在锁屏/切后台时暂停自身；视频歌曲需要
             // 和普通歌曲一样保持后台播放。
-            allowBackgroundPlayback: true,
+            allowBackgroundPlayback: allowBackgroundPlayback,
             mixWithOthers: true,
           ),
         );
@@ -1229,7 +1241,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         : const ['1080P', '720P', '480P'];
     bool isSameQuality(String left, String right) =>
         left.toLowerCase() == right.toLowerCase();
-    final picked = await showModalBottomSheet<String>(
+    final picked = await showXyPlayerBottomSheet<String>(
       context: context,
       backgroundColor: Theme.of(context).colorScheme.surface,
       builder: (sheetContext) => SafeArea(
@@ -1400,7 +1412,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     if (controller == null) return;
     const speeds = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
     final current = controller.value.playbackSpeed;
-    final picked = await showModalBottomSheet<double>(
+    final picked = await showXyPlayerBottomSheet<double>(
       context: context,
       backgroundColor: Theme.of(context).colorScheme.surface,
       builder: (sheetContext) => SafeArea(
@@ -1696,7 +1708,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     final associated = await notifier.rememberedLyricsAssociation(item.path);
     if (!mounted) return;
     final viewport = MediaQuery.sizeOf(context);
-    await showModalBottomSheet<void>(
+    await showXyPlayerBottomSheet<void>(
       context: context,
       useRootNavigator: true,
       showDragHandle: true,
@@ -1781,7 +1793,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     }
     if (!mounted) return;
     final preload = ref.read(currentArtistAvatarsProvider);
-    await showModalBottomSheet<void>(
+    await showXyPlayerBottomSheet<void>(
       context: context,
       useRootNavigator: true,
       showDragHandle: true,
@@ -1945,7 +1957,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
 
   /// 歌词偏移子面板：滑杆 + 细调按钮 + 重置，实时生效并保存。
   void _showComments(QueueItem item) {
-    unawaited(showModalBottomSheet<void>(
+    unawaited(showXyPlayerBottomSheet<void>(
       context: context,
       useRootNavigator: true,
       isScrollControlled: true,
@@ -1955,7 +1967,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
 
   /// 歌词偏移子面板：滑杆 + 细调 + 重置，实时生效并保存。
   Future<void> _showLyricsOffsetSheet(QueueItem item) async {
-    await showModalBottomSheet<void>(
+    await showXyPlayerBottomSheet<void>(
       context: context,
       useRootNavigator: true,
       showDragHandle: true,
@@ -2395,18 +2407,241 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   /// 播放/关闭 MV 或 Bilibili 视频：当前正在播放则关闭，否则按类型启动。
+  Future<void> _toggleInlineBilibiliVideo(QueueItem item) async {
+    if (_inlineVideoPath == item.path) {
+      _stopInlineVideo();
+      return;
+    }
+    final raw = item.pluginData;
+    if (raw == null || raw.isEmpty) return;
+    final request = ++_inlineVideoRequest;
+    final runtime = ref.read(pluginRuntimeProvider);
+    setState(() => _inlineVideoPath = item.path);
+    VideoPlayerController? pending;
+    bool isCurrentRequest() =>
+        mounted &&
+        request == _inlineVideoRequest &&
+        ref.read(playerProvider).current?.path == item.path;
+    try {
+      final plugins = await ref.read(enabledMusicPluginsProvider.future);
+      if (!isCurrentRequest()) return;
+      final plugin = plugins.where((value) => value.id == item.pluginId).firstOrNull;
+      if (plugin == null) throw Exception('哔哩哔哩插件已停用或删除');
+      final source = await runtime.resolveVideoSource(
+        plugin, raw, path: item.path, videoQuality: '1080P',
+      ).timeout(const Duration(seconds: 25));
+      if (!isCurrentRequest()) return;
+      await WidgetsBinding.instance.endOfFrame;
+      if (!isCurrentRequest()) return;
+      final controller = await _initVideoController(
+        source,
+        allowBackgroundPlayback: false,
+      );
+      pending = controller;
+      if (!isCurrentRequest()) return;
+      await controller.setVolume(0);
+      if (!isCurrentRequest()) return;
+      final playback = ref.read(playerProvider);
+      await controller.setPlaybackSpeed(playback.playbackSpeed);
+      if (!isCurrentRequest()) return;
+      await controller.seekTo(_inlineVideoPosition(controller, ref.read(playerProvider).position));
+      if (!isCurrentRequest()) return;
+      setState(() => _inlineVideoController = controller);
+      pending = null;
+      _showInlineVideoControls();
+      _scheduleInlineVideoSync();
+    } catch (error) {
+      if (!isCurrentRequest()) return;
+      _stopInlineVideo();
+      XyNotice.show(context, message: '视频加载失败：${_errorText(error)}', type: XyNoticeType.warning);
+    } finally {
+      await pending?.dispose();
+    }
+  }
+
+  Duration _inlineVideoPosition(VideoPlayerController controller, double seconds) {
+    final end = math.max(0, controller.value.duration.inMilliseconds - 1);
+    final target = seconds.isFinite ? (seconds * 1000).round() : 0;
+    return Duration(milliseconds: target.clamp(0, end));
+  }
+
+  void _stopInlineVideo({bool rebuild = true}) {
+    _inlineVideoRequest++;
+    _inlineVideoControlsTimer?.cancel();
+    final controller = _inlineVideoController;
+    _inlineVideoController = null;
+    _inlineVideoPath = null;
+    _inlineVideoControlsVisible = false;
+    _inlineClockDirty = false;
+    _inlineForceSeek = false;
+    if (controller != null) unawaited(controller.dispose());
+    if (rebuild && mounted) setState(() {});
+  }
+
+  void _showInlineVideoControls() {
+    if (_inlineVideoController == null) return;
+    _inlineVideoControlsTimer?.cancel();
+    if (!_inlineVideoControlsVisible) {
+      setState(() => _inlineVideoControlsVisible = true);
+    }
+    _inlineVideoControlsTimer = Timer(const Duration(seconds: 5), () {
+      if (mounted) setState(() => _inlineVideoControlsVisible = false);
+    });
+  }
+
+  void _toggleInlineVideoControls() {
+    if (!_inlineVideoControlsVisible) {
+      _showInlineVideoControls();
+      return;
+    }
+    _inlineVideoControlsTimer?.cancel();
+    setState(() => _inlineVideoControlsVisible = false);
+  }
+
+  void _scheduleInlineVideoSync({bool forceSeek = false}) {
+    if (_inlineVideoController == null) return;
+    _inlineClockDirty = true;
+    _inlineForceSeek = _inlineForceSeek || forceSeek;
+    if (!_inlineClockBusy) unawaited(_syncInlineVideoClock());
+  }
+
+  Future<void> _syncInlineVideoClock() async {
+    _inlineClockBusy = true;
+    try {
+      while (mounted && _inlineClockDirty) {
+        _inlineClockDirty = false;
+        final forceSeek = _inlineForceSeek;
+        _inlineForceSeek = false;
+        final controller = _inlineVideoController;
+        final playback = ref.read(playerProvider);
+        if (controller == null || _inlineVideoPath != playback.current?.path) break;
+        final target = _inlineVideoPosition(controller, playback.position);
+        final lifecycle = WidgetsBinding.instance.lifecycleState;
+        final visible = lifecycle == null ||
+            lifecycle == AppLifecycleState.resumed ||
+            lifecycle == AppLifecycleState.inactive;
+        final shouldPlay = visible && playback.isPlaying && !playback.isLoading &&
+            (playback.position * 1000) < controller.value.duration.inMilliseconds;
+        try {
+          if (!shouldPlay && controller.value.isPlaying) await controller.pause();
+          if (!identical(controller, _inlineVideoController)) continue;
+          if (forceSeek ||
+              (controller.value.position - target).inMilliseconds.abs() > 750) {
+            await controller.seekTo(target);
+          }
+          if (!identical(controller, _inlineVideoController)) continue;
+          if (controller.value.playbackSpeed != playback.playbackSpeed) {
+            await controller.setPlaybackSpeed(playback.playbackSpeed);
+          }
+          if (identical(controller, _inlineVideoController) &&
+              shouldPlay && !controller.value.isPlaying) {
+            await controller.play();
+          }
+        } catch (_) {
+          // 控制器可能刚被关闭；下一次音频状态更新会重新对齐。
+        }
+      }
+    } finally {
+      _inlineClockBusy = false;
+    }
+  }
+
+  Widget _collapsePlayerButton() => IconButton(
+    tooltip: '收起播放页',
+    icon: const Icon(Icons.keyboard_arrow_down, size: 28, color: Colors.white),
+    onPressed: () {
+      final route = _sheetRoute;
+      if (route != null) {
+        route.collapseAndPop();
+      } else {
+        Navigator.of(context).pop();
+      }
+    },
+  );
+
+  Widget _buildInlineVideoBackground(Widget controls) {
+    final controller = _inlineVideoController!;
+    final visible = _inlineVideoControlsVisible;
+    final size = controller.value.size;
+    return XyVideoWallpaperSuspendScope(
+      child: Scaffold(
+        backgroundColor: Colors.black,
+        body: Stack(
+          fit: StackFit.expand,
+          children: [
+            if (size.width > 0 && size.height > 0)
+              Center(
+                child: SizedBox.expand(
+                  child: FittedBox(
+                    fit: BoxFit.contain,
+                    child: SizedBox(
+                      width: size.width,
+                      height: size.height,
+                      child: VideoPlayer(controller),
+                    ),
+                  ),
+                ),
+              ),
+            GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: _toggleInlineVideoControls,
+              child: const SizedBox.expand(),
+            ),
+            if (visible)
+              Positioned(
+                top: 0,
+                left: 4,
+                child: SafeArea(child: _collapsePlayerButton()),
+              ),
+            Align(
+              alignment: Alignment.bottomCenter,
+              child: IgnorePointer(
+                ignoring: !visible,
+                child: AnimatedSlide(
+                  offset: visible ? Offset.zero : const Offset(0, 1),
+                  duration: const Duration(milliseconds: 260),
+                  curve: Curves.easeOutCubic,
+                  child: AnimatedOpacity(
+                    opacity: visible ? 1 : 0,
+                    duration: const Duration(milliseconds: 260),
+                    child: Listener(
+                      onPointerDown: (_) => _showInlineVideoControls(),
+                      child: DecoratedBox(
+                        decoration: const BoxDecoration(
+                          gradient: LinearGradient(
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
+                            colors: [Colors.transparent, Colors.black87],
+                          ),
+                        ),
+                        child: SafeArea(top: false, child: controls),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Future<void> _toggleMvOrVideo(QueueItem item) async {
+    if (_isBilibiliQueueItem(item)) {
+      await _toggleInlineBilibiliVideo(item);
+      return;
+    }
     if (_videoSongPath == item.path) {
       await _closeBilibiliVideo();
       return;
     }
-    final isBili = _isBilibiliQueueItem(item);
-    if (!isBili && !await _checkMvAvailable(item)) {
+    if (!await _checkMvAvailable(item)) {
       if (!mounted) return;
       XyNotice.show(context, message: '暂无可播放的 MV', type: XyNoticeType.info);
       return;
     }
-    await _startBilibiliVideo(item, isMv: !isBili);
+    await _startBilibiliVideo(item, isMv: true);
   }
 
   /// MV 横竖屏切换：横屏时锁定横向并进入沉浸式全屏（隐藏状态栏/导航栏，
@@ -2584,7 +2819,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       }
     }
 
-    final quality = await showModalBottomSheet<String>(
+    final quality = await showXyPlayerBottomSheet<String>(
       context: context,
       useRootNavigator: true,
       showDragHandle: true,
@@ -2801,7 +3036,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         .read(playerProvider.notifier)
         .rememberedLyricsAssociation(item.path);
     if (!mounted) return;
-    final source = await showModalBottomSheet<_LyricsSourceAction>(
+    final source = await showXyPlayerBottomSheet<_LyricsSourceAction>(
       context: context,
       useRootNavigator: true,
       showDragHandle: true,
@@ -2867,7 +3102,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   Future<void> _linkLyricsFromPlugin(QueueItem item) async {
-    final selected = await showModalBottomSheet<PluginLyricsOption>(
+    final selected = await showXyPlayerBottomSheet<PluginLyricsOption>(
       context: context,
       useRootNavigator: true,
       showDragHandle: true,
@@ -2971,7 +3206,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   Future<void> _pickSleepTimer() async {
-    final option = await showModalBottomSheet<_SleepTimerOption>(
+    final option = await showXyPlayerBottomSheet<_SleepTimerOption>(
       context: context,
       useRootNavigator: true,
       showDragHandle: true,
@@ -3507,6 +3742,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
 
   @override
   void dispose() {
+    _stopInlineVideo(rebuild: false);
     onlineCoverRevision.removeListener(_onOnlineCoverChanged);
     // 视频控制器由会话对象持有，退出详情页只销毁页面 UI，不暂停或释放视频。
     // 这样从详情页返回后，视频仍可继续播放；重新进入详情页时会重新绑定。
@@ -3551,6 +3787,26 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     // 播放进度每 40–80ms 更新一次；这里只监听歌曲对象，避免进度变化导致
     // 全屏背景、封面和模糊层一起高频重建。
     final current = ref.watch(playerProvider.select((state) => state.current));
+    ref.listen(
+      playerProvider.select((state) => (
+        state.current?.path,
+        state.position,
+        state.isPlaying,
+        state.isLoading,
+        state.playbackSpeed,
+      )),
+      (previous, next) {
+        if (_inlineVideoPath == null) return;
+        if (_inlineVideoPath != next.$1) {
+          _stopInlineVideo();
+          return;
+        }
+        final jumped = previous != null && (next.$2 - previous.$2).abs() > .85;
+        _scheduleInlineVideoSync(forceSeek: jumped);
+      },
+    );
+    final inlineVideo = current != null &&
+        _inlineVideoPath == current.path && _inlineVideoController != null;
     // 播放页封面样式：经典方形 / 圆形旋转 / 沉浸式 / 黑胶唱片（外观设置）。
     final coverStyle =
         ref.watch(
@@ -3638,24 +3894,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       padding: EdgeInsets.fromLTRB(4, isLandscape ? 0 : 16, 4, 0),
       child: Row(
         children: [
-          IconButton(
-            icon: const Icon(
-              Icons.keyboard_arrow_down,
-              size: 28,
-              color: Colors.white,
-            ),
-            // 单击收起与下滑收起共用同一路由反向转场（页面从当前位置
-            // 滑回屏幕底部，见 XyPlayerSheetRoute）；走路由安全路径：
-            // 先播完收起动画再移除路由，避免 reverse 中途被抢断残留。
-            onPressed: () {
-              final route = _sheetRoute;
-              if (route != null) {
-                route.collapseAndPop();
-              } else {
-                Navigator.of(context).pop();
-              }
-            },
-          ),
+          _collapsePlayerButton(),
           // 竖屏封面页顶栏不显示歌名/歌手（标题由底部控制卡承载）；
           // 歌词页与横屏（控制卡无标题区）仍保留顶栏标题。
           Expanded(
@@ -3836,7 +4075,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       child: _GlassControlCard(
         notifier: notifier,
         current: current,
-        showMetadata: !_showLyrics,
+        showMetadata: !_showLyrics && !inlineVideo,
+        inlineVideo: inlineVideo,
         onDownload: current == null
             ? null
             : () => unawaited(_downloadCurrent(current)),
@@ -4114,10 +4354,12 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
 
     // 竖屏沉浸式：封面页与歌词页都铺满内容区，播放栏隐藏，
     // 单击原播放栏位置弹出，5 秒无操作自动隐藏。
+    if (inlineVideo) return _buildInlineVideoBackground(detailControls);
+
     final portraitImmersiveActive = portraitImmersive && current != null;
 
-    return PopScope(
-      canPop: true,
+    return XyVideoWallpaperSuspendScope(
+      active: _inlineVideoPath != null,
       child: Scaffold(
         // 页面主体由 [PlayerDetailBackground] 铺满，这里的兜底色只在背景
         // 层尚未就绪的那几帧可见。详情页在所有主题下都是「封面模糊 +
@@ -9370,7 +9612,7 @@ class _LyricsViewState extends ConsumerState<_LyricsView>
     with
         AutomaticKeepAliveClientMixin<_LyricsView>,
         SingleTickerProviderStateMixin {
-  final ScrollController _scrollController = ScrollController();
+  final ScrollController _scrollController = ScrollController(keepScrollOffset: false);
   final Map<int, GlobalKey> _lineKeys = {};
   bool _scrollScheduled = false;
   int _pendingScrollTarget = -1;
@@ -9446,13 +9688,17 @@ class _LyricsViewState extends ConsumerState<_LyricsView>
       _showReturnToActive = false;
       _lastScrolledActive = -1;
       _skipAnimationOnce = false;
+      _cancelPull();
+      final playback = ref.read(playerProvider);
+      final position = playback.current?.path == widget.item.path ? playback.position : 0.0;
+      _lastPosition = position;
       final lines = _latestLines;
       if (lines.isNotEmpty) {
         final idx = lines.lastIndexWhere(
           (line) =>
               line.time <=
               applyLyricsOffset(
-                    ref.read(playerProvider).position,
+                    position,
                     widget.offsetTenths,
                   ) +
                   kLyricLeadSeconds,
@@ -9521,12 +9767,12 @@ class _LyricsViewState extends ConsumerState<_LyricsView>
   int _activeIndex(List<LyricLine> lines) {
     final raw = ref.watch(
       playerProvider.select(
-        (state) => lines.lastIndexWhere(
-          (line) =>
-              line.time <=
-              applyLyricsOffset(state.position, widget.offsetTenths) +
-                  kLyricLeadSeconds,
-        ),
+        (state) => state.current?.path != widget.item.path
+            ? -1
+            : lines.lastIndexWhere(
+                (line) => line.time <=
+                    applyLyricsOffset(state.position, widget.offsetTenths) + kLyricLeadSeconds,
+              ),
       ),
     );
     return raw < 0 ? 0 : raw;
@@ -9537,7 +9783,9 @@ class _LyricsViewState extends ConsumerState<_LyricsView>
     super.build(context);
     // 进度跳变检测（seek / 切歌）：位置与上一帧差值 > 1.2s 说明不是自然
     // 推进，此时瞬时重排到活动行，不做 550ms 滚动动画，避免「从远处滚过来」。
-    ref.listen(playerProvider.select((s) => s.position), (_, next) {
+    ref.listen(playerProvider.select((s) => (s.current?.path, s.position)), (_, sample) {
+      final (path, next) = sample;
+      if (path != widget.item.path) return;
       final jumped = (next - _lastPosition).abs() > 1.2;
       _lastPosition = next;
       if (!jumped) return;
@@ -11079,6 +11327,7 @@ class _GlassControlCard extends ConsumerWidget {
     required this.notifier,
     required this.current,
     this.showMetadata = true,
+    this.inlineVideo = false,
     this.onDownload,
     this.onLinkLyrics,
     this.onDesktopLyrics,
@@ -11091,6 +11340,7 @@ class _GlassControlCard extends ConsumerWidget {
   final PlayerNotifier notifier;
   final QueueItem? current;
   final bool showMetadata;
+  final bool inlineVideo;
   final VoidCallback? onDownload;
   final VoidCallback? onLinkLyrics;
   final VoidCallback? onDesktopLyrics;
@@ -11123,6 +11373,7 @@ class _GlassControlCard extends ConsumerWidget {
                 _TitleRow(
                   current: current!,
                   showMetadata: showMetadata,
+                  inlineVideo: inlineVideo,
                   onDownload: onDownload,
                   onLinkLyrics: onLinkLyrics,
                   onDesktopLyrics: onDesktopLyrics,
@@ -11262,6 +11513,7 @@ class _TitleRow extends ConsumerWidget {
   const _TitleRow({
     required this.current,
     this.showMetadata = true,
+    this.inlineVideo = false,
     this.onDownload,
     this.onLinkLyrics,
     this.onDesktopLyrics,
@@ -11273,6 +11525,7 @@ class _TitleRow extends ConsumerWidget {
   });
   final QueueItem current;
   final bool showMetadata;
+  final bool inlineVideo;
   final VoidCallback? onDownload;
   final VoidCallback? onLinkLyrics;
   final VoidCallback? onDesktopLyrics;
@@ -11404,12 +11657,21 @@ class _TitleRow extends ConsumerWidget {
             onPressed: onLinkLyrics,
           ),
         if (!showMetadata)
-          _quickAction(
-            context,
-            icon: Icons.format_size_rounded,
-            tooltip: '歌词设置',
-            onPressed: onLyricSettings,
-          ),
+          if (_isBilibiliQueueItem(current))
+            _quickAction(
+              context,
+              icon: Icons.ondemand_video_outlined,
+              tooltip: inlineVideo ? '切回音频' : '播放视频',
+              size: 18,
+              onPressed: onPlayMv,
+            )
+          else
+            _quickAction(
+              context,
+              icon: Icons.format_size_rounded,
+              tooltip: '歌词设置',
+              onPressed: onLyricSettings,
+            ),
         // 桌面歌词按钮：图标表达「当前状态」，开着显示桌面图标并提亮、
         // 关着显示禁用图标；tooltip 表达「点击后的动作」。此前图标用
         // 动作语义（开着时反而画禁用图标），容易被误读成没开启。

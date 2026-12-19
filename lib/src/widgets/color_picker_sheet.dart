@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../navigation/player_bottom_sheet.dart';
+
 /// 自定义主题色调色弹窗：HSV 三滑杆 + 实时预览 + 十六进制输入。
 ///
 /// 返回 0xAARRGGBB 整数（alpha 固定 0xFF）；取消返回 null。
@@ -7,7 +9,7 @@ Future<int?> showCustomColorPicker(
   BuildContext context, {
   int initialColor = 0xFFEC4141,
 }) {
-  return showModalBottomSheet<int>(
+  return showXyPlayerBottomSheet<int>(
     context: context,
     // 根 Navigator：调色弹窗覆盖悬浮底栏/迷你播放栏，避免被遮挡。
     useRootNavigator: true,

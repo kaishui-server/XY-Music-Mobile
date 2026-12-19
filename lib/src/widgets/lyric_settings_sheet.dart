@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../navigation/player_bottom_sheet.dart';
 import '../core/settings.dart';
 import 'color_picker_body.dart';
 
@@ -8,7 +9,7 @@ import 'color_picker_body.dart';
 ///
 /// 播放详情页更多菜单与设置页「播放详情页歌词」共用同一面板/同一份数据。
 Future<void> showLyricSettingsSheet(BuildContext context) {
-  return showModalBottomSheet<void>(
+  return showXyPlayerBottomSheet<void>(
     context: context,
     useRootNavigator: true,
     showDragHandle: true,

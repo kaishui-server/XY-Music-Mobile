@@ -11,11 +11,11 @@ import '../logging/app_log_store.dart';
 /// 关闭时路由层不再向系统注册手势监听，侧滑退回系统默认的「直接返回」。
 bool xyPredictiveBackEnabled = true;
 
-PageRoute<dynamic>? _predictiveBackExitRoute;
+ModalRoute<dynamic>? _predictiveBackExitRoute;
 _XyPredictiveBackScopeState? _predictiveBackOwner;
 
 /// 从当前进度提交一次返回，并在该路由离场期间吸收重复的系统返回。
-void xyCommitPredictiveBack(PageRoute<dynamic> route) {
+void xyCommitPredictiveBack(ModalRoute<dynamic> route) {
   final navigator = route.navigator;
   if (navigator == null || !route.isCurrent || _predictiveBackExitRoute != null)
     return;
@@ -50,7 +50,7 @@ void xyCommitPredictiveBack(PageRoute<dynamic> route) {
 /// 预测性返回松手后的补间路由。系统会在 commit/cancel 回调刚触发时关闭
 /// `popGestureInProgress`，但路由动画仍在从当前手势进度继续运行。保留这个
 /// 引用可以让转场继续使用跟手位移，避免松手瞬间切回普通页面动画而重播。
-PageRoute<dynamic>? xyPredictiveBackSettlingRoute;
+ModalRoute<dynamic>? xyPredictiveBackSettlingRoute;
 
 /// 最近一次**真实接管的返回手势提交（commit）**的时刻。
 ///
@@ -249,7 +249,7 @@ class XyBackProgressFilter {
 
 class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
     with WidgetsBindingObserver {
-  PageRoute<dynamic>? _route;
+  ModalRoute<dynamic>? _route;
 
   /// 本次手势的进度平滑器。
   final XyBackProgressFilter _filter = XyBackProgressFilter();
@@ -318,10 +318,10 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
   void didChangeDependencies() {
     super.didChangeDependencies();
     final route = ModalRoute.of(context);
-    _route = route is PageRoute<dynamic> ? route : null;
+    _route = route;
   }
 
-  bool _isForeground(PageRoute<dynamic> route) {
+  bool _isForeground(ModalRoute<dynamic> route) {
     if (!route.isCurrent) return false;
     // 分支 Navigator 的栈顶仍可能被根 Navigator 的另一页覆盖。
     // 上层路由不在前台时，分支不能同时提交同一次手势。
@@ -385,7 +385,7 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
   /// 多减一次而变成 -1，随后一次真实手势的 +1 恰好回到 0——表现为那一次
   /// 侧滑不跟手、但会由 binding 的 `handlePopRoute()` 兜底返回，不会连退
   /// 两页，也不会累积。相比「永久吸收所有侧滑」，这是必须接受的代价。
-  void _healStaleUserGesture(PageRoute<dynamic> route) {
+  void _healStaleUserGesture(ModalRoute<dynamic> route) {
     final navigator = route.navigator;
     if (navigator == null || !navigator.userGestureInProgress) return;
     // 计数是累加的，必要时按残留次数逐次抵消（正常只会残留 1 次）。
@@ -511,7 +511,7 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
     route.handleUpdateBackGestureProgress(progress: 1 - progress);
   }
 
-  void _beginTracking(PageRoute<dynamic> route, PredictiveBackEvent event) {
+  void _beginTracking(ModalRoute<dynamic> route, PredictiveBackEvent event) {
     _predictiveBackOwner = this;
     _gestureStartProgress = event.progress;
     _filter.reset();
@@ -560,7 +560,7 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
 
   /// 吸收态重新接管时也从当前画面起步，后续位移继续跟手。
   void _takeOverAbsorbedGesture(
-    PageRoute<dynamic> route,
+    ModalRoute<dynamic> route,
     PredictiveBackEvent backEvent,
   ) {
     _absorbingGesture = false;
@@ -695,7 +695,7 @@ class _XyPredictiveBackScopeState extends State<XyPredictiveBackScope>
     anim.addStatusListener(listener);
   }
 
-  void _keepPredictiveTransitionDuringSettle(PageRoute<dynamic> route) {
+  void _keepPredictiveTransitionDuringSettle(ModalRoute<dynamic> route) {
     xyPredictiveBackSettlingRoute = route;
     final animation = route.animation;
     if (animation == null) {

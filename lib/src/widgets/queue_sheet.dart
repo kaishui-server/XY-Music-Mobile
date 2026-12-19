@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../navigation/player_bottom_sheet.dart';
 import '../library/online_cover_overrides.dart';
 import '../player/player_provider.dart';
 import 'cover_image.dart';
@@ -413,7 +414,7 @@ class _PlayingEqualizerBars extends StatelessWidget {
 /// 打开播放队列弹窗的便捷方法。
 Future<void> showQueueSheet(BuildContext context, WidgetRef ref) {
   final player = ref.read(playerProvider);
-  return showModalBottomSheet<void>(
+  return showXyPlayerBottomSheet<void>(
     context: context,
     // 根 Navigator：播放队列弹窗覆盖悬浮底栏/迷你播放栏，避免被遮挡。
     useRootNavigator: true,

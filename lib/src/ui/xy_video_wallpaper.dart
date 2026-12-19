@@ -472,9 +472,14 @@ class _XyVideoWallpaperHost with WidgetsBindingObserver {
 /// 壁纸既不可见、又会和它抢硬件解码器（表现为 MV 画面闪烁掉帧），必须
 /// 完全隔开。引用计数支持嵌套/并存多个作用域，最后一个销毁才恢复。
 class XyVideoWallpaperSuspendScope extends StatefulWidget {
-  const XyVideoWallpaperSuspendScope({super.key, required this.child});
+  const XyVideoWallpaperSuspendScope({
+    super.key,
+    required this.child,
+    this.active = true,
+  });
 
   final Widget child;
+  final bool active;
 
   @override
   State<XyVideoWallpaperSuspendScope> createState() =>
@@ -486,13 +491,20 @@ class _XyVideoWallpaperSuspendScopeState
   @override
   void initState() {
     super.initState();
-    _xyVideoWallpaperSuspenders.value++;
+    if (widget.active) _xyVideoWallpaperSuspenders.value++;
+  }
+
+  @override
+  void didUpdateWidget(covariant XyVideoWallpaperSuspendScope oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.active != widget.active) {
+      _xyVideoWallpaperSuspenders.value += widget.active ? 1 : -1;
+    }
   }
 
   @override
   void dispose() {
-    final next = _xyVideoWallpaperSuspenders.value - 1;
-    _xyVideoWallpaperSuspenders.value = next < 0 ? 0 : next;
+    if (widget.active) _xyVideoWallpaperSuspenders.value--;
     super.dispose();
   }
 

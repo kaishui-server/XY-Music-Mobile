@@ -4665,6 +4665,11 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
   // 系统媒体权限请求都可能异步完成，过期请求不能再调用 play()，否则会
   // 出现界面已经显示新歌但实际仍播放旧歌（或下一首）的错位。
   int? _preparedSourceRequestId;
+  Future<void>? _clockSeekInFlight;
+
+  bool get _isPreparingTrackPosition =>
+      state.isLoading && _preparedSourceRequestId != _playRequestId;
+
   // just_audio 的 setUrl/setFilePath 必须按顺序执行，避免两个并发切歌请求
   // 在原生层交错完成，最后把旧音源覆盖到新歌曲上。
   Future<void> _sourceOperation = Future<void>.value();
@@ -4918,7 +4923,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     _positionFallbackTimer = Timer.periodic(
       const Duration(milliseconds: 250),
       (_) {
-        if (!state.isPlaying) return;
+        if (!state.isPlaying || _isPreparingTrackPosition) return;
         // 泵只服务播放页：进度条/歌词不可见时不再校正（无人观看的
         // position 写入只会白白触发状态广播与重建）。
         if (!PlayerUiActivity.isVisible) return;
@@ -5035,14 +5040,17 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
   // ==== [临时位置验证钩子] 结束 ====
 
   Future<void> _syncPositionFromDspPipeline() async {
+    final requestId = _playRequestId;
     try {
       final pipelinePos = await getUsbExclusivePositionSecs();
+      if (requestId != _playRequestId || _isPreparingTrackPosition) return;
       _lastPipelinePosSecs = pipelinePos;
       if (!_dspOwnsAudible || !_dspPipelineActive || !state.isPlaying) {
         _posHook('管线同步-被门禁拦截', pipelinePos: pipelinePos);
         return;
       }
       await _refreshDspOutputLatency();
+      if (requestId != _playRequestId || _isPreparingTrackPosition) return;
       final latency = _dspOutputLatencySecs ?? 0.0;
       // 出声时间（耳中/歌词应卡的时间点）= 管线提交位置 − 输出延迟。
       // 不补偿的话音效听感恒落后歌词几百毫秒（录屏里原声轨与音效轨的
@@ -5152,6 +5160,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
             _posHook('position流-DSP分支丢弃');
             return;
           }
+          if (_isPreparingTrackPosition) return;
           final positionMs = p.inMilliseconds;
           // 引擎推算失效诊断（见 _lastTickPosMs 注释）：播放态下事件
           // 增量异常大（非 seek/循环/回跳）时提示原生只按事件频率上报。
@@ -7177,7 +7186,17 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       // 都要重新加载音源，在途交叉过渡必须立即释放（含正在淡入的辅助实例），
       // 否则它会带着上一首的下一曲继续出声，与新主形成双声源。
       _cancelAuxCrossfade('切歌接管');
+      final previousSeek = _clockSeekInFlight;
+      if (previousSeek != null) {
+        try {
+          await previousSeek;
+        } catch (_) {
+          // 旧曲跳转失败不影响下一首的加载。
+        }
+        if (requestId != _playRequestId) return;
+      }
       await _player.stop();
+      if (requestId != _playRequestId) return;
       _playbackSinceRebuild = Duration.zero;
       // 【P1-1】按次数重建：本次加载计入计数，达阈值先重建实例再照常加载。
       // 用 [_releasePlayerForMemory]（等价 stop→reset→release 后新建空实例）
@@ -11051,6 +11070,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
   }
 
   Future<void> seek(double secs) async {
+    if (_isPreparingTrackPosition) return;
     // 用户拖动进度意味着离开曲终位置：淡出增益立即复位，否则拖回中间
     // 播放时会一直停在半音量。
     _resetTransitionGain('进度跳转');
@@ -11069,7 +11089,13 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       state = state.copyWith(position: targetMs / 1000.0);
       _requestDesktopLyricsSync();
     }
-    await _player.seek(Duration(milliseconds: targetMs));
+    final seek = _player.seek(Duration(milliseconds: targetMs));
+    _clockSeekInFlight = seek;
+    try {
+      await seek;
+    } finally {
+      if (identical(_clockSeekInFlight, seek)) _clockSeekInFlight = null;
+    }
     // 切歌竞态：拖完进度条立刻点下一首时，这个 await 可能在新曲已开始加载
     // 之后才返回，接着再写 DSP 管线就会把新曲拉回旧曲的进度位置（新曲从
     // 中间起播、歌词停在旧进度对应的行）。代际不一致直接放弃后续动作。

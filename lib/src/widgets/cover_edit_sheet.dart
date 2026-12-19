@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 
+import '../navigation/player_bottom_sheet.dart';
 import '../library/song_cover_edit_actions.dart';
 
 /// 打开「编辑封面」底部面板（根 Navigator，覆盖悬浮底栏）。
@@ -12,7 +13,7 @@ import '../library/song_cover_edit_actions.dart';
 /// 同一面板，保证四动作（查看大图 / 保存到相册 / 搜索封面 / 从相册选择）
 /// 的位置与行为在各处一致。
 Future<void> showCoverEditSheet(BuildContext context, SongCoverEditor editor) {
-  return showModalBottomSheet<void>(
+  return showXyPlayerBottomSheet<void>(
     context: context,
     useRootNavigator: true,
     showDragHandle: true,

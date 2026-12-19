@@ -5,7 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../src/auth/auth_provider.dart';
 import '../../src/navigation/animated_page_route.dart';
 import '../../src/ui/external_link.dart';
-import '../../src/update/app_update.dart';
+import '../../src/update/app_update_page.dart';
 import '../../src/widgets/top_notice.dart' show XyNotice, XyNoticeType;
 import 'third_party_licenses_page.dart';
 import 'sponsor_page.dart';
@@ -84,7 +84,7 @@ class AboutPage extends ConsumerWidget {
                 child: _ActionButton(
                   icon: Icons.system_update_rounded,
                   label: '检查更新',
-                  onTap: () => _checkForUpdate(context, ref),
+                  onTap: () => _checkForUpdate(context),
                 ),
               ),
               const SizedBox(width: 12),
@@ -203,74 +203,7 @@ class AboutPage extends ConsumerWidget {
     );
   }
 
-  /// 检查更新：拉取服务端最新版本公告，有新版本时弹出更新说明与下载入口。
-  Future<void> _checkForUpdate(BuildContext context, WidgetRef ref) async {
-    showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => const Center(child: CircularProgressIndicator()),
-    );
-    try {
-      final release = await ref.read(authProvider.notifier).fetchLatestRelease();
-      final clientVersion = await ref
-          .read(authProvider.notifier)
-          .currentAppVersion();
-      if (!context.mounted) return;
-      Navigator.of(context, rootNavigator: true).pop();
-      final hasUpdate = release != null &&
-          compareAppVersions(release.version, clientVersion) > 0 &&
-          release.downloadUrl.trim().isNotEmpty;
-      if (hasUpdate) {
-        await _showUpdateDialog(context, release);
-        return;
-      }
-      XyNotice.show(
-        context,
-        message: '已是最新版本（$clientVersion）',
-        type: XyNoticeType.success,
-      );
-    } catch (_) {
-      if (!context.mounted) return;
-      Navigator.of(context, rootNavigator: true).pop();
-      XyNotice.show(
-        context,
-        message: '检查更新失败，请稍后重试',
-        type: XyNoticeType.warning,
-      );
-    }
-  }
-
-  Future<void> _showUpdateDialog(
-    BuildContext context,
-    BackendRelease release,
-  ) async {
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: Text('发现新版本 ${release.version}'),
-        content: SingleChildScrollView(
-          child: Text(
-            release.content.trim().isEmpty ? '暂无更新说明' : release.content.trim(),
-            style: const TextStyle(fontSize: 14, height: 1.5),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('稍后'),
-          ),
-          FilledButton.icon(
-            onPressed: () {
-              Navigator.pop(dialogContext);
-              downloadAndInstallRelease(context, release);
-            },
-            icon: const Icon(Icons.system_update_rounded),
-            label: const Text('下载安装'),
-          ),
-        ],
-      ),
-    );
-  }
+  Future<void> _checkForUpdate(BuildContext context) => showAppUpdatePage(context);
 
   /// 打开外部链接；系统无法调起浏览器时回退为复制链接。
   Future<void> _openUrl(BuildContext context, String url) async {
