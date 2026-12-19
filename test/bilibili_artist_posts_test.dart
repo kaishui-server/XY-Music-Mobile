@@ -35,7 +35,80 @@ Map<String, dynamic> row(int id) => {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
-  final sources = {plugin.id: File('bilibili-pro-1.0.9.js').readAsStringSync()};
+  final sources = {plugin.id: File('bilibili-pro-1.0.10.js').readAsStringSync()};
+  group('哔哩哔哩Pro收藏夹导入', () {
+    const pro = EnabledMusicPlugin(
+      id: bilibiliProPluginId,
+      name: '哔哩哔哩Pro',
+      path: '',
+    );
+    for (final input in [
+      '123456789',
+      'https://space.bilibili.com/123/favlist?fid=123456789',
+      'https://www.bilibili.com/list/ml123456789',
+    ]) {
+      test('导入 $input 并保留收藏夹资料', () async {
+        final pages = <String>[];
+        final service = PluginRuntimeService(
+          pluginSources: {pro.id: sources[plugin.id]!},
+          httpClient: MockClient((request) async {
+            expect(request.url.path, '/x/v3/fav/resource/list');
+            final params = request.url.queryParameters;
+            expect(params['media_id'], '123456789');
+            pages.add(params['pn']!);
+            return response({
+              'info': {'title': '我的公开收藏', 'cover': '//i0.hdslb.com/cover.jpg'},
+              'has_more': params['pn'] == '1',
+              'medias': [
+                {
+                  ...row(11),
+                  'bvid': 'BV1xx411c7mD',
+                  'upper': {'mid': 456, 'name': 'UP主'},
+                  'cover': '//i0.hdslb.com/song.jpg',
+                },
+                if (params['pn'] == '1') ...[
+                  {...row(12), 'attr': 9},
+                  {...row(13), 'type': 21},
+                ] else
+                  row(21),
+              ],
+            });
+          }),
+        );
+        addTearDown(service.dispose);
+        final imported = await service.importPlaylist(pro, input);
+
+        expect(pages, ['1', '2']);
+        expect(imported.name, '我的公开收藏');
+        expect(imported.coverUrl, 'https://i0.hdslb.com/cover.jpg');
+        expect(imported.songs.map((song) => song.title), ['投稿 11', '投稿 21']);
+        expect(imported.songs.first.artist, 'UP主');
+        expect(imported.songs.first.rawData['aid'], 11);
+        expect(imported.songs.first.rawData['quality'], bilibiliOriginalAudioQuality);
+      });
+    }
+
+    test('后续页面失败时保留收藏夹错误，不导入部分结果或搜索结果', () async {
+      var calls = 0;
+      final service = PluginRuntimeService(
+        pluginSources: {pro.id: sources[plugin.id]!},
+        httpClient: MockClient((request) async {
+          expect(request.url.path, '/x/v3/fav/resource/list');
+          if (++calls == 1) {
+            return response({'has_more': true, 'medias': [row(1)]});
+          }
+          return http.Response('{"code":-403,"message":"forbidden"}', 200);
+        }),
+      );
+      addTearDown(service.dispose);
+      await expectLater(
+        service.importPlaylist(pro, '123456789'),
+        throwsA(predicate((Object error) => error.toString().contains('第 2 页'))),
+      );
+      expect(calls, 2);
+    });
+  });
+
   test('MusicFree bilibili 使用搜索资料和真实 UID 加载投稿', () async {
     final service = PluginRuntimeService(
       pluginSources: {

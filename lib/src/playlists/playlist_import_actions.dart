@@ -127,38 +127,40 @@ Future<void> showPlaylistImportOptions(
     useRootNavigator: true,
     showDragHandle: true,
     builder: (sheetContext) => SafeArea(
-      child: Padding(
-        padding: const EdgeInsets.only(bottom: 10),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.cloud_download_rounded),
-              title: const Text('从网络导入'),
-              subtitle: const Text('网易云、QQ音乐、酷我、酷狗'),
-              onTap: () =>
-                  Navigator.pop(sheetContext, PlaylistImportMode.network),
-            ),
-            ListTile(
-              leading: const Icon(Icons.extension_rounded),
-              title: const Text('从 MusicFree 备份导入'),
-              subtitle: const Text('选择 MusicFree / BakaMusic 导出的 JSON 备份文件'),
-              onTap: () =>
-                  Navigator.pop(sheetContext, PlaylistImportMode.musicFree),
-            ),
-            ListTile(
-              leading: const Icon(Icons.insert_drive_file_rounded),
-              title: const Text('从本地文件导入'),
-              subtitle: const Text('M3U / 洛雪 / MusicFree / BakaMusic / XY 歌单，自动识别格式'),
-              onTap: () => Navigator.pop(sheetContext, PlaylistImportMode.local),
-            ),
-            ListTile(
-              leading: const Icon(Icons.library_music_rounded),
-              title: const Text('从 XY Music 歌单文件导入'),
-              subtitle: const Text('选择 XY Music 导出的歌单文件（.json / .xyplaylist）'),
-              onTap: () => Navigator.pop(sheetContext, PlaylistImportMode.xy),
-            ),
-          ],
+      child: SingleChildScrollView(
+        child: Padding(
+          padding: const EdgeInsets.only(bottom: 10),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                leading: const Icon(Icons.cloud_download_rounded),
+                title: const Text('从网络导入'),
+                subtitle: const Text('网易云、QQ音乐、酷我、酷狗、哔哩哔哩收藏夹'),
+                onTap: () =>
+                    Navigator.pop(sheetContext, PlaylistImportMode.network),
+              ),
+              ListTile(
+                leading: const Icon(Icons.extension_rounded),
+                title: const Text('从 MusicFree 备份导入'),
+                subtitle: const Text('选择 MusicFree / BakaMusic 导出的 JSON 备份文件'),
+                onTap: () =>
+                    Navigator.pop(sheetContext, PlaylistImportMode.musicFree),
+              ),
+              ListTile(
+                leading: const Icon(Icons.insert_drive_file_rounded),
+                title: const Text('从本地文件导入'),
+                subtitle: const Text('M3U / 洛雪 / MusicFree / BakaMusic / XY 歌单，自动识别格式'),
+                onTap: () => Navigator.pop(sheetContext, PlaylistImportMode.local),
+              ),
+              ListTile(
+                leading: const Icon(Icons.library_music_rounded),
+                title: const Text('从 XY Music 歌单文件导入'),
+                subtitle: const Text('选择 XY Music 导出的歌单文件（.json / .xyplaylist）'),
+                onTap: () => Navigator.pop(sheetContext, PlaylistImportMode.xy),
+              ),
+            ],
+          ),
         ),
       ),
     ),
@@ -863,6 +865,7 @@ class _NetworkPlaylistImportDialogState
     final plugins = pluginsValue.valueOrNull ?? const <EnabledMusicPlugin>[];
     // 插件列表变化（停用/删除）后保证选中项始终有效；默认选第一个。
     final effectiveSelected = _effectiveSourceId(plugins);
+    final isBilibiliPro = effectiveSelected == 'plugin:$bilibiliProPluginId';
 
     return AlertDialog(
       title: const Text('从网络导入歌单'),
@@ -925,8 +928,10 @@ class _NetworkPlaylistImportDialogState
                 enabled: !_importing,
                 textInputAction: TextInputAction.next,
                 decoration: InputDecoration(
-                  labelText: '歌单 ID',
-                  hintText: '输入歌单 ID，也支持粘贴分享链接',
+                  labelText: isBilibiliPro ? '收藏夹ID' : '歌单 ID',
+                  hintText: isBilibiliPro
+                      ? '填写链接中 fid= 后的数字'
+                      : '输入歌单 ID，也支持粘贴分享链接',
                   prefixIcon: Icon(Icons.tag_rounded),
                 ),
               ),
@@ -951,7 +956,9 @@ class _NetworkPlaylistImportDialogState
                 subtitle: const Text('导入后把歌单内歌曲加入「我的收藏」'),
               ),
               Text(
-                '来源为已启用的插件，仅可导入公开歌单。',
+                isBilibiliPro
+                    ? '仅支持公开收藏夹，也可粘贴完整的收藏夹链接。'
+                    : '来源为已启用的插件，仅可导入公开歌单。',
                 style: Theme.of(context).textTheme.bodySmall?.copyWith(
                   color: Theme.of(context).colorScheme.onSurfaceVariant,
                 ),

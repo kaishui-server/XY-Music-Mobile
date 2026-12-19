@@ -4420,6 +4420,18 @@ class PluginRuntimeService {
     EnabledMusicPlugin plugin,
     String input,
   ) async {
+    if (plugin.id == bilibiliProPluginId) {
+      if (!plugin.mayHaveMethod('importMusicSheet')) {
+        throw Exception('请先更新哔哩哔哩Pro插件后再导入收藏夹');
+      }
+      final imported = await _importViaImportMusicSheet(
+        plugin,
+        input,
+        timeout: const Duration(seconds: 100),
+      );
+      if (imported == null) throw Exception('该收藏夹没有可导入的视频歌曲');
+      return imported;
+    }
     Object? lastError;
     // 分享文案（如「歌单｜我喜欢的音乐 https://qishui.douyin.com/s/xxx/
     // @汽水音乐」）不以 http 开头，不先抠出里面的链接就会整段文案进
@@ -4783,11 +4795,15 @@ class PluginRuntimeService {
   /// song_num=1000），大歌单用官方接口按 song_begin 偏移增量补齐。
   Future<Map<String, dynamic>?> _importViaImportMusicSheet(
     EnabledMusicPlugin plugin,
-    String input,
-  ) async {
-    final imported = await _callOnCurrentIsolate(plugin, 'importMusicSheet', [
-      input,
-    ]);
+    String input, {
+    Duration timeout = const Duration(seconds: 30),
+  }) async {
+    final imported = await _callOnCurrentIsolate(
+      plugin,
+      'importMusicSheet',
+      [input],
+      timeout: timeout,
+    );
     final songs = _extractResultList(imported)
         .map((song) => _resetMediaItem(plugin, song))
         .toList();
@@ -10946,6 +10962,8 @@ class PluginRuntimeService {
 }
 
 /// 判断一个已启用插件是否为哔哩哔哩音源，供搜索页按平台显示“UP主”分类。
+const bilibiliProPluginId = 'bilibili-home-complete';
+
 bool isBilibiliPluginSource(EnabledMusicPlugin plugin) =>
     PluginRuntimeService._isBilibiliPlugin(plugin);
 
