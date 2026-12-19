@@ -2501,13 +2501,18 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
               Positioned(
                 top: 0,
                 left: 4,
+                right: 4,
                 child: SafeArea(
                   child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
                       _collapsePlayerButton(),
                       IconButton(
                         tooltip: '更多',
-                        icon: const Icon(Icons.more_horiz_rounded, color: Colors.white),
+                        icon: const Icon(
+                          Icons.more_horiz_rounded,
+                          color: Colors.white,
+                        ),
                         onPressed: () {
                           _inlineVideoControlsTimer?.cancel();
                           unawaited(_showMoreMenu(current).whenComplete(() {

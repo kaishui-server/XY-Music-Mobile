@@ -13,12 +13,12 @@ import '../../src/favorites/favorites_provider.dart';
 import '../../src/logging/app_log_store.dart';
 import '../../src/player/player_provider.dart';
 import '../../src/playlists/playlists_provider.dart';
+import '../../src/plugins/plugin_download.dart';
 import '../../src/plugins/plugin_metadata.dart';
 import '../../src/plugins/plugin_meta_loader.dart';
 import '../../src/plugins/plugin_reference_migration.dart';
 import '../../src/plugins/plugin_runtime.dart';
 import '../../src/recent/recent_provider.dart';
-import '../../src/rust/api.dart';
 import '../../src/ui/xy_surface.dart';
 import '../../src/ui/xy_theme.dart';
 import '../../src/widgets/top_notice.dart';
@@ -331,28 +331,6 @@ class _PluginsNotifier extends AsyncNotifier<List<_PluginInfo>> {
     if (!looksLikePlugin) throw Exception('无法识别受支持的插件格式');
   }
 
-  Future<String> _downloadText(String url) async {
-    final uri = Uri.tryParse(url.trim());
-    if (uri == null ||
-        !uri.hasScheme ||
-        (uri.scheme != 'http' && uri.scheme != 'https')) {
-      throw Exception('请输入有效的 HTTP 或 HTTPS 地址');
-    }
-    final responseJson = await pluginHttpRequest(
-      method: 'GET',
-      url: uri.toString(),
-      headersJson: const JsonEncoder().convert({'Accept': '*/*'}),
-      timeout: BigInt.from(20),
-      follow: 10,
-    );
-    final response = jsonDecode(responseJson) as Map<String, dynamic>;
-    final status = (response['status'] as num?)?.toInt() ?? 0;
-    if (status < 200 || status >= 300) throw Exception('下载失败：HTTP $status');
-    final body = response['body'] as String? ?? '';
-    if (body.isEmpty) throw Exception('服务器返回了空内容');
-    return body;
-  }
-
   /// 订阅源索引单条插件下载：URL 与订阅源同主机但未带显式端口
   /// （即默认 80）且下载失败时，改用订阅源端口重试一次。animemusic
   /// 这类订阅源的 JSON 里插件 URL 指向 80 端口，服务实际运行在订阅
@@ -363,7 +341,7 @@ class _PluginsNotifier extends AsyncNotifier<List<_PluginInfo>> {
     Uri base,
   ) async {
     try {
-      return (await _downloadText(pluginUrl), pluginUrl);
+      return (await downloadPluginText(pluginUrl), pluginUrl);
     } catch (firstError) {
       final uri = Uri.tryParse(pluginUrl);
       final sameHost =
@@ -374,7 +352,7 @@ class _PluginsNotifier extends AsyncNotifier<List<_PluginInfo>> {
       }
       final rewritten = uri.replace(port: base.port).toString();
       try {
-        return (await _downloadText(rewritten), rewritten);
+        return (await downloadPluginText(rewritten), rewritten);
       } catch (_) {
         rethrow;
       }
@@ -775,7 +753,7 @@ class _PluginsNotifier extends AsyncNotifier<List<_PluginInfo>> {
   /// 内容契约判定归类。
   Future<_InstallSummary> installFromUrl(String url, {String? kindHint}) async {
     final summary = _MutableInstallSummary();
-    final content = await _downloadText(url);
+    final content = await downloadPluginText(url);
     final trimmed = content.trim();
     if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
       try {
@@ -991,7 +969,7 @@ class _PluginsNotifier extends AsyncNotifier<List<_PluginInfo>> {
     for (final plugin in online) {
       final url = plugin.sourceUrl!.trim();
       try {
-        final content = await _downloadText(url);
+        final content = await downloadPluginText(url);
         // 不传 displayName：保留已存在的显示名覆盖，新脚本的名称由元数据
         // 决定（若插件来源后来改名，ID 漂移由去重合并链路负责迁移）。
         await _persistScript(content, url, summary, index: index);
@@ -1021,7 +999,7 @@ class _PluginsNotifier extends AsyncNotifier<List<_PluginInfo>> {
     final found = <_PluginUpdate>[];
     for (final plugin in online) {
       try {
-        final content = await _downloadText(plugin.sourceUrl!.trim());
+        final content = await downloadPluginText(plugin.sourceUrl!.trim());
         final remoteVersion =
             PluginMetadata.parse(content).version?.trim() ?? '';
         final localVersion = plugin.version.trim();
