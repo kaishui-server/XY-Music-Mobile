@@ -16,13 +16,17 @@ final bilibiliInlineVideoProvider =
     });
 
 @visibleForTesting
-bool shouldRealignBilibiliVideo({
+({bool seek, double rate}) bilibiliVideoClockCorrection({
   required Duration audioPosition,
   required Duration videoPosition,
   required bool playing,
 }) {
-  final toleranceMs = playing ? 180 : 80;
-  return (audioPosition - videoPosition).abs().inMilliseconds > toleranceMs;
+  final drift = (audioPosition - videoPosition).inMilliseconds;
+  if (!playing) return (seek: drift.abs() > 80, rate: 1.0);
+  if (drift.abs() > 1500) return (seek: true, rate: 1.0);
+  // 连续播放时用无声视频的小幅变速追赶，避免每次偏差都重建缓冲。
+  if (drift.abs() <= 120) return (seek: false, rate: 1.0);
+  return (seek: false, rate: drift > 0 ? 1.08 : .92);
 }
 
 /// 详情页收起时保留视频会话。重新展开时用当前音频时间恢复画面。
@@ -41,6 +45,8 @@ class BilibiliInlineVideoSession extends ChangeNotifier {
   bool _disposed = false;
   final Stopwatch _syncClock = Stopwatch()..start();
   int _nextPositionCheckMs = 0;
+  int? _lastAudioSampleMs;
+  double _videoRate = 1.0;
 
   String? get path => _path;
   VideoPlayerController? get controller => _controller;
@@ -69,8 +75,14 @@ class BilibiliInlineVideoSession extends ChangeNotifier {
       return;
     }
     if (_views == 0 || !_foreground) return;
-    final jumped =
-        previous != null && (current.position - previous.position).abs() > .85;
+    final now = _syncClock.elapsedMilliseconds;
+    final lastSample = _lastAudioSampleMs;
+    _lastAudioSampleMs = now;
+    final delta = current.position - (previous?.position ?? current.position);
+    final expectedAdvance = lastSample == null
+        ? 0.0
+        : (now - lastSample) * current.playbackSpeed / 1000;
+    final jumped = delta < -.25 || delta - expectedAdvance > .85;
     _scheduleSync(forceSeek: jumped);
   }
 
@@ -157,6 +169,8 @@ class BilibiliInlineVideoSession extends ChangeNotifier {
     _clockDirty = false;
     _forceSeek = false;
     _nextPositionCheckMs = 0;
+    _lastAudioSampleMs = null;
+    _videoRate = 1.0;
     if (video != null) unawaited(video.dispose());
     if (notify) notifyListeners();
   }
@@ -184,17 +198,11 @@ class BilibiliInlineVideoSession extends ChangeNotifier {
         try {
           if (!shouldPlay && video.value.isPlaying) await video.pause();
           if (!visible || !identical(_controller, video)) continue;
-          if (video.value.playbackSpeed != playback.playbackSpeed) {
-            await video.setPlaybackSpeed(playback.playbackSpeed);
-          }
-          if (!identical(_controller, video)) continue;
           final now = _syncClock.elapsedMilliseconds;
           if (forceSeek ||
               playChanged ||
               (now >= _nextPositionCheckMs && !video.value.isBuffering)) {
-            // value.position 是上次定时轮询的结果，不能拿来判断细小的音画偏差。
-            // 直接读取原生视频时钟，再取最新音频位置。限频以免反复触发缓冲。
-            _nextPositionCheckMs = now + 350;
+            _nextPositionCheckMs = now + 500;
             final videoPosition = forceSeek ? null : await video.position;
             if (!identical(_controller, video) || _views == 0 || !_foreground) {
               continue;
@@ -202,16 +210,27 @@ class BilibiliInlineVideoSession extends ChangeNotifier {
             final audio = _ref.read(playerProvider);
             if (audio.current?.path != _path) continue;
             final target = _positionFor(video, audio.position);
-            if (forceSeek ||
-                (videoPosition != null &&
-                    shouldRealignBilibiliVideo(
-                      audioPosition: target,
-                      videoPosition: videoPosition,
-                      playing: _shouldPlayVideo(video, audio),
-                    ))) {
+            final correction = forceSeek || videoPosition == null
+                ? (seek: forceSeek, rate: 1.0)
+                : bilibiliVideoClockCorrection(
+                    audioPosition: target,
+                    videoPosition: videoPosition,
+                    playing: _shouldPlayVideo(video, audio),
+                  );
+            _videoRate = correction.rate;
+            if (correction.seek) {
               await video.seekTo(target);
-              _nextPositionCheckMs = _syncClock.elapsedMilliseconds + 500;
+              // 给分段视频足够时间缓冲，避免连续跳转造成顿挫。
+              _nextPositionCheckMs = _syncClock.elapsedMilliseconds + 2500;
             }
+          }
+          if (!identical(_controller, video)) continue;
+          final audio = _ref.read(playerProvider);
+          final speed =
+              audio.playbackSpeed *
+              (_shouldPlayVideo(video, audio) ? _videoRate : 1.0);
+          if (video.value.playbackSpeed != speed) {
+            await video.setPlaybackSpeed(speed);
           }
           if (identical(_controller, video) &&
               _views > 0 &&

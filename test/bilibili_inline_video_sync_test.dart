@@ -2,36 +2,48 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:xy_music/src/player/bilibili_inline_video_session.dart';
 
 void main() {
-  test('播放中校正半秒音画偏差，忽略小幅时钟采样差', () {
-    const audio = Duration(seconds: 10);
+  const audio = Duration(seconds: 10);
+
+  test('连续播放时半秒偏差用变速追赶，不跳转视频', () {
     for (final offset in [-500, 500]) {
       expect(
-        shouldRealignBilibiliVideo(
+        bilibiliVideoClockCorrection(
           audioPosition: audio,
           videoPosition: audio + Duration(milliseconds: offset),
           playing: true,
         ),
-        isTrue,
+        (seek: false, rate: offset < 0 ? 1.08 : .92),
       );
     }
+  });
+
+  test('小偏差保持速度，大偏差允许重新对齐', () {
     expect(
-      shouldRealignBilibiliVideo(
+      bilibiliVideoClockCorrection(
         audioPosition: audio,
         videoPosition: audio - const Duration(milliseconds: 110),
         playing: true,
       ),
-      isFalse,
+      (seek: false, rate: 1.0),
+    );
+    expect(
+      bilibiliVideoClockCorrection(
+        audioPosition: audio,
+        videoPosition: audio - const Duration(seconds: 2),
+        playing: true,
+      ),
+      (seek: true, rate: 1.0),
     );
   });
 
-  test('暂停时用更窄的同步容差对齐画面', () {
+  test('暂停时对齐画面，不进行变速', () {
     expect(
-      shouldRealignBilibiliVideo(
-        audioPosition: const Duration(seconds: 10),
-        videoPosition: const Duration(milliseconds: 9890),
+      bilibiliVideoClockCorrection(
+        audioPosition: audio,
+        videoPosition: audio - const Duration(milliseconds: 110),
         playing: false,
       ),
-      isTrue,
+      (seek: true, rate: 1.0),
     );
   });
 }
