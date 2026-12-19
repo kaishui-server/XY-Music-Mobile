@@ -3982,14 +3982,11 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       ),
     );
 
-    final detailControls = Padding(
-      // 仅竖屏使用：控制卡固定在底部，横屏走 buildLandscapeControls。
-      // 播放栏整体靠近屏幕边缘（左右/下方内缩自 36px 减至 ~22px）。
-      padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
-      child: _GlassControlCard(
-        notifier: notifier,
+    Widget buildShortcuts({required bool showMetadata}) {
+      if (current == null) return const SizedBox.shrink();
+      return _TitleRow(
         current: current,
-        showMetadata: !_showLyrics && !inlineVideo,
+        showMetadata: showMetadata,
         inlineVideo: inlineVideo,
         onDownload: current == null
             ? null
@@ -4009,6 +4006,21 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         onPlayMv: current == null || !_mvButtonVisible(current)
             ? null
             : () => unawaited(_toggleMvOrVideo(current)),
+      );
+    }
+
+    Widget buildControlCard({Widget? header, bool compact = false}) =>
+        _GlassControlCard(
+          notifier: notifier,
+          current: current,
+          header: header,
+          compact: compact,
+        );
+
+    final detailControls = Padding(
+      padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
+      child: buildControlCard(
+        header: buildShortcuts(showMetadata: !_showLyrics && !inlineVideo),
       ),
     );
     final detailContent = detailPager;
@@ -4027,39 +4039,19 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     // 隐藏（与横屏逻辑一致）。portraitImmersive 已在 detailPager
     // 构建前求出（迷你歌词行数需要）。
 
-    // 横屏右栏的播放控制卡：标题/歌手已在顶部展示，仅保留操作按钮行。
-    Widget buildLandscapeControls() => Padding(
-      padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
-      child: _GlassControlCard(
-        notifier: notifier,
-        current: current,
-        showMetadata: false,
-        onDownload: current == null
-            ? null
-            : () => unawaited(_downloadCurrent(current)),
-        onLyricsOffset: current == null
-            ? null
-            : () => unawaited(_showLyricsOffsetSheet(current)),
-        onLinkLyrics: current == null
-            ? null
-            : () => unawaited(_linkLyrics(current)),
-        onDesktopLyrics: () => unawaited(_toggleDesktopLyrics()),
-        onQuality: () => unawaited(_pickPlaybackQuality()),
-        onComments: current != null && _isBilibiliQueueItem(current)
-            ? () => _showComments(current)
-            : null,
-        onLyricSettings: _showLyricSettings,
-        onPlayMv: current == null || !_mvButtonVisible(current)
-            ? null
-            : () => unawaited(_toggleMvOrVideo(current)),
+    Widget landscapeShortcuts() => LayoutBuilder(
+      builder: (context, constraints) => FittedBox(
+        fit: BoxFit.scaleDown,
+        child: SizedBox(
+          width: math.max(260.0, constraints.maxWidth),
+          child: buildShortcuts(showMetadata: false),
+        ),
       ),
     );
 
-    // 横屏按钮栏整体缩放（含播放键），适配半屏宽度。
-    Widget scaledLandscapeControls() => Transform.scale(
-      scale: .84,
-      alignment: Alignment.bottomCenter,
-      child: buildLandscapeControls(),
+    Widget buildLandscapeAudioControls({Widget? header}) => Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 10),
+      child: buildControlCard(header: header, compact: true),
     );
 
     Widget buildLandscapeLyrics() {
@@ -4082,15 +4074,17 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       );
     }
 
-    // 横屏右半屏：普通模式歌词 + 常驻控制栏；沉浸式仅歌词，单击弹出
-    // 播放栏，5 秒无操作自动隐藏。
+    // 普通横屏只把快捷操作留在歌词下方；沉浸式保留点按唤出的播放栏。
     Widget buildLandscapeRightPane() {
       final lyrics = buildLandscapeLyrics();
       if (!landscapeImmersive) {
         return Column(
           children: [
             Expanded(child: lyrics),
-            scaledLandscapeControls(),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              child: landscapeShortcuts(),
+            ),
           ],
         );
       }
@@ -4176,7 +4170,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                     behavior: HitTestBehavior.opaque,
                     onPointerDown: (_) => keepBar(),
                     // 沉浸式歌词的弹出播放栏不带背景，直接浮在歌词上。
-                    child: scaledLandscapeControls(),
+                    child: buildLandscapeAudioControls(header: landscapeShortcuts()),
                   ),
                 ),
               ),
@@ -4269,7 +4263,16 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     // 竖屏沉浸式：封面页与歌词页都铺满内容区，播放栏隐藏，
     // 单击原播放栏位置弹出，5 秒无操作自动隐藏。
     if (inlineVideo && current != null) {
-      return _buildInlineVideoBackground(detailControls, current);
+      final controls = isLandscape
+          ? ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 360),
+              child: buildControlCard(
+                header: landscapeShortcuts(),
+                compact: true,
+              ),
+            )
+          : detailControls;
+      return _buildInlineVideoBackground(controls, current);
     }
 
     final portraitImmersiveActive = portraitImmersive && current != null;
@@ -4314,23 +4317,29 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                       children: [
                         detailHeader,
                         Expanded(
-                          // 横屏平分式排版（参考 MusicFree）：左半屏封面正中
-                          // 缩放、无迷你歌词；右半屏歌词 + 播放控制。
                           child: Row(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
                               Expanded(
-                                child: _BigCover(
-                                  item: current,
-                                  offsetTenths: _lyricsOffsetTenths,
-                                  // 沉浸式在横屏分栏下退化为居中方形封面。
-                                  style: coverStyle,
-                                  landscape: true,
-                                  coverHidden: widget.coverHidden,
-                                  coverAnchorKey: widget.coverAnchorKey,
-                                  onLongPress: current == null
-                                      ? null
-                                      : () => unawaited(_showMoreMenu(current)),
+                                child: Column(
+                                  children: [
+                                    Expanded(
+                                      child: _BigCover(
+                                        item: current,
+                                        offsetTenths: _lyricsOffsetTenths,
+                                        // 沉浸式在横屏分栏下退化为居中方形封面。
+                                        style: coverStyle,
+                                        landscape: true,
+                                        coverHidden: widget.coverHidden,
+                                        coverAnchorKey: widget.coverAnchorKey,
+                                        onLongPress: current == null
+                                            ? null
+                                            : () => unawaited(_showMoreMenu(current)),
+                                      ),
+                                    ),
+                                    if (!landscapeImmersive)
+                                      buildLandscapeAudioControls(),
+                                  ],
                                 ),
                               ),
                               Expanded(child: buildLandscapeRightPane()),
@@ -11241,29 +11250,13 @@ class _GlassControlCard extends ConsumerWidget {
   const _GlassControlCard({
     required this.notifier,
     required this.current,
-    this.showMetadata = true,
-    this.inlineVideo = false,
-    this.onDownload,
-    this.onLinkLyrics,
-    this.onDesktopLyrics,
-    this.onQuality,
-    this.onComments,
-    this.onLyricSettings,
-    this.onPlayMv,
-    this.onLyricsOffset,
+    this.header,
+    this.compact = false,
   });
   final PlayerNotifier notifier;
   final QueueItem? current;
-  final bool showMetadata;
-  final bool inlineVideo;
-  final VoidCallback? onDownload;
-  final VoidCallback? onLinkLyrics;
-  final VoidCallback? onDesktopLyrics;
-  final VoidCallback? onQuality;
-  final VoidCallback? onComments;
-  final VoidCallback? onLyricSettings;
-  final VoidCallback? onPlayMv;
-  final VoidCallback? onLyricsOffset;
+  final Widget? header;
+  final bool compact;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -11276,7 +11269,9 @@ class _GlassControlCard extends ConsumerWidget {
     // 播放栏整体放大：标题/时间字号、进度条与控制按钮同步加大，
     // 内边距收窄配合外层让播放栏更贴近屏幕边缘。
     return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 16, 14, 12),
+      padding: compact
+          ? const EdgeInsets.symmetric(horizontal: 8)
+          : const EdgeInsets.fromLTRB(14, 16, 14, 12),
       child: current == null
           ? const Padding(
               padding: EdgeInsets.all(24),
@@ -11285,19 +11280,7 @@ class _GlassControlCard extends ConsumerWidget {
           : Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                _TitleRow(
-                  current: current!,
-                  showMetadata: showMetadata,
-                  inlineVideo: inlineVideo,
-                  onDownload: onDownload,
-                  onLinkLyrics: onLinkLyrics,
-                  onDesktopLyrics: onDesktopLyrics,
-                  onQuality: onQuality,
-                  onComments: onComments,
-                  onLyricSettings: onLyricSettings,
-                  onPlayMv: onPlayMv,
-                  onLyricsOffset: onLyricsOffset,
-                ),
+                if (header != null) header!,
                 if (errorMessage != null) ...[
                   const SizedBox(height: 10),
                   _PlaybackError(
@@ -11308,10 +11291,10 @@ class _GlassControlCard extends ConsumerWidget {
                         : () => _switchCurrentSource(context, ref, current!),
                   ),
                 ],
-                const SizedBox(height: 16),
-                _ProgressBar(notifier: notifier),
-                const SizedBox(height: 8),
-                _Controls(notifier: notifier),
+                if (!compact) const SizedBox(height: 16),
+                _ProgressBar(notifier: notifier, compact: compact),
+                if (!compact) const SizedBox(height: 8),
+                _Controls(notifier: notifier, compact: compact),
               ],
             ),
     );
@@ -11685,8 +11668,9 @@ class _TitleRow extends ConsumerWidget {
 }
 
 class _ProgressBar extends ConsumerStatefulWidget {
-  const _ProgressBar({required this.notifier});
+  const _ProgressBar({required this.notifier, this.compact = false});
   final PlayerNotifier notifier;
+  final bool compact;
 
   @override
   ConsumerState<_ProgressBar> createState() => _ProgressBarState();
@@ -11890,46 +11874,48 @@ class _ProgressBarState extends ConsumerState<_ProgressBar>
     final lo = useRange ? head : 0.0;
     final hi = useRange ? tailStart : dur;
     final sliderPosition = useRange ? position.clamp(lo, hi) : position;
+    final compact = widget.compact;
+    Widget time(double value) => Text(
+      _fmt(value),
+      style: TextStyle(
+        fontSize: compact ? 11 : 12.5,
+        color: Colors.white.withValues(alpha: compact ? .65 : .52),
+      ),
+    );
+    final slider = SliderTheme(
+      data: SliderTheme.of(context).copyWith(
+        trackHeight: compact ? 2.5 : 4,
+        activeTrackColor: scheme.primary,
+        inactiveTrackColor: Colors.white.withValues(alpha: .16),
+        thumbColor: scheme.primary,
+        overlayColor: scheme.primary.withValues(alpha: 0.16),
+        thumbShape: RoundSliderThumbShape(enabledThumbRadius: compact ? 5 : 6.5),
+        overlayShape: RoundSliderOverlayShape(overlayRadius: compact ? 12 : 16),
+      ),
+      child: Slider(
+        value: sliderPosition,
+        min: lo,
+        max: hi,
+        onChanged: onChanged,
+        onChangeEnd: onChangeEnd,
+      ),
+    );
+    if (compact) {
+      return SizedBox(
+        height: 30,
+        child: Row(
+          children: [time(sliderPosition), Expanded(child: slider), time(dur)],
+        ),
+      );
+    }
     return Column(
       children: [
-        SliderTheme(
-          data: SliderTheme.of(context).copyWith(
-            trackHeight: 4,
-            activeTrackColor: scheme.primary,
-            inactiveTrackColor: Colors.white.withValues(alpha: .16),
-            thumbColor: scheme.primary,
-            overlayColor: scheme.primary.withValues(alpha: 0.16),
-            thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6.5),
-            overlayShape: const RoundSliderOverlayShape(overlayRadius: 16),
-          ),
-          child: Slider(
-            value: sliderPosition,
-            min: lo,
-            max: hi,
-            onChanged: onChanged,
-            onChangeEnd: onChangeEnd,
-          ),
-        ),
+        slider,
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12),
           child: Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Text(
-                _fmt(sliderPosition),
-                style: TextStyle(
-                  fontSize: 12.5,
-                  color: Colors.white.withValues(alpha: .52),
-                ),
-              ),
-              Text(
-                _fmt(dur),
-                style: TextStyle(
-                  fontSize: 12.5,
-                  color: Colors.white.withValues(alpha: .52),
-                ),
-              ),
-            ],
+            children: [time(sliderPosition), time(dur)],
           ),
         ),
       ],
@@ -11938,8 +11924,9 @@ class _ProgressBarState extends ConsumerState<_ProgressBar>
 }
 
 class _Controls extends ConsumerWidget {
-  const _Controls({required this.notifier});
+  const _Controls({required this.notifier, this.compact = false});
   final PlayerNotifier notifier;
+  final bool compact;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -11962,51 +11949,73 @@ class _Controls extends ConsumerWidget {
     ({bool isPlaying, bool isLoading, int playMode, bool hasQueue}) player,
   ) {
     final icons = [Icons.repeat, Icons.repeat_one, Icons.shuffle];
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-      children: [
-        IconButton(
-          iconSize: 30,
-          icon: Icon(icons[player.playMode], color: Colors.white70),
-          onPressed: notifier.cyclePlayMode,
-        ),
-        IconButton(
-          iconSize: 36,
-          icon: const Icon(Icons.skip_previous, color: Colors.white),
-          onPressed: notifier.previous,
-        ),
-        // 播放键：去掉主题色圆形底与投影，只保留图标本身。
-        IconButton(
-          iconSize: 54,
-          icon: player.isLoading
-              ? const SizedBox(
-                  width: 34,
-                  height: 34,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2.8,
-                    color: Colors.white,
-                  ),
-                )
-              : Icon(
-                  player.isPlaying ? Icons.pause : Icons.play_arrow,
+    final buttons = <Widget>[
+      IconButton(
+        iconSize: compact ? 22 : 30,
+        icon: Icon(icons[player.playMode], color: Colors.white70),
+        onPressed: notifier.cyclePlayMode,
+      ),
+      IconButton(
+        iconSize: compact ? 28 : 36,
+        icon: const Icon(Icons.skip_previous, color: Colors.white),
+        onPressed: notifier.previous,
+      ),
+      // 播放键：去掉主题色圆形底与投影，只保留图标本身。
+      IconButton(
+        iconSize: compact ? 38 : 54,
+        icon: player.isLoading
+            ? const SizedBox(
+                width: 34,
+                height: 34,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2.8,
                   color: Colors.white,
-                  shadows: const [
-                    Shadow(color: Colors.black54, blurRadius: 12),
-                  ],
                 ),
-          onPressed: player.isLoading ? null : notifier.toggle,
+              )
+            : Icon(
+                player.isPlaying ? Icons.pause : Icons.play_arrow,
+                color: Colors.white,
+                shadows: const [
+                  Shadow(color: Colors.black54, blurRadius: 12),
+                ],
+              ),
+        onPressed: player.isLoading ? null : notifier.toggle,
+      ),
+      IconButton(
+        iconSize: compact ? 28 : 36,
+        icon: const Icon(Icons.skip_next, color: Colors.white),
+        onPressed: notifier.next,
+      ),
+      IconButton(
+        iconSize: compact ? 22 : 30,
+        icon: const Icon(Icons.queue_music, color: Colors.white70),
+        onPressed: !player.hasQueue ? null : () => _showQueue(context, ref),
+      ),
+    ];
+    if (!compact) {
+      return Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: buttons,
+      );
+    }
+    return LayoutBuilder(
+      builder: (context, constraints) => FittedBox(
+        fit: BoxFit.scaleDown,
+        child: SizedBox(
+          width: math.max(260.0, constraints.maxWidth),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              buttons.first,
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: buttons.sublist(1, 4),
+              ),
+              buttons.last,
+            ],
+          ),
         ),
-        IconButton(
-          iconSize: 36,
-          icon: const Icon(Icons.skip_next, color: Colors.white),
-          onPressed: notifier.next,
-        ),
-        IconButton(
-          iconSize: 30,
-          icon: const Icon(Icons.queue_music, color: Colors.white70),
-          onPressed: !player.hasQueue ? null : () => _showQueue(context, ref),
-        ),
-      ],
+      ),
     );
   }
 

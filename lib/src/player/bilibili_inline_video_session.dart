@@ -15,6 +15,16 @@ final bilibiliInlineVideoProvider =
       return session;
     });
 
+@visibleForTesting
+bool shouldRealignBilibiliVideo({
+  required Duration audioPosition,
+  required Duration videoPosition,
+  required bool playing,
+}) {
+  final toleranceMs = playing ? 180 : 80;
+  return (audioPosition - videoPosition).abs().inMilliseconds > toleranceMs;
+}
+
 /// 详情页收起时保留视频会话。重新展开时用当前音频时间恢复画面。
 class BilibiliInlineVideoSession extends ChangeNotifier {
   BilibiliInlineVideoSession(this._ref);
@@ -29,6 +39,8 @@ class BilibiliInlineVideoSession extends ChangeNotifier {
   bool _clockDirty = false;
   bool _forceSeek = false;
   bool _disposed = false;
+  final Stopwatch _syncClock = Stopwatch()..start();
+  int _nextPositionCheckMs = 0;
 
   String? get path => _path;
   VideoPlayerController? get controller => _controller;
@@ -144,6 +156,7 @@ class BilibiliInlineVideoSession extends ChangeNotifier {
     _path = null;
     _clockDirty = false;
     _forceSeek = false;
+    _nextPositionCheckMs = 0;
     if (video != null) unawaited(video.dispose());
     if (notify) notifyListeners();
   }
@@ -166,30 +179,45 @@ class BilibiliInlineVideoSession extends ChangeNotifier {
         if (video == null) break;
         final playback = _ref.read(playerProvider);
         final visible = _views > 0 && _foreground;
-        final end = video.value.duration.inMilliseconds;
-        final position = (playback.position * 1000).round();
-        final target = _positionFor(video, playback.position);
-        final shouldPlay =
-            visible &&
-            playback.isPlaying &&
-            !playback.isLoading &&
-            position < end;
+        final shouldPlay = visible && _shouldPlayVideo(video, playback);
+        final playChanged = video.value.isPlaying != shouldPlay;
         try {
           if (!shouldPlay && video.value.isPlaying) await video.pause();
           if (!visible || !identical(_controller, video)) continue;
-          if (forceSeek ||
-              (video.value.position - target).inMilliseconds.abs() > 750) {
-            await video.seekTo(target);
-          }
-          if (!identical(_controller, video)) continue;
           if (video.value.playbackSpeed != playback.playbackSpeed) {
             await video.setPlaybackSpeed(playback.playbackSpeed);
+          }
+          if (!identical(_controller, video)) continue;
+          final now = _syncClock.elapsedMilliseconds;
+          if (forceSeek ||
+              playChanged ||
+              (now >= _nextPositionCheckMs && !video.value.isBuffering)) {
+            // value.position 是上次定时轮询的结果，不能拿来判断细小的音画偏差。
+            // 直接读取原生视频时钟，再取最新音频位置。限频以免反复触发缓冲。
+            _nextPositionCheckMs = now + 350;
+            final videoPosition = forceSeek ? null : await video.position;
+            if (!identical(_controller, video) || _views == 0 || !_foreground) {
+              continue;
+            }
+            final audio = _ref.read(playerProvider);
+            if (audio.current?.path != _path) continue;
+            final target = _positionFor(video, audio.position);
+            if (forceSeek ||
+                (videoPosition != null &&
+                    shouldRealignBilibiliVideo(
+                      audioPosition: target,
+                      videoPosition: videoPosition,
+                      playing: _shouldPlayVideo(video, audio),
+                    ))) {
+              await video.seekTo(target);
+              _nextPositionCheckMs = _syncClock.elapsedMilliseconds + 500;
+            }
           }
           if (identical(_controller, video) &&
               _views > 0 &&
               _foreground &&
-              shouldPlay &&
-              !video.value.isPlaying) {
+              !video.value.isPlaying &&
+              _shouldPlayVideo(video, _ref.read(playerProvider))) {
             await video.play();
           }
         } catch (_) {
@@ -200,6 +228,11 @@ class BilibiliInlineVideoSession extends ChangeNotifier {
       _syncing = false;
     }
   }
+
+  bool _shouldPlayVideo(VideoPlayerController video, PlaybackState playback) =>
+      playback.isPlaying &&
+      !playback.isLoading &&
+      playback.position * 1000 < video.value.duration.inMilliseconds;
 
   @override
   void dispose() {
