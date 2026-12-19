@@ -4060,17 +4060,11 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
 
     Widget buildLandscapeLeftPane() {
       if (landscapeImmersiveCover && current != null) {
+        // 封面在背景层铺满屏高，这里只保留长按入口。
         return GestureDetector(
+          behavior: HitTestBehavior.opaque,
           onLongPress: () => unawaited(_showMoreMenu(current)),
-          child: LayoutBuilder(
-            builder: (context, constraints) => _ImmersiveTopCover(
-              item: current,
-              width: constraints.maxWidth,
-              height: constraints.maxHeight,
-              coverHidden: widget.coverHidden,
-              coverAnchorKey: widget.coverAnchorKey,
-            ),
-          ),
+          child: const SizedBox.expand(),
         );
       }
       return Column(
@@ -4342,6 +4336,26 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
             // 浪费点；落定后再延迟一拍切回完整背景，避免落定那一帧同时
             // 承担网络封面解码 + 模糊首帧栅格化（表现为动画结束又卡一下）。
             _MorphAwareBackdrop(current: current),
+            if (landscapeImmersiveCover && current != null)
+              Positioned.fill(
+                child: IgnorePointer(
+                  child: FractionallySizedBox(
+                    alignment: Alignment.centerLeft,
+                    widthFactor: .56,
+                    heightFactor: 1,
+                    child: LayoutBuilder(
+                      builder: (context, constraints) => _ImmersiveTopCover(
+                        item: current,
+                        width: constraints.maxWidth,
+                        height: constraints.maxHeight,
+                        fadeTowardLyrics: true,
+                        coverHidden: widget.coverHidden,
+                        coverAnchorKey: widget.coverAnchorKey,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
             // 沉浸式竖屏：封面顶到屏幕顶端，标题行浮在封面上（否则
             // header 区域露出背景，显得封面“没有覆盖上部”）。
             // 仅封面页显示；歌词页不叠沉浸式封面，露出模糊背景。
@@ -8686,14 +8700,13 @@ class _CoverStyleReveal extends StatelessWidget {
   }
 }
 
-/// 沉浸式封面的全幅顶层：铺满屏宽、顶到屏幕顶端（覆盖状态栏下方
-/// 的标题行背后），同样应用 62% 清晰 + 底部渐隐，顶部叠加轻微暗色
-/// 渐变保证白色标题文字可读。
+/// 沉浸式封面铺在标题下方，渐隐方向随屏幕布局变化。
 class _ImmersiveTopCover extends StatelessWidget {
   const _ImmersiveTopCover({
     required this.item,
     required this.width,
     this.height,
+    this.fadeTowardLyrics = false,
     this.coverHidden = false,
     this.coverAnchorKey,
   });
@@ -8701,6 +8714,7 @@ class _ImmersiveTopCover extends StatelessWidget {
   final QueueItem item;
   final double width;
   final double? height;
+  final bool fadeTowardLyrics;
 
   /// 预览层隐藏封面：保留同尺寸透明占位（放大层提供封面视觉）。
   final bool coverHidden;
@@ -8721,12 +8735,32 @@ class _ImmersiveTopCover extends StatelessWidget {
           : _CoverStyleReveal(
               child: ShaderMask(
                 blendMode: BlendMode.dstIn,
-                shaderCallback: (bounds) => const LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: [Colors.white, Colors.white, Colors.transparent],
-                  stops: [0, .62, 1],
-                ).createShader(bounds),
+                shaderCallback: (bounds) {
+                  final gradient = fadeTowardLyrics
+                      ? const LinearGradient(
+                          begin: Alignment.centerLeft,
+                          end: Alignment.centerRight,
+                          colors: [
+                            Colors.white,
+                            Colors.white,
+                            Color(0xB3FFFFFF),
+                            Color(0x26FFFFFF),
+                            Colors.transparent,
+                          ],
+                          stops: [0, .54, .72, .89, 1],
+                        )
+                      : const LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [
+                            Colors.white,
+                            Colors.white,
+                            Colors.transparent,
+                          ],
+                          stops: [0, .62, 1],
+                        );
+                  return gradient.createShader(bounds);
+                },
                 child: Stack(
                   fit: StackFit.expand,
                   children: [
