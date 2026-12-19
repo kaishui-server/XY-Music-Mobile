@@ -43,6 +43,7 @@ import '../../src/player/android_storage.dart';
 import '../../src/player/download_lyrics.dart';
 import '../../src/player/download_quality.dart';
 import '../../src/player/video_playback_session.dart';
+import '../../src/player/bilibili_inline_video_session.dart';
 import '../../src/playlists/playlists_provider.dart';
 import '../../src/playlists/playlist_picker_sheet.dart';
 import '../../src/plugins/artist_avatar_resolver.dart';
@@ -363,14 +364,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   int _lyricsOffsetLoadRequest = 0;
   String? _lyricsCheckSongPath;
   String? _noLyricsNoticePath;
-  VideoPlayerController? _inlineVideoController;
-  String? _inlineVideoPath;
-  int _inlineVideoRequest = 0;
-  bool _inlineVideoControlsVisible = false;
+  late final BilibiliInlineVideoSession _inlineVideoSession;
+  bool _inlineVideoControlsVisible = true;
   Timer? _inlineVideoControlsTimer;
-  bool _inlineClockBusy = false;
-  bool _inlineClockDirty = false;
-  bool _inlineForceSeek = false;
 
   VideoPlayerController? _videoController;
   String? _videoSongPath;
@@ -478,7 +474,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    _scheduleInlineVideoSync(forceSeek: state == AppLifecycleState.resumed);
+    _inlineVideoSession.setForeground(state == AppLifecycleState.resumed);
     // 前台恢复/路由过渡后 insets 状态可能被重置，重新声明沉浸隐藏。
     if (state == AppLifecycleState.resumed) {
       if (_statusBarHidden) unawaited(_hideStatusBar());
@@ -500,6 +496,12 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _inlineVideoSession = ref.read(bilibiliInlineVideoProvider);
+    _inlineVideoSession.attach();
+    ref.listenManual(bilibiliInlineVideoProvider, (_, session) {
+      if (session.controller != null) _showInlineVideoControls();
+    });
+    _showInlineVideoControls();
     // 播放页可见期才需要细粒度进度采样（进度条 + 逐字歌词）；离开本页后
     // player_provider 会降到 600ms 粗档，减少无人观看的 UI 刷新。
     // 封面覆盖表变更（更多菜单里「搜索并关联封面」）后重建本页，
@@ -1011,9 +1013,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   /// 解析播放地址并初始化控制器：主地址失败时逐一尝试备用地址。
   /// 全部失败时抛出最后一个错误。
   Future<VideoPlayerController> _initVideoController(
-    PluginVideoSource source, {
-    bool allowBackgroundPlayback = true,
-  }) async {
+    PluginVideoSource source,
+  ) async {
     Object? lastVideoError;
     for (final url in <String>[source.url, ...source.backupUrls]) {
       VideoPlayerController? candidate;
@@ -1024,7 +1025,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
           videoPlayerOptions: VideoPlayerOptions(
             // video_player 默认会在锁屏/切后台时暂停自身；视频歌曲需要
             // 和普通歌曲一样保持后台播放。
-            allowBackgroundPlayback: allowBackgroundPlayback,
+            allowBackgroundPlayback: true,
             mixWithOthers: true,
           ),
         );
@@ -1916,6 +1917,15 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       coverUrl: '',
       rawData: raw,
     );
+    if (isBilibili) {
+      try {
+        // MusicFree bilibili 的视频搜索结果不一定带作者 UID，先通过原视频确认。
+        raw['mid'] = await runtime.resolveBilibiliArtistMid(catalog);
+      } catch (_) {
+        // 网络失败时仍可打开页面，详情页的各入口各自处理错误和重试。
+      }
+      if (!mounted) return;
+    }
     await Navigator.of(context).push<void>(
       XyAnimatedPageRoute(
         builder: (_) => OnlineCatalogDetailPage(
@@ -2408,82 +2418,25 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
 
   /// 播放/关闭 MV 或 Bilibili 视频：当前正在播放则关闭，否则按类型启动。
   Future<void> _toggleInlineBilibiliVideo(QueueItem item) async {
-    if (_inlineVideoPath == item.path) {
-      _stopInlineVideo();
-      return;
-    }
-    final raw = item.pluginData;
-    if (raw == null || raw.isEmpty) return;
-    final request = ++_inlineVideoRequest;
-    final runtime = ref.read(pluginRuntimeProvider);
-    setState(() => _inlineVideoPath = item.path);
-    VideoPlayerController? pending;
-    bool isCurrentRequest() =>
-        mounted &&
-        request == _inlineVideoRequest &&
-        ref.read(playerProvider).current?.path == item.path;
+    _showInlineVideoControls(hideAfterDelay: false);
     try {
-      final plugins = await ref.read(enabledMusicPluginsProvider.future);
-      if (!isCurrentRequest()) return;
-      final plugin = plugins.where((value) => value.id == item.pluginId).firstOrNull;
-      if (plugin == null) throw Exception('哔哩哔哩插件已停用或删除');
-      final source = await runtime.resolveVideoSource(
-        plugin, raw, path: item.path, videoQuality: '1080P',
-      ).timeout(const Duration(seconds: 25));
-      if (!isCurrentRequest()) return;
-      await WidgetsBinding.instance.endOfFrame;
-      if (!isCurrentRequest()) return;
-      final controller = await _initVideoController(
-        source,
-        allowBackgroundPlayback: false,
-      );
-      pending = controller;
-      if (!isCurrentRequest()) return;
-      await controller.setVolume(0);
-      if (!isCurrentRequest()) return;
-      final playback = ref.read(playerProvider);
-      await controller.setPlaybackSpeed(playback.playbackSpeed);
-      if (!isCurrentRequest()) return;
-      await controller.seekTo(_inlineVideoPosition(controller, ref.read(playerProvider).position));
-      if (!isCurrentRequest()) return;
-      setState(() => _inlineVideoController = controller);
-      pending = null;
-      _showInlineVideoControls();
-      _scheduleInlineVideoSync();
+      await _inlineVideoSession.toggle(item);
     } catch (error) {
-      if (!isCurrentRequest()) return;
-      _stopInlineVideo();
-      XyNotice.show(context, message: '视频加载失败：${_errorText(error)}', type: XyNoticeType.warning);
-    } finally {
-      await pending?.dispose();
+      if (!mounted) return;
+      XyNotice.show(
+        context,
+        message: '视频加载失败：${_errorText(error)}',
+        type: XyNoticeType.warning,
+      );
     }
   }
 
-  Duration _inlineVideoPosition(VideoPlayerController controller, double seconds) {
-    final end = math.max(0, controller.value.duration.inMilliseconds - 1);
-    final target = seconds.isFinite ? (seconds * 1000).round() : 0;
-    return Duration(milliseconds: target.clamp(0, end));
-  }
-
-  void _stopInlineVideo({bool rebuild = true}) {
-    _inlineVideoRequest++;
-    _inlineVideoControlsTimer?.cancel();
-    final controller = _inlineVideoController;
-    _inlineVideoController = null;
-    _inlineVideoPath = null;
-    _inlineVideoControlsVisible = false;
-    _inlineClockDirty = false;
-    _inlineForceSeek = false;
-    if (controller != null) unawaited(controller.dispose());
-    if (rebuild && mounted) setState(() {});
-  }
-
-  void _showInlineVideoControls() {
-    if (_inlineVideoController == null) return;
+  void _showInlineVideoControls({bool hideAfterDelay = true}) {
     _inlineVideoControlsTimer?.cancel();
     if (!_inlineVideoControlsVisible) {
       setState(() => _inlineVideoControlsVisible = true);
     }
+    if (!hideAfterDelay) return;
     _inlineVideoControlsTimer = Timer(const Duration(seconds: 5), () {
       if (mounted) setState(() => _inlineVideoControlsVisible = false);
     });
@@ -2496,54 +2449,6 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     }
     _inlineVideoControlsTimer?.cancel();
     setState(() => _inlineVideoControlsVisible = false);
-  }
-
-  void _scheduleInlineVideoSync({bool forceSeek = false}) {
-    if (_inlineVideoController == null) return;
-    _inlineClockDirty = true;
-    _inlineForceSeek = _inlineForceSeek || forceSeek;
-    if (!_inlineClockBusy) unawaited(_syncInlineVideoClock());
-  }
-
-  Future<void> _syncInlineVideoClock() async {
-    _inlineClockBusy = true;
-    try {
-      while (mounted && _inlineClockDirty) {
-        _inlineClockDirty = false;
-        final forceSeek = _inlineForceSeek;
-        _inlineForceSeek = false;
-        final controller = _inlineVideoController;
-        final playback = ref.read(playerProvider);
-        if (controller == null || _inlineVideoPath != playback.current?.path) break;
-        final target = _inlineVideoPosition(controller, playback.position);
-        final lifecycle = WidgetsBinding.instance.lifecycleState;
-        final visible = lifecycle == null ||
-            lifecycle == AppLifecycleState.resumed ||
-            lifecycle == AppLifecycleState.inactive;
-        final shouldPlay = visible && playback.isPlaying && !playback.isLoading &&
-            (playback.position * 1000) < controller.value.duration.inMilliseconds;
-        try {
-          if (!shouldPlay && controller.value.isPlaying) await controller.pause();
-          if (!identical(controller, _inlineVideoController)) continue;
-          if (forceSeek ||
-              (controller.value.position - target).inMilliseconds.abs() > 750) {
-            await controller.seekTo(target);
-          }
-          if (!identical(controller, _inlineVideoController)) continue;
-          if (controller.value.playbackSpeed != playback.playbackSpeed) {
-            await controller.setPlaybackSpeed(playback.playbackSpeed);
-          }
-          if (identical(controller, _inlineVideoController) &&
-              shouldPlay && !controller.value.isPlaying) {
-            await controller.play();
-          }
-        } catch (_) {
-          // 控制器可能刚被关闭；下一次音频状态更新会重新对齐。
-        }
-      }
-    } finally {
-      _inlineClockBusy = false;
-    }
   }
 
   Widget _collapsePlayerButton() => IconButton(
@@ -2559,17 +2464,22 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     },
   );
 
-  Widget _buildInlineVideoBackground(Widget controls) {
-    final controller = _inlineVideoController!;
+  Widget _buildInlineVideoBackground(Widget controls, QueueItem current) {
+    final controller = _inlineVideoSession.controller;
     final visible = _inlineVideoControlsVisible;
-    final size = controller.value.size;
+    final size = controller?.value.size;
     return XyVideoWallpaperSuspendScope(
       child: Scaffold(
         backgroundColor: Colors.black,
         body: Stack(
           fit: StackFit.expand,
           children: [
-            if (size.width > 0 && size.height > 0)
+            if (controller == null)
+              const Center(
+                child: CircularProgressIndicator(color: Colors.white),
+              ),
+            if (controller != null && size != null &&
+                size.width > 0 && size.height > 0)
               Center(
                 child: SizedBox.expand(
                   child: FittedBox(
@@ -2591,7 +2501,23 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
               Positioned(
                 top: 0,
                 left: 4,
-                child: SafeArea(child: _collapsePlayerButton()),
+                child: SafeArea(
+                  child: Row(
+                    children: [
+                      _collapsePlayerButton(),
+                      IconButton(
+                        tooltip: '更多',
+                        icon: const Icon(Icons.more_horiz_rounded, color: Colors.white),
+                        onPressed: () {
+                          _inlineVideoControlsTimer?.cancel();
+                          unawaited(_showMoreMenu(current).whenComplete(() {
+                            if (mounted) _showInlineVideoControls();
+                          }));
+                        },
+                      ),
+                    ],
+                  ),
+                ),
               ),
             Align(
               alignment: Alignment.bottomCenter,
@@ -3742,7 +3668,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
 
   @override
   void dispose() {
-    _stopInlineVideo(rebuild: false);
+    _inlineVideoControlsTimer?.cancel();
+    _inlineVideoSession.detach();
     onlineCoverRevision.removeListener(_onOnlineCoverChanged);
     // 视频控制器由会话对象持有，退出详情页只销毁页面 UI，不暂停或释放视频。
     // 这样从详情页返回后，视频仍可继续播放；重新进入详情页时会重新绑定。
@@ -3787,26 +3714,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     // 播放进度每 40–80ms 更新一次；这里只监听歌曲对象，避免进度变化导致
     // 全屏背景、封面和模糊层一起高频重建。
     final current = ref.watch(playerProvider.select((state) => state.current));
-    ref.listen(
-      playerProvider.select((state) => (
-        state.current?.path,
-        state.position,
-        state.isPlaying,
-        state.isLoading,
-        state.playbackSpeed,
-      )),
-      (previous, next) {
-        if (_inlineVideoPath == null) return;
-        if (_inlineVideoPath != next.$1) {
-          _stopInlineVideo();
-          return;
-        }
-        final jumped = previous != null && (next.$2 - previous.$2).abs() > .85;
-        _scheduleInlineVideoSync(forceSeek: jumped);
-      },
-    );
-    final inlineVideo = current != null &&
-        _inlineVideoPath == current.path && _inlineVideoController != null;
+    final video = ref.watch(bilibiliInlineVideoProvider);
+    final inlineVideo = current != null && video.path == current.path;
     // 播放页封面样式：经典方形 / 圆形旋转 / 沉浸式 / 黑胶唱片（外观设置）。
     final coverStyle =
         ref.watch(
@@ -4354,12 +4263,13 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
 
     // 竖屏沉浸式：封面页与歌词页都铺满内容区，播放栏隐藏，
     // 单击原播放栏位置弹出，5 秒无操作自动隐藏。
-    if (inlineVideo) return _buildInlineVideoBackground(detailControls);
+    if (inlineVideo && current != null) {
+      return _buildInlineVideoBackground(detailControls, current);
+    }
 
     final portraitImmersiveActive = portraitImmersive && current != null;
 
-    return XyVideoWallpaperSuspendScope(
-      active: _inlineVideoPath != null,
+    return PopScope(
       child: Scaffold(
         // 页面主体由 [PlayerDetailBackground] 铺满，这里的兜底色只在背景
         // 层尚未就绪的那几帧可见。详情页在所有主题下都是「封面模糊 +
@@ -11662,7 +11572,7 @@ class _TitleRow extends ConsumerWidget {
               context,
               icon: Icons.ondemand_video_outlined,
               tooltip: inlineVideo ? '切回音频' : '播放视频',
-              size: 18,
+              color: inlineVideo ? Colors.lightBlueAccent : Colors.white70,
               onPressed: onPlayMv,
             )
           else

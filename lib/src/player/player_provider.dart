@@ -784,6 +784,8 @@ class _MediaSessionBridge extends audio_service.CompositeAudioHandler {
   final BehaviorSubject<audio_service.MediaItem?> _currentMediaItem =
       BehaviorSubject<audio_service.MediaItem?>.seeded(null);
 
+  int _mediaItemSyncRequest = 0;
+
   /// 单曲增量同步：把当前曲目推给媒体会话（标题/艺术家/封面/时长），
   /// 供通知栏与锁屏即时刷新；不触发整表队列重建。
   ///
@@ -796,6 +798,7 @@ class _MediaSessionBridge extends audio_service.CompositeAudioHandler {
   /// 即时上屏。
   Future<void> syncMediaItem(QueueItem item) async {
     if (_currentMediaItem.isClosed) return;
+    final request = ++_mediaItemSyncRequest;
     audio_service.MediaItem mediaItem;
     try {
       mediaItem = await (mediaItemResolver?.call(item) ??
@@ -804,7 +807,7 @@ class _MediaSessionBridge extends audio_service.CompositeAudioHandler {
       if (_currentMediaItem.isClosed) return;
       mediaItem = _toMediaItem(item);
     }
-    if (_currentMediaItem.isClosed) return;
+    if (_currentMediaItem.isClosed || request != _mediaItemSyncRequest) return;
     _currentMediaItem.add(mediaItem);
   }
 
@@ -7242,13 +7245,20 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
         _resetTransitionGain('续播定位', applyVolume: false);
       }
       await _writeClockVolume();
-      // 换源后重放合成速度/变调（ExoPlayer 重建 PlaybackParameters 会
-      // 复位为 1.0）与均衡器（fork 门面在 load 后自行重放）。
-      await _player.setSpeed(_combinedEffectsSpeed());
-      try {
-        await _player.setPitch(_combinedEffectsPitch());
-      } catch (_) {
-        // 平台不支持变调：忽略，速度仍生效。
+      // 新音源的原生参数默认为 1，有变速或变调时才需要重放。
+      final speed = _combinedEffectsSpeed();
+      if (speed != 1.0 || _player.speed != 1.0) {
+        await _player.setSpeed(speed);
+        if (requestId != _playRequestId) return;
+      }
+      final pitch = _combinedEffectsPitch();
+      if (pitch != 1.0 || _player.pitch != 1.0) {
+        try {
+          await _player.setPitch(pitch);
+        } catch (_) {
+          // 平台不支持变调：忽略，速度仍生效。
+        }
+        if (requestId != _playRequestId) return;
       }
       // 恢复会话后重试起播：先把播放器定位到记录的进度再起播，否则会从
       // 0 开始，用户感受为“记不住上次播放位置”。普通切歌 resumeSecs 为 0，
@@ -7359,7 +7369,8 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     String? preferredQualityOverride,
     int? requestId,
   }) async {
-    final mediaItem = await _systemMediaItem(item);
+    // 系统媒体会话会独立补齐封面，音频引擎的标签不用等待缩略图生成。
+    final mediaItem = _mediaItemForPlayback(item);
     final preferredQuality = preferredQualityOverride?.trim().isNotEmpty == true
         ? preferredQualityOverride!.trim()
         : (_ref.read(settingsProvider).valueOrNull?.onlineDefaultQuality ??
@@ -7668,16 +7679,17 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
           playbackChainLog(
             '[播放链路] ${item.path} setUrl ${setUrlStopwatch.elapsedMilliseconds}ms',
           );
-          if (!(state.current?.lyricsAttempted ?? false) ||
-              await _shouldRefreshStaleLyrics(queueIndex)) {
-            unawaited(
-              _loadLxLyrics(
+          unawaited(() async {
+            if (!(state.current?.lyricsAttempted ?? false) ||
+                await _shouldRefreshStaleLyrics(queueIndex)) {
+              if (requestId != null && requestId != _playRequestId) return;
+              await _loadLxLyrics(
                 queueIndex,
                 item.path,
                 Map<String, dynamic>.from(rawLx),
-              ),
-            );
-          }
+              );
+            }
+          }());
           if (owned.lyrics.trim().isNotEmpty &&
               state.queue[queueIndex].lyricsRaw?.trim().isEmpty != false) {
             _updateQueueLyrics(queueIndex, owned.lyrics);
@@ -9690,21 +9702,31 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
 
   Future<MediaItem> _systemMediaItem(QueueItem item) async {
     final artwork = await _systemArtwork(item);
-    return MediaItem(
-      id: item.path,
-      title: item.title.trim().isEmpty ? _titleFromPath(item.path) : item.title,
-      artist: item.artist.trim().isEmpty ? '未知歌手' : item.artist,
-      album: item.album.trim().isEmpty ? null : item.album,
-      duration: item.durationMs > 0
-          ? Duration(milliseconds: item.durationMs)
-          : null,
-      artUri: artwork.uri,
-      artHeaders: artwork.headers,
-      displayTitle: item.title,
-      displaySubtitle: item.artist,
-      playable: true,
+    return _mediaItemForPlayback(
+      item,
+      artworkUri: artwork.uri,
+      artworkHeaders: artwork.headers,
     );
   }
+
+  MediaItem _mediaItemForPlayback(
+    QueueItem item, {
+    Uri? artworkUri,
+    Map<String, String>? artworkHeaders,
+  }) => MediaItem(
+    id: item.path,
+    title: item.title.trim().isEmpty ? _titleFromPath(item.path) : item.title,
+    artist: item.artist.trim().isEmpty ? '未知歌手' : item.artist,
+    album: item.album.trim().isEmpty ? null : item.album,
+    duration: item.durationMs > 0
+        ? Duration(milliseconds: item.durationMs)
+        : null,
+    artUri: artworkUri,
+    artHeaders: artworkHeaders,
+    displayTitle: item.title,
+    displaySubtitle: item.artist,
+    playable: true,
+  );
 
   Future<({Uri? uri, Map<String, String>? headers})> _systemArtwork(
     QueueItem item,

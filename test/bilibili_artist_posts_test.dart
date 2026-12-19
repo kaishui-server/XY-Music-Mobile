@@ -36,6 +36,79 @@ Map<String, dynamic> row(int id) => {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   final sources = {plugin.id: File('bilibili-pro-1.0.9.js').readAsStringSync()};
+  test('MusicFree bilibili 使用搜索资料和真实 UID 加载投稿', () async {
+    final service = PluginRuntimeService(
+      pluginSources: {
+        plugin.id: r'''
+          module.exports = {
+            async search(keyword, page, type) {
+              if (type !== 'artist') return;
+              return {data: [{
+                name: '测试作者', id: 123, worksNum: 2, description: '作者简介',
+                avatar: 'https:////i0.hdslb.com/bfs/face/avatar.jpg',
+              }]};
+            },
+            async getArtistWorks(artist) {
+              if (String(artist.id) !== '123') throw Error('需要 B 站真实 UID');
+              return {isEnd: true, data: [{id: 1, title: '一条投稿'}]};
+            },
+          };
+        ''',
+      },
+      httpClient: MockClient((request) async {
+        fail('插件已有作者资料与投稿，不需要额外请求：${request.url}');
+      }),
+    );
+    addTearDown(service.dispose);
+
+    final match = (await service.searchArtists(plugin, '测试作者')).single;
+    expect(match.coverUrl, 'https://i0.hdslb.com/bfs/face/avatar.jpg');
+    expect(
+      await service.getBilibiliArtistProfile(plugin, match),
+      (name: '测试作者', posts: 2, bio: '作者简介'),
+    );
+    final songs = await service.getArtistSongs(
+      plugin,
+      artist({'id': '测试作者', 'mid': 123}),
+    );
+    expect(songs.single.title, '一条投稿');
+  });
+
+  test('MusicFree bilibili 的分 P 列表只请求一次', () async {
+    var requests = 0;
+    final service = PluginRuntimeService(
+      pluginSources: {
+        plugin.id: r'''
+          const axios = require('axios');
+          module.exports = {
+            async search() { return []; },
+            async getAlbumInfo() {
+              return (await axios.get('https://example.org/parts')).data;
+            },
+          };
+        ''',
+      },
+      httpClient: MockClient((_) async {
+        requests++;
+        return http.Response(
+          jsonEncode({
+            'musicList': [
+              {'id': 101, 'cid': 101, 'title': '上集'},
+              {'id': 102, 'cid': 102, 'title': '下集'},
+            ],
+          }),
+          200,
+          headers: {'content-type': 'application/json'},
+        );
+      }),
+    );
+    addTearDown(service.dispose);
+
+    final parts = await service.getAlbumSongs(plugin, artist({'id': 'BV1'}));
+    expect(parts.map((part) => part.rawData['cid']), [101, 102]);
+    expect(requests, 1);
+  });
+
   test('旧版 B 站歌曲忽略全局下载档位，只显示视频原声', () async {
     final service = PluginRuntimeService(
       pluginSources: sources,

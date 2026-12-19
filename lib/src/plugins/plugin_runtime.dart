@@ -3192,6 +3192,11 @@ class PluginRuntimeService {
         }
         if (collected.length == before) break;
         if (response is Map && response['isEnd'] == true) break;
+        // B 站 MusicFree 的 getAlbumInfo 一次返回全部分 P，未声明分页。
+        if (_isBilibiliPlugin(plugin) &&
+            (response is! Map || response['isEnd'] != false)) {
+          break;
+        }
       }
       if (collected.isNotEmpty) {
         // 部分接口（如网易 weapi/v1/album）对 OST 专辑不返回 al.picUrl，
@@ -6729,20 +6734,22 @@ class PluginRuntimeService {
   }) async {
     if (plugin.isLx) throw Exception('LX 插件不支持视频播放');
     Object? pluginError;
-    try {
-      final response = _runsPluginsInBackground
-          ? await _runPluginOperation(plugin, 'resolveVideoSource', {
-              'rawData': rawData,
-              'videoQuality': videoQuality ?? '720P',
-            })
-          : await _callOnCurrentIsolate(plugin, 'getMvSource', [
-              _videoPluginItem(plugin, rawData),
-              videoQuality ?? '720P',
-            ]);
-      final source = _toVideoSource(response);
-      if (source != null) return source;
-    } catch (error) {
-      pluginError = error;
+    if (plugin.mayHaveMethod('getMvSource')) {
+      try {
+        final response = _runsPluginsInBackground
+            ? await _runPluginOperation(plugin, 'resolveVideoSource', {
+                'rawData': rawData,
+                'videoQuality': videoQuality ?? '720P',
+              })
+            : await _callOnCurrentIsolate(plugin, 'getMvSource', [
+                _videoPluginItem(plugin, rawData),
+                videoQuality ?? '720P',
+              ]);
+        final source = _toVideoSource(response);
+        if (source != null) return source;
+      } catch (error) {
+        pluginError = error;
+      }
     }
 
     final fallback = await _resolveBilibiliVideoSource(
@@ -9104,11 +9111,18 @@ class PluginRuntimeService {
         : _callOnCurrentIsolate(plugin, method, args, timeout: const Duration(seconds: 100));
   }
 
-  static Map<String, dynamic> _bilibiliPluginArtistItem(PluginCatalogResult artist) => {
-    'id': artist.id,
-    'name': artist.title,
-    ...artist.rawData,
-  };
+  static Map<String, dynamic> _bilibiliPluginArtistItem(
+    PluginCatalogResult artist,
+  ) {
+    final mid = _extractBilibiliMid(artist.rawData);
+    return {
+      'id': artist.id,
+      'name': artist.title,
+      ...artist.rawData,
+      // MusicFree bilibili 读取 id，其他 B 站插件可能读取 mid。
+      if (mid.isNotEmpty) 'id': mid,
+    };
+  }
 
   // ── MusicFree bilibili 插件（maotoumao v0.1）宿主兜底 ──────────────
   // 该插件只导出 search/getMediaSource/getAlbumInfo/getArtistWorks/
@@ -9470,9 +9484,14 @@ class PluginRuntimeService {
       if (profile.name.trim().isNotEmpty) return profile;
       throw Exception('插件返回的 UP 主资料缺少昵称');
     } catch (error) {
-      // 精简版插件（只声明 getArtistWorks）没有 getArtistInfo，主页资料改由
-      // 宿主的 card 接口直连，避免整页报「请使用新版哔哩哔哩Pro」。
       if (!_isBilibiliPlugin(plugin) || mid.isEmpty) rethrow;
+      // MusicFree bilibili 在用户搜索中返回简介和投稿数，没有单独的资料接口。
+      final raw = artist.rawData;
+      final posts = int.tryParse('${raw['worksNum'] ?? raw['videos']}');
+      final bio = raw['description'] ?? raw['sign'] ?? raw['usign'];
+      if (posts != null || bio != null) {
+        return (name: artist.title, posts: posts, bio: bio?.toString() ?? '');
+      }
       return await _bilibiliHostProfile(artist, mid);
     }
   }
@@ -10144,7 +10163,11 @@ class PluginRuntimeService {
   /// 支持 HTTPS），统一升级到 HTTPS；本机地址保留原协议。写入 rawData
   /// 的同时也会随收藏/歌单持久化，避免旧数据反复出现失效的明文地址。
   static String _normalizeImageUrl(String value) {
-    var normalized = value.trim();
+    // MusicFree bilibili 给协议相对的 UP 主头像又拼接了 https://。
+    var normalized = value.trim().replaceFirst(
+      RegExp(r'^https:/{3,}'),
+      'https://',
+    );
     if (normalized.startsWith('//')) normalized = 'https:$normalized';
     final uri = Uri.tryParse(normalized);
     final host = uri?.host.toLowerCase() ?? '';
