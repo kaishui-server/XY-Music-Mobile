@@ -2254,6 +2254,11 @@ class PluginRuntimeService {
   bool get _runsPluginsInBackground =>
       httpClient == null && runtimeBootstrap == null;
 
+  /// 常驻 worker 的「预热」伪操作名：worker 收到后只初始化自己的
+  /// QuickJS 运行时，不加载插件、不发网络请求。真实插件操作名都由
+  /// 具体插件方法名给出（search / getMusicUrl …），不会与它撞名。
+  static const String _warmupWorkerOperation = '__warmup_runtime';
+
   Future<void> _ensureRuntime() => _initializing ??= _initializeRuntime();
 
   Future<void> _initializeRuntime() async {
@@ -8843,6 +8848,35 @@ class PluginRuntimeService {
   /// 实测同曲同档返回明文 mp3（128k/320k）与明文 flac（flac），可正常播放。
   static const List<String> _cipherOnlyEndpointBlockList = ['qmc.php'];
 
+  /// 插件回传的请求头里混着传输层头（B 站插件就带 host/accept-encoding）：
+  /// host 会和播放器按 URL 生成的 Host 打架、accept-encoding 会让 ExoPlayer
+  /// 拿到没解压的 gzip 流，一律丢弃，只留鉴权/referer 这类真正需要的头。
+  static const Set<String> _droppedMediaHeaderNames = {
+    'host',
+    'connection',
+    'content-length',
+    'accept-encoding',
+    'transfer-encoding',
+    'upgrade',
+    'keep-alive',
+    'te',
+    'trailer',
+  };
+
+  static Map<String, String> _sanitizeMediaHeaders(dynamic rawHeaders) {
+    final headers = <String, String>{};
+    if (rawHeaders is! Map) return headers;
+    for (final entry in rawHeaders.entries) {
+      final name = entry.key.toString().trim();
+      if (name.isEmpty) continue;
+      if (_droppedMediaHeaderNames.contains(name.toLowerCase())) continue;
+      final value = entry.value?.toString() ?? '';
+      if (value.trim().isEmpty) continue;
+      headers[name] = value;
+    }
+    return headers;
+  }
+
   static PluginMediaSource? _toMediaSource(dynamic value) {
     if (value is String && _isHttpUrl(value)) {
       return PluginMediaSource(url: _normalizeMediaUrl(value));
@@ -8850,13 +8884,7 @@ class PluginRuntimeService {
     if (value is! Map) return null;
     final url = value['url']?.toString().trim() ?? '';
     if (!_isHttpUrl(url)) return null;
-    final headers = <String, String>{};
-    final rawHeaders = value['headers'];
-    if (rawHeaders is Map) {
-      for (final entry in rawHeaders.entries) {
-        headers[entry.key.toString()] = entry.value.toString();
-      }
-    }
+    final headers = _sanitizeMediaHeaders(value['headers']);
     final ekey = value['ekey']?.toString().trim() ?? '';
     // v2 契约的 cek 是 32 位 hex 内容密钥（可能带 0x 前缀）。格式不符说明
     // 上游给的不是有效密钥，按无 cek 处理，不把非法值透传到播放层。
@@ -8889,13 +8917,7 @@ class PluginRuntimeService {
             .trim() ??
         '';
     if (!_isHttpUrl(url)) return null;
-    final headers = <String, String>{};
-    final rawHeaders = value['headers'];
-    if (rawHeaders is Map) {
-      for (final entry in rawHeaders.entries) {
-        headers[entry.key.toString()] = entry.value.toString();
-      }
-    }
+    final headers = _sanitizeMediaHeaders(value['headers']);
     headers.putIfAbsent('Referer', () => 'https://www.bilibili.com/');
     headers.putIfAbsent('Origin', () => 'https://www.bilibili.com');
     final backups = <String>[];
@@ -8943,13 +8965,7 @@ class PluginRuntimeService {
             .trim() ??
         '';
     if (!_isHttpUrl(url)) return null;
-    final headers = <String, String>{};
-    final rawHeaders = value['headers'];
-    if (rawHeaders is Map) {
-      for (final entry in rawHeaders.entries) {
-        headers[entry.key.toString()] = entry.value.toString();
-      }
-    }
+    final headers = _sanitizeMediaHeaders(value['headers']);
     final userAgent = value['userAgent']?.toString().trim() ?? '';
     if (userAgent.isNotEmpty) {
       headers.putIfAbsent('User-Agent', () => userAgent);
@@ -9094,46 +9110,421 @@ class PluginRuntimeService {
     ...artist.rawData,
   };
 
+  // ── MusicFree bilibili 插件（maotoumao v0.1）宿主兜底 ──────────────
+  // 该插件只导出 search/getMediaSource/getAlbumInfo/getArtistWorks/
+  // getTopLists/getTopListDetail/importMusicSheet/getMusicComments：没有
+  // getArtistInfo/getArtistCollections/getCollectionWorks，且 getArtistWorks
+  // 打的 /x/space/wbi/arc/search 是强风控接口——只有 buvid3/buvid4 而缺
+  // b_nut 时实测稳定返回 -412 request was banned（补 b_nut 后同参数 200）。
+  // 因此 UP 主详情、合集、投稿这三项由宿主直连 B 站接口补齐。
+
+  static const String _bilibiliSpaceUa =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+      '(KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36';
+
+  /// WBI 签名混淆表的官方前 32 位。与 plugin_comments.dart 里的评论签名
+  /// 同源，空间接口独立缓存，避免评论/主页互相顶掉有效期。
+  static const List<int> _bilibiliWbiOrder = [
+    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+    27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
+  ];
+
+  /// 空间接口要求的浏览器指纹参数（缺任一项有概率被判无头环境）。
+  static const Map<String, String> _bilibiliDmParams = {
+    'dm_img_list': '[]',
+    'dm_img_str': 'V2ViR0wgMS4wIChPcGVuR0wgRVMgMi4wIENocm9taXVtKQ',
+    'dm_cover_img_str':
+        'QU5HTEUgKE5WSURJQSwgTlZJRElBIEdlRm9yY2UgR1RYIDE2NTAgKDB4MDAwMDFGOTEp'
+        'IERpcmVjdDNEMTEgdnNfNV8wIHBzXzVfMCwgRDNEMTEpR29vZ2xlIEluYy4gKE5WSURJQS',
+    'dm_img_inter': '{"ds":[],"wh":[0,0,0],"of":[0,0,0]}',
+  };
+
+  static String _bilibiliFingerCookie = '';
+  static DateTime _bilibiliFingerExpires =
+      DateTime.fromMillisecondsSinceEpoch(0);
+  static String _bilibiliWbiMixin = '';
+  static DateTime _bilibiliWbiExpires = DateTime.fromMillisecondsSinceEpoch(0);
+
+  /// 空间接口所需的指纹 cookie。buvid3/buvid4 来自前端指纹接口，b_nut 必须
+  /// 一并带上：实测只给 buvid 时 arc/search 直接 -412，加 b_nut 后 200。
+  Future<String> _bilibiliSpaceCookie() async {
+    final now = DateTime.now();
+    if (now.isBefore(_bilibiliFingerExpires) &&
+        _bilibiliFingerCookie.isNotEmpty) {
+      return _bilibiliFingerCookie;
+    }
+    final response = await _rawGet(
+      Uri.https('api.bilibili.com', '/x/frontend/finger/spi'),
+      headers: {'User-Agent': _bilibiliSpaceUa},
+    );
+    final data = _parseBilibiliResponse(response, 'B 站指纹信息获取');
+    final buvid3 = data['b_3']?.toString().trim() ?? '';
+    final buvid4 = data['b_4']?.toString().trim() ?? '';
+    if (buvid3.isEmpty) throw Exception('B 站指纹信息获取失败，请稍后重试');
+    final buffer = StringBuffer('buvid3=$buvid3;');
+    if (buvid4.isNotEmpty) buffer.write(' buvid4=$buvid4;');
+    buffer.write(' b_nut=${now.millisecondsSinceEpoch ~/ 1000}');
+    _bilibiliFingerCookie = buffer.toString();
+    _bilibiliFingerExpires = now.add(const Duration(hours: 6));
+    return _bilibiliFingerCookie;
+  }
+
+  void _bilibiliResetFingerCookie() {
+    _bilibiliFingerCookie = '';
+    _bilibiliFingerExpires = DateTime.fromMillisecondsSinceEpoch(0);
+  }
+
+  /// WBI mixinKey：nav 未登录时返回 -101，但 wbi_img 仍然可用，所以这里
+  /// 不走 _parseBilibiliResponse（它对非 0 code 一律抛错）。
+  Future<String> _bilibiliWbiKey() async {
+    final now = DateTime.now();
+    if (now.isBefore(_bilibiliWbiExpires) && _bilibiliWbiMixin.isNotEmpty) {
+      return _bilibiliWbiMixin;
+    }
+    final response = await _rawGet(
+      Uri.https('api.bilibili.com', '/x/web-interface/nav'),
+      headers: {'User-Agent': _bilibiliSpaceUa},
+    );
+    String keyPart(Object? url) {
+      final segments = Uri.tryParse(url?.toString() ?? '')?.pathSegments;
+      return segments == null || segments.isEmpty
+          ? ''
+          : segments.last.split('.').first;
+    }
+
+    var source = '';
+    try {
+      final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+      final data = decoded is Map ? decoded['data'] : null;
+      final images = data is Map ? data['wbi_img'] : null;
+      if (images is Map) {
+        source = '${keyPart(images['img_url'])}${keyPart(images['sub_url'])}';
+      }
+    } catch (_) {
+      source = '';
+    }
+    if (source.length < 64) throw Exception('B 站签名信息缺失，请稍后重试');
+    _bilibiliWbiMixin = _bilibiliWbiOrder.map((i) => source[i]).join();
+    _bilibiliWbiExpires = now.add(const Duration(hours: 1));
+    return _bilibiliWbiMixin;
+  }
+
+  Future<Map<String, String>> _bilibiliSign(
+    Map<String, String> params,
+  ) async {
+    final mixin = await _bilibiliWbiKey();
+    final filter = RegExp(r"[!'()*]");
+    final signed = <String, String>{
+      for (final entry in params.entries)
+        entry.key: entry.value.replaceAll(filter, ''),
+      'wts': '${DateTime.now().millisecondsSinceEpoch ~/ 1000}',
+    };
+    final keys = signed.keys.toList()..sort();
+    final query = keys.map((k) => '$k=${Uri.encodeComponent(signed[k]!)}').join('&');
+    signed['w_rid'] = md5.convert(utf8.encode('$query$mixin')).toString();
+    return signed;
+  }
+
+  /// 带 WBI 签名 + 指纹 cookie 的空间接口请求。命中风控时换一份指纹
+  /// cookie 重试一次（原地重试同一个 buvid 必然继续 -412）。
+  Future<Map<String, dynamic>> _bilibiliSpaceSigned(
+    String mid,
+    String path,
+    Map<String, String> params,
+    String label,
+  ) async {
+    Object? lastError;
+    for (var attempt = 0; attempt < 2; attempt++) {
+      if (attempt > 0) _bilibiliResetFingerCookie();
+      final query = await _bilibiliSign(params);
+      final response = await _rawGet(
+        Uri.https('api.bilibili.com', path, query),
+        headers: {
+          'User-Agent': _bilibiliSpaceUa,
+          'Referer': 'https://space.bilibili.com/$mid/video',
+          'Origin': 'https://space.bilibili.com',
+          'Accept': 'application/json, text/plain, */*',
+          'Cookie': await _bilibiliSpaceCookie(),
+        },
+      );
+      final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+      if (decoded is Map) {
+        final code = int.tryParse('${decoded['code']}') ?? -1;
+        if (code == 0) {
+          final data = decoded['data'];
+          return data is Map
+              ? Map<String, dynamic>.from(data)
+              : <String, dynamic>{};
+        }
+        lastError = decoded['message'] ?? '错误码 $code';
+      } else {
+        lastError = '响应格式异常';
+      }
+    }
+    throw Exception('$label失败：$lastError');
+  }
+
+  /// 把空间投稿条目整理成与插件 formatMedia 相同的字段（duration 用秒，
+  /// 由 _toSearchSong 的 _parseDuration 统一换算毫秒）。
+  static Map<String, dynamic> _bilibiliSpaceRow(
+    Map<String, dynamic> raw, {
+    required String mid,
+    required String author,
+  }) {
+    final bvid = raw['bvid']?.toString().trim() ?? '';
+    final aid = raw['aid']?.toString().trim() ?? '';
+    final fallbackAlbum = bvid.isNotEmpty ? bvid : aid;
+    return {
+      'id': bvid.isNotEmpty ? bvid : aid,
+      'aid': aid,
+      'bvid': bvid,
+      'mid': mid,
+      'artist': author,
+      'title': raw['title']?.toString().trim() ?? '',
+      'album': fallbackAlbum,
+      'artwork': _normalizeImageUrl(raw['pic']?.toString().trim() ?? ''),
+      'duration': int.tryParse('${raw['duration']}') ?? 0,
+    };
+  }
+
+  Future<List<Map<String, dynamic>>> _bilibiliHostPosts(
+    String mid,
+    String author,
+  ) async {
+    final rows = <Map<String, dynamic>>[];
+    final seen = <String>{};
+    for (var page = 1; page <= 20; page++) {
+      final data = await _bilibiliSpaceSigned(
+        mid,
+        '/x/space/wbi/arc/search',
+        {
+          'mid': mid,
+          'ps': '30',
+          'pn': '$page',
+          'tid': '0',
+          'keyword': '',
+          'order': 'pubdate',
+          'platform': 'web',
+          'web_location': '1550101',
+          'order_avoided': 'true',
+          ..._bilibiliDmParams,
+        },
+        'B 站 UP 主投稿加载',
+      );
+      final list = data['list'];
+      final vlist = list is Map ? list['vlist'] : null;
+      if (vlist is! List || vlist.isEmpty) break;
+      var added = 0;
+      for (final item in vlist.whereType<Map>()) {
+        final row = _bilibiliSpaceRow(
+          Map<String, dynamic>.from(item),
+          mid: mid,
+          author: author,
+        );
+        final id = '${row['id']}';
+        if (id.isNotEmpty && seen.add(id)) {
+          rows.add(row);
+          added++;
+        }
+      }
+      final pageInfo = data['page'];
+      final pageCount = int.tryParse(
+            '${pageInfo is Map ? pageInfo['count'] : ''}',
+          ) ??
+          0;
+      if (added == 0 || (pageCount > 0 && page >= pageCount)) break;
+    }
+    if (rows.isEmpty) throw Exception('该 UP 主没有可播放的投稿');
+    return rows;
+  }
+
+  Future<BilibiliArtistProfile> _bilibiliHostProfile(
+    PluginCatalogResult artist,
+    String mid,
+  ) async {
+    final data = await _getBilibiliSpaceData(
+      mid,
+      '/x/web-interface/card',
+      {'mid': mid},
+      'B 站 UP 主资料加载',
+    );
+    final card = data['card'];
+    final name = card is Map ? (card['name']?.toString().trim() ?? '') : '';
+    final posts = int.tryParse('${data['archive_count']}') ??
+        int.tryParse('${artist.rawData['worksNum']}');
+    return (
+      name: name.isEmpty ? artist.title : name,
+      posts: posts,
+      bio: card is Map ? (card['sign']?.toString().trim() ?? '') : '',
+    );
+  }
+
+  /// UP 主的合集（season_id）与系列（series_id）。插件没有这层能力，
+  /// 直连 polymer 的 seasons_series_list（实测免签名可用）。
+  Future<List<BilibiliCollection>> _bilibiliHostCollections(
+    String mid,
+  ) async {
+    final data = await _getBilibiliSpaceData(
+      mid,
+      '/x/polymer/web-space/seasons_series_list',
+      {'mid': mid, 'page_num': '1', 'page_size': '20'},
+      'B 站 UP 主合集加载',
+    );
+    final lists = data['items_lists'];
+    if (lists is! Map) return const [];
+    final result = <BilibiliCollection>[];
+    void collect(Object? source, {required bool isSeries}) {
+      if (source is! List) return;
+      for (final entry in source.whereType<Map>()) {
+        final meta = entry['meta'];
+        if (meta is! Map) continue;
+        final id = isSeries ? meta['series_id'] : meta['season_id'];
+        final idText = id?.toString().trim() ?? '';
+        if (idText.isEmpty) continue;
+        result.add((
+          id: idText,
+          isSeries: isSeries,
+          title: meta['title']?.toString() ?? '',
+          cover: _normalizeImageUrl(meta['cover']?.toString() ?? ''),
+          description: meta['description']?.toString() ?? '',
+          count: int.tryParse('${meta['total']}'),
+        ));
+      }
+    }
+
+    collect(lists['seasons_list'], isSeries: false);
+    collect(lists['series_list'], isSeries: true);
+    return result;
+  }
+
+  Future<List<PluginSearchSong>> _bilibiliHostCollectionSongs(
+    EnabledMusicPlugin plugin,
+    PluginCatalogResult artist,
+    BilibiliCollection collection,
+    String mid,
+  ) async {
+    final author = artist.title;
+    final rows = <Map<String, dynamic>>[];
+    final seen = <String>{};
+    for (var page = 1; page <= 10; page++) {
+      final data = await _getBilibiliSpaceData(
+        mid,
+        collection.isSeries
+            ? '/x/series/archives'
+            : '/x/polymer/web-space/seasons_archives_list',
+        collection.isSeries
+            ? {
+                'mid': mid,
+                'series_id': collection.id,
+                'only_normal': 'true',
+                'sort': 'desc',
+                'pn': '$page',
+                'ps': '30',
+              }
+            : {
+                'mid': mid,
+                'season_id': collection.id,
+                'sort_reverse': 'false',
+                'page_num': '$page',
+                'page_size': '30',
+              },
+        'B 站合集内容加载',
+      );
+      final archives = data['archives'];
+      if (archives is! List || archives.isEmpty) break;
+      var added = 0;
+      for (final item in archives.whereType<Map>()) {
+        final row = _bilibiliSpaceRow(
+          Map<String, dynamic>.from(item),
+          mid: mid,
+          author: author,
+        );
+        final id = '${row['id']}';
+        if (id.isNotEmpty && seen.add(id)) {
+          rows.add(row);
+          added++;
+        }
+      }
+      if (added == 0 || archives.length < 30) break;
+    }
+    if (rows.isEmpty) return const [];
+    return rows
+        .map((raw) => _toSearchSong(plugin.id, _resetMediaItem(plugin, {...raw})))
+        .toList();
+  }
+
   Future<BilibiliArtistProfile> getBilibiliArtistProfile(
     EnabledMusicPlugin plugin, PluginCatalogResult artist,
   ) async {
-    final data = await _callBilibiliArtistPlugin(plugin, 'getArtistInfo', [_bilibiliPluginArtistItem(artist)]);
-    if (data is! Map) throw Exception('插件返回的 UP 主资料格式无效');
-    return (
-      name: (data['name'] ?? data['title'] ?? '').toString(),
-      posts: int.tryParse('${data['worksNum']}'),
-      bio: (data['description'] ?? data['sign'] ?? '').toString(),
-    );
+    final mid = _extractBilibiliMid(artist.rawData);
+    try {
+      final data = await _callBilibiliArtistPlugin(
+        plugin, 'getArtistInfo', [_bilibiliPluginArtistItem(artist)],
+      );
+      if (data is! Map) throw Exception('插件返回的 UP 主资料格式无效');
+      final profile = (
+        name: (data['name'] ?? data['title'] ?? '').toString(),
+        posts: int.tryParse('${data['worksNum']}'),
+        bio: (data['description'] ?? data['sign'] ?? '').toString(),
+      );
+      if (profile.name.trim().isNotEmpty) return profile;
+      throw Exception('插件返回的 UP 主资料缺少昵称');
+    } catch (error) {
+      // 精简版插件（只声明 getArtistWorks）没有 getArtistInfo，主页资料改由
+      // 宿主的 card 接口直连，避免整页报「请使用新版哔哩哔哩Pro」。
+      if (!_isBilibiliPlugin(plugin) || mid.isEmpty) rethrow;
+      return await _bilibiliHostProfile(artist, mid);
+    }
   }
 
   Future<List<BilibiliCollection>> getBilibiliArtistCollections(
     EnabledMusicPlugin plugin, PluginCatalogResult artist,
   ) async {
-    final data = await _callBilibiliArtistPlugin(plugin, 'getArtistCollections', [_bilibiliPluginArtistItem(artist)]);
-    return [
-      for (final row in _extractResultList(data))
-        if (row['id']?.toString().isNotEmpty == true)
-          (
-            id: row['id'].toString(),
-            isSeries: row['isSeries'] == true,
-            title: row['title']?.toString() ?? '',
-            cover: _normalizeImageUrl(row['artwork']?.toString() ?? ''),
-            description: row['description']?.toString() ?? '',
-            count: int.tryParse('${row['count']}'),
-          ),
-    ];
+    final mid = _extractBilibiliMid(artist.rawData);
+    try {
+      final data = await _callBilibiliArtistPlugin(
+        plugin, 'getArtistCollections', [_bilibiliPluginArtistItem(artist)],
+      );
+      final collections = <BilibiliCollection>[
+        for (final row in _extractResultList(data))
+          if (row['id']?.toString().isNotEmpty == true)
+            (
+              id: row['id'].toString(),
+              isSeries: row['isSeries'] == true,
+              title: row['title']?.toString() ?? '',
+              cover: _normalizeImageUrl(row['artwork']?.toString() ?? ''),
+              description: row['description']?.toString() ?? '',
+              count: int.tryParse('${row['count']}'),
+            ),
+      ];
+      if (collections.isNotEmpty) return collections;
+      if (!_isBilibiliPlugin(plugin) || mid.isEmpty) return collections;
+      return await _bilibiliHostCollections(mid);
+    } catch (error) {
+      if (!_isBilibiliPlugin(plugin) || mid.isEmpty) rethrow;
+      return await _bilibiliHostCollections(mid);
+    }
   }
 
   Future<List<PluginSearchSong>> getBilibiliCollectionSongs(
     EnabledMusicPlugin plugin, PluginCatalogResult artist, BilibiliCollection collection,
   ) async {
-    final data = await _callBilibiliArtistPlugin(plugin, 'getCollectionWorks', [
-      _bilibiliPluginArtistItem(artist),
-      {'id': collection.id, 'isSeries': collection.isSeries, 'title': collection.title},
-    ]);
-    return _extractResultList(data)
-        .map((row) => _toSearchSong(plugin.id, _resetMediaItem(plugin, row)))
-        .toList();
+    final mid = _extractBilibiliMid(artist.rawData);
+    try {
+      final data = await _callBilibiliArtistPlugin(plugin, 'getCollectionWorks', [
+        _bilibiliPluginArtistItem(artist),
+        {'id': collection.id, 'isSeries': collection.isSeries, 'title': collection.title},
+      ]);
+      final songs = _extractResultList(data)
+          .map((row) => _toSearchSong(plugin.id, _resetMediaItem(plugin, row)))
+          .toList();
+      if (songs.isNotEmpty) return songs;
+      if (!_isBilibiliPlugin(plugin) || mid.isEmpty) return songs;
+      return await _bilibiliHostCollectionSongs(plugin, artist, collection, mid);
+    } catch (error) {
+      if (!_isBilibiliPlugin(plugin) || mid.isEmpty) rethrow;
+      return await _bilibiliHostCollectionSongs(plugin, artist, collection, mid);
+    }
   }
 
   Future<List<Map<String, dynamic>>> _getBilibiliPluginPosts(
@@ -9141,21 +9532,46 @@ class PluginRuntimeService {
   ) async {
     final rows = <String, Map<String, dynamic>>{};
     for (var page = 1; page <= 100; page++) {
-      final result = await _callBilibiliArtistPlugin(
-        plugin, 'getArtistWorks', [_bilibiliPluginArtistItem(artist), page, 'music'],
-      );
-      final batch = _extractResultList(result);
+      final Map batch;
+      final bool isEnd;
+      try {
+        final result = await _callBilibiliArtistPlugin(
+          plugin, 'getArtistWorks',
+          [_bilibiliPluginArtistItem(artist), page, 'music'],
+        );
+        if (result is! Map) return await _bilibiliHostPostsFallback(plugin, artist);
+        batch = result;
+        isEnd = result['isEnd'] == true;
+      } catch (error) {
+        // 第一页就异常（精简版插件裸 buvid 打 arc/search 会被 -412 ban）时
+        // 直接整段交给宿主直连，不要在后半页混用两套来源。
+        if (page == 1) return await _bilibiliHostPostsFallback(plugin, artist);
+        rethrow;
+      }
+      final list = _extractResultList(batch);
       final before = rows.length;
-      for (final row in batch) {
+      for (final row in list) {
         final identity = row['aid'] ?? row['bvid'] ?? row['id'];
         if (identity != null) rows.putIfAbsent(identity.toString(), () => row);
       }
-      if (result is Map && result['isEnd'] == true) return rows.values.toList();
-      if (batch.isEmpty || rows.length == before) {
+      if (isEnd) return rows.values.toList();
+      if (list.isEmpty || rows.length == before) {
+        if (page == 1) return await _bilibiliHostPostsFallback(plugin, artist);
         throw Exception('插件未能完成 B 站投稿分页，请使用新版哔哩哔哩Pro');
       }
     }
     throw Exception('插件未能完成 B 站投稿分页');
+  }
+
+  /// 插件投稿接口不可用时的宿主直连兜底；非 bilibili 插件维持原有报错。
+  Future<List<Map<String, dynamic>>> _bilibiliHostPostsFallback(
+    EnabledMusicPlugin plugin, PluginCatalogResult artist,
+  ) async {
+    final mid = _extractBilibiliMid(artist.rawData);
+    if (!_isBilibiliPlugin(plugin) || mid.isEmpty) {
+      throw Exception('插件未能加载该 UP 主的投稿，请使用新版哔哩哔哩Pro');
+    }
+    return _bilibiliHostPosts(mid, artist.title);
   }
 
   Future<List<PluginSearchSong>> _getBilibiliArtistSongs(
@@ -10471,10 +10887,38 @@ class PluginRuntimeService {
   /// 运行时 JS（assets/plugin_runtime.js），若发生在用户第一次点歌的
   /// 解析路径上，会叠加数秒起播延迟；提前到启动空闲期完成，首次解析
   /// 只剩纯网络时间。失败静默：首次使用时还会按原路径重试。
+  ///
+  /// 必须同时预热「常驻插件工作 isolate」：非 LX 插件的搜索与音源解析
+  /// 全部丢进 worker 执行，而 worker 有自己独立的 QuickJS 实例与三份
+  /// 引导 JS（plugin_runtime.js / lx_plugin_runtime.js /
+  /// baka_v2_adapter.js），且是惰性初始化的——只预热主 isolate 的话，
+  /// 冷启动后第一首没缓存的歌仍要在 worker 里现付一次完整的 evaluate，
+  /// 表现为「明明点播前等了很久，第一次起播照样转圈」。
   Future<void> warmupRuntime() async {
+    final stopwatch = Stopwatch()..start();
     try {
       await _ensureRuntime();
-    } catch (_) {}
+    } catch (_) {
+      // 主 isolate 预热失败不阻断：worker 仍按自己的初始化路径预热，
+      // 首次真正调用时 `_ensureRuntime` 也会重新尝试。
+    }
+    if (_runsPluginsInBackground) {
+      try {
+        final worker = await _ensurePluginWorker();
+        // 单独的预热操作：worker 收到后只做 `_ensureRuntime`（建引擎 +
+        // evaluate 三份引导 JS），不加载任何插件、不发网络请求，代价
+        // 只有一次 evaluate，换来的却是首次解析省掉这段固定开销。
+        await worker.run(const {'operation': _warmupWorkerOperation});
+      } catch (_) {
+        // worker 拉起失败静默：首次调用会自动重试，必要时回退一次性
+        // 冷启动 isolate（_runPluginOperationCold）。
+      }
+    }
+    if (stopwatch.elapsedMilliseconds >= 500) {
+      AppLogStore.instance.add(
+        '[播放链路] 插件运行时预热 ${stopwatch.elapsedMilliseconds}ms',
+      );
+    }
   }
 }
 
@@ -10687,6 +11131,14 @@ Future<dynamic> _runPluginWorkerRequest(
   PluginRuntimeService service,
   Map<Object?, Object?> message,
 ) async {
+  final operation = message['operation']?.toString() ?? '';
+  // 预热伪操作：只把 worker 自己的 QuickJS 运行时建起来（含三份引导
+  // JS 的 evaluate），提前消化掉冷启动后第一次解析的固定开销。
+  // 主 isolate 的 `warmupRuntime` 会发这个请求，见其文档注释。
+  if (operation == PluginRuntimeService._warmupWorkerOperation) {
+    await service.warmupRuntime();
+    return true;
+  }
   final pluginId = message['pluginId']?.toString() ?? '';
   final pluginSource = message['pluginSource'];
   if (pluginSource is String && pluginSource.isNotEmpty) {

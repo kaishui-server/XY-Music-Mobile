@@ -173,6 +173,8 @@ class _SearchPageState extends ConsumerState<SearchPage>
   late final Future<void> _historyReady;
   final ScrollController _historyController = ScrollController();
   final FocusNode _searchFocusNode = FocusNode();
+  // 来源菜单展开引起的失焦：跳过一次“失焦补发搜索”。
+  bool _suppressFocusSearch = false;
   int _inputRevision = 0;
   int _searchedRevision = -1;
   int _queryToken = 0;
@@ -321,6 +323,10 @@ class _SearchPageState extends ConsumerState<SearchPage>
 
   void _onSearchFocusChanged() {
     if (_searchFocusNode.hasFocus) return;
+    if (_suppressFocusSearch) {
+      _suppressFocusSearch = false;
+      return;
+    }
     final keyword = _controller.text.trim();
     if (keyword.isNotEmpty && _searchedRevision != _inputRevision) {
       unawaited(_search(keyword));
@@ -680,6 +686,30 @@ class _SearchPageState extends ConsumerState<SearchPage>
     );
   }
 
+  /// 展开来源菜单前清掉搜索框的焦点记忆。
+  ///
+  /// PopupMenuRoute 收起时会把焦点还原到打开前的焦点节点及其所在
+  /// FocusScope 记录的 focusedChild。若那里仍记着搜索框，点空白收起
+  /// 菜单就会让焦点落回输入框并重新唤起键盘（此处预期是收起键盘、
+  /// 保持无焦点）。因此在 push 菜单路由之前先让所在 FocusScope 失焦。
+  ///
+  /// 这次失焦只是展开菜单的副作用，不该按“用户离开输入框”补发搜索，
+  /// 否则会与选中平台后的加载请求双发（易触发上游风控）。
+  void _releaseSearchFocusForMenu() {
+    final hadFocus = _searchFocusNode.hasFocus;
+    _suppressFocusSearch = hadFocus;
+    FocusScope.of(context).unfocus();
+  }
+
+  /// 菜单收起后的兜底：焦点若仍被还原到搜索框，立即收回。
+  void _keepSearchFocusClosedAfterMenu() {
+    _suppressFocusSearch = false;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (_searchFocusNode.hasFocus) _searchFocusNode.unfocus();
+    });
+  }
+
   /// 切换多平台 LX 插件的搜索平台并按需加载新平台的搜索结果。
   void _switchLxSource(_SearchSourceTab tab, String choice) {
     if (_lxChoice[tab.plugin.id] == choice) return;
@@ -714,7 +744,12 @@ class _SearchPageState extends ConsumerState<SearchPage>
           PopupMenuButton<String>(
             tooltip: '选择音源平台',
             initialValue: current,
-            onSelected: (value) => _switchLxSource(tab, value),
+            onOpened: _releaseSearchFocusForMenu,
+            onCanceled: _keepSearchFocusClosedAfterMenu,
+            onSelected: (value) {
+              _switchLxSource(tab, value);
+              _keepSearchFocusClosedAfterMenu();
+            },
             padding: EdgeInsets.zero,
             constraints: const BoxConstraints(minWidth: 156),
             itemBuilder: (context) => [

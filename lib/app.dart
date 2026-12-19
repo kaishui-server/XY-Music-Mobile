@@ -144,19 +144,29 @@ class _XyMusicAppState extends ConsumerState<XyMusicApp>
     // 每次进入软件即触发本地音乐后台重扫（LibraryNotifier 构造时执行），
     // 不等用户打开本地音乐页。
     Future.microtask(() => ref.read(libraryProvider.notifier));
-    // 预热插件 QuickJS 运行时（约 800KB 引导 JS）：放在启动 5 秒后的
-    // 空闲期，避免冷启动开销叠加在用户第一次点歌的音源解析路径上。
-    // 同批预加载记忆歌词表：30MB 级 JSON 解码在后台 isolate 进行，
-    // 不预热的话会叠加到重启后第一次点歌的起播耗时上。
-    _pluginRuntimeWarmupTimer = Timer(
-      const Duration(seconds: 5),
-      () {
-        unawaited(ref.read(pluginRuntimeProvider).warmupRuntime());
-        unawaited(
-          ref.read(playerProvider.notifier).prewarmRememberedLyrics(),
-        );
-      },
-    );
+    // 插件运行时预热（主 isolate QuickJS + 常驻插件工作 isolate，各要
+    // evaluate 三份共约 800KB 的引导 JS）：冷启动后第一次点「没有缓存
+    // 的歌」时，插件解析要先付这段固定开销，用户感受就是起播转圈。
+    // 放在首帧绘制之后的空闲期完成，首次解析只剩纯网络时间。
+    // 不放在 initState 里直接跑：evaluate 是主 isolate 同步执行，抢在
+    // 首帧前会把冷启动第一帧推后，反而更卡。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      // 插件清单扫描（读磁盘 + 全量正则匹配提取元数据）原本要等第一次
+      // 点歌才在后台 isolate 跑一遍，这里提前发起，与运行时预热并行。
+      // 失败静默：清单读不出来不影响启动，首次点歌时仍会重新扫描。
+      unawaited(() async {
+        try {
+          await ref.read(enabledMusicPluginsProvider.future);
+        } catch (_) {}
+      }());
+      unawaited(ref.read(pluginRuntimeProvider).warmupRuntime());
+    });
+    // 记忆歌词表（30MB 级 JSON 解码）仍留在启动 5 秒后的空闲期：
+    // 它是纯内存解析、与首播网络无关，提前只会和首帧抢 CPU。
+    _pluginRuntimeWarmupTimer = Timer(const Duration(seconds: 5), () {
+      unawaited(ref.read(playerProvider.notifier).prewarmRememberedLyrics());
+    });
     // 分享深链（xymusic://song?...）：注册原生回调 + 取回冷启动深链。
     Future.microtask(() => XyDeepLink.init(ref, appRouter));
     // 音源自动更新检测：启动 6 秒后的空闲期后台拉取一次各在线音源的来源

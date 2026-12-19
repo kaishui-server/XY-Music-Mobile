@@ -7097,6 +7097,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       await VideoPlaybackSession.stopForTrackAction();
       await disableVideoMediaBridge();
     }
+    final playAtStopwatch = Stopwatch()..start();
     final requestId = ++_playRequestId;
     _preparedSourceRequestId = null;
     // 新曲起播：复位音质探测闸门（旧曲的缓冲提前量对新曲无参考价值），
@@ -7205,6 +7206,12 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       _preparedSourceRequestId = requestId;
       _consecutivePlaybackFailures = 0;
       _resetFailureStrategyCounters();
+      // 起播总耗时（从 _playAt 入口到音源就绪）：冷启动首播慢时用它区分
+      // 是「插件解析慢 / setUrl 慢」还是「前置的关联与歌词读取慢」。
+      playbackChainLog(
+        '[播放链路] ${item.path} 起播总耗时 '
+        '${playAtStopwatch.elapsedMilliseconds}ms（含音源解析+setUrl）',
+      );
       // 曲尾淡出过（或曲终事件已到）：新曲音源就绪后交给状态机从静音淡入。
       // 淡入进度按播放位置推进，解析慢、缓冲时它保持静音等待而不是空转，
       // 真正出声那一刻才开始推——因此不存在「进度条在走却没有声音」。
@@ -7398,6 +7405,14 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
         playbackChainLog(
           '[播放链路] ${item.path} 音源解析 ${resolveStopwatch.elapsedMilliseconds}ms',
         );
+        // DNS 预热提前到「拿到直链」这一刻，而不是等 setUrl 内部再发起：
+        // CDN 域名首次解析在部分运营商网络上要几百毫秒甚至更久，而
+        // setUrl 那条路径里预热与建连是同时起跑（预热结果还没进 netd
+        // 缓存，连接已经先做了自己的解析），等于白做。这里发起后，中间
+        // 还会经过空间音频探测（整曲下载/本地解码，纯本地有几百毫秒到
+        // 数秒）与本地代理登记，等真正 setUrl 时缓存多半已就绪——对
+        // 「打开软件后第一首没缓存的歌」这类冷解析尤其明显。
+        unawaited(_warmUpPlaybackDns(source.url));
         final setUrlStopwatch = Stopwatch()..start();
         Future<void> submitUrl(PluginMediaSource resolved) => _setPlayerUrl(
           resolved.url,
@@ -7574,6 +7589,9 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
           '[播放链路] ${item.path} lx 音源解析 ${resolveStopwatch.elapsedMilliseconds}ms',
         );
         if (owned != null) {
+          // 同 plugin 分支：直链一拿到就先把 CDN 域名解析塞进系统 DNS
+          // 缓存，后面的代理登记与建连才能命中，省掉冷解析的首次查询。
+          unawaited(_warmUpPlaybackDns(owned.url));
           final setUrlStopwatch = Stopwatch()..start();
           // 洛雪直链与网盘同病：ExoPlayer 直连部分 CDN（如酷我
           // car-er.kuwo.cn 明文 http）会报 (0) Source error，而 Dart 网络栈
@@ -7768,6 +7786,21 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     final uri = Uri.tryParse(url);
     final host = uri?.host ?? '';
     if (uri == null || !uri.hasScheme || host.isEmpty) return;
+    // 同一域名 30 秒内只查一次：直链拿到时会先预热一遍，`_setPlayerUrl`
+    // 内部还会再预热一遍，没有这层去重等于同一域名连查两次（第二次纯
+    // MethodChannel 往返开销）。TTL 取 30 秒，足以覆盖「解析 → setUrl」
+    // 这段间隔，又不会让长时间播放后的 CDN 轮换一直沿用旧结果。
+    final now = DateTime.now();
+    final lastAt = _dnsWarmupAt[host];
+    if (lastAt != null && now.difference(lastAt) < _dnsWarmupTtl) return;
+    if (_dnsWarmupAt.length >= 32) {
+      // 单纯控制表大小：先清掉已过期的历史域名，再记录新域名，不清空
+      // 整表（清空会让正在播的域名下首歌又重查一遍）。
+      _dnsWarmupAt.removeWhere(
+        (key, at) => now.difference(at) >= _dnsWarmupTtl,
+      );
+    }
+    _dnsWarmupAt[host] = now;
     try {
       final result = await const MethodChannel(
         'com.xymusic.mobile/dns_lookup',
@@ -7782,6 +7815,11 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       // 预热失败（超时/无服务）不阻塞播放链路。
     }
   }
+
+  /// 已预热过的域名 → 最近一次预热时间，见 [_warmUpPlaybackDns]。
+  final Map<String, DateTime> _dnsWarmupAt = {};
+  static const Duration _dnsWarmupTtl = Duration(seconds: 30);
+
 
   Future<void> _setPlayerUrl(
     String url, {

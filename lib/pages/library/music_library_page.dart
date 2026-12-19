@@ -537,9 +537,26 @@ class _MusicLibraryPageState extends ConsumerState<MusicLibraryPage>
             fontSize: 14,
             fontWeight: FontWeight.w600,
           ),
+          // 等宽平均分布时，单页可用宽度 = 屏宽 / 分页数。窄屏或大字号下
+          // 该宽度可能小于标签文字宽度，默认 Tab 会以 fade 方式把超出的字裁掉
+          // （例如「本地音乐」只显示成「本地音」、「播放列表」显示成「播放列」）。
+          // 这里收紧水平内边距，并用 FittedBox 在空间不足时等比缩小文字，
+          // 保证标签文字完整居中显示，同时不改「等宽、不滚动」的分布方式。
+          labelPadding: const EdgeInsets.symmetric(horizontal: 4),
           // 分页数量与顺序由设置「音乐库分页」决定，被隐藏的分页不进 TabBar。
           tabs: [
-            for (final id in _visibleTabIds) Tab(text: _tabLabel(id), height: 54),
+            for (final id in _visibleTabIds)
+              Tab(
+                height: 54,
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    _tabLabel(id),
+                    maxLines: 1,
+                    softWrap: false,
+                  ),
+                ),
+              ),
           ],
         ),
       ),
