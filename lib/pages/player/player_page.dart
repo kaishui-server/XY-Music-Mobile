@@ -4035,6 +4035,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         ) ??
         false;
 
+    final landscapeImmersiveCover =
+        isLandscape && coverStyle == PlayerCoverStyle.immersive;
+
     // 竖屏沉浸式：封面页与歌词页统一铺满内容区（封面 + 迷你歌词 /
     // 纯歌词），播放栏隐藏，单击原播放栏位置弹出，5 秒无操作自动
     // 隐藏（与横屏逻辑一致）。portraitImmersive 已在 detailPager
@@ -4054,6 +4057,42 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       padding: const EdgeInsets.symmetric(horizontal: 10),
       child: buildControlCard(header: header, compact: true),
     );
+
+    Widget buildLandscapeLeftPane() {
+      if (landscapeImmersiveCover && current != null) {
+        return GestureDetector(
+          onLongPress: () => unawaited(_showMoreMenu(current)),
+          child: LayoutBuilder(
+            builder: (context, constraints) => _ImmersiveTopCover(
+              item: current,
+              width: constraints.maxWidth,
+              height: constraints.maxHeight,
+              coverHidden: widget.coverHidden,
+              coverAnchorKey: widget.coverAnchorKey,
+            ),
+          ),
+        );
+      }
+      return Column(
+        children: [
+          Expanded(
+            child: _BigCover(
+              item: current,
+              offsetTenths: _lyricsOffsetTenths,
+              style: coverStyle,
+              landscape: true,
+              coverHidden: widget.coverHidden,
+              coverAnchorKey: widget.coverAnchorKey,
+              onLongPress: current == null
+                  ? null
+                  : () => unawaited(_showMoreMenu(current)),
+            ),
+          ),
+          if (!landscapeImmersive && !landscapeImmersiveCover)
+            buildLandscapeAudioControls(),
+        ],
+      );
+    }
 
     Widget buildLandscapeLyrics() {
       if (current == null) {
@@ -4078,6 +4117,14 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     // 普通横屏只把快捷操作留在歌词下方；沉浸式保留点按唤出的播放栏。
     Widget buildLandscapeRightPane() {
       final lyrics = buildLandscapeLyrics();
+      if (landscapeImmersiveCover) {
+        return Column(
+          children: [
+            Expanded(child: lyrics),
+            buildLandscapeAudioControls(),
+          ],
+        );
+      }
       if (!landscapeImmersive) {
         return Column(
           children: [
@@ -4307,7 +4354,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                 left: 0,
                 child: _ImmersiveTopCover(
                   item: current,
-                  side: viewport.width,
+                  width: viewport.width,
                   coverHidden: widget.coverHidden,
                   coverAnchorKey: widget.coverAnchorKey,
                 ),
@@ -4321,28 +4368,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                           child: Row(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              Expanded(
-                                child: Column(
-                                  children: [
-                                    Expanded(
-                                      child: _BigCover(
-                                        item: current,
-                                        offsetTenths: _lyricsOffsetTenths,
-                                        // 沉浸式在横屏分栏下退化为居中方形封面。
-                                        style: coverStyle,
-                                        landscape: true,
-                                        coverHidden: widget.coverHidden,
-                                        coverAnchorKey: widget.coverAnchorKey,
-                                        onLongPress: current == null
-                                            ? null
-                                            : () => unawaited(_showMoreMenu(current)),
-                                      ),
-                                    ),
-                                    if (!landscapeImmersive)
-                                      buildLandscapeAudioControls(),
-                                  ],
-                                ),
-                              ),
+                              Expanded(child: buildLandscapeLeftPane()),
                               Expanded(child: buildLandscapeRightPane()),
                             ],
                           ),
@@ -5132,7 +5158,10 @@ class _PlayerMoreSheetState extends ConsumerState<_PlayerMoreSheet> {
             Expanded(
               child: LayoutBuilder(
                 builder: (context, constraints) {
-                  final side = math.min(constraints.maxWidth, constraints.maxHeight);
+                  final side = math.min(
+                    constraints.maxWidth,
+                    constraints.maxHeight,
+                  ) * .88;
                   return Center(
                     child: CoverImage(
                       songPath: widget.item.path,
@@ -8663,13 +8692,15 @@ class _CoverStyleReveal extends StatelessWidget {
 class _ImmersiveTopCover extends StatelessWidget {
   const _ImmersiveTopCover({
     required this.item,
-    required this.side,
+    required this.width,
+    this.height,
     this.coverHidden = false,
     this.coverAnchorKey,
   });
 
   final QueueItem item;
-  final double side;
+  final double width;
+  final double? height;
 
   /// 预览层隐藏封面：保留同尺寸透明占位（放大层提供封面视觉）。
   final bool coverHidden;
@@ -8681,8 +8712,8 @@ class _ImmersiveTopCover extends StatelessWidget {
   Widget build(BuildContext context) {
     return SizedBox(
       key: coverAnchorKey,
-      width: side,
-      height: side,
+      width: width,
+      height: height ?? width,
       child: coverHidden
           ? const SizedBox.shrink()
           // 沉浸式封面同样是“封面样式”，转场期间由飞行层持有封面视觉，
@@ -8702,8 +8733,8 @@ class _ImmersiveTopCover extends StatelessWidget {
                     CoverImage(
                       songPath: item.path,
                       imageUrl: resolveOnlineCoverUrl(item.coverUrl, item.path),
-                      width: side,
-                      height: side,
+                      width: width,
+                      height: height ?? width,
                       radius: 0,
                       highQuality: true,
                       icon: Icons.music_note_rounded,
