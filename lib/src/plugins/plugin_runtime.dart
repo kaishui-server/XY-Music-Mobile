@@ -657,14 +657,26 @@ String _rewriteAnimemusicApiPort(String api, String sourceUrl) {
   return apiUri.replace(port: sourceUri.port).toString();
 }
 
+const builtInBilibiliPluginAsset = 'assets/plugins/bilibili-pro.js';
+const builtInBilibiliEnabledKey = 'mobileBuiltInBilibiliEnabledV1';
+
+final builtInBilibiliMetadataProvider = FutureProvider<PluginMetadata>(
+  (ref) async => PluginMetadata.parse(
+    await rootBundle.loadString(builtInBilibiliPluginAsset),
+  ),
+);
+
 Future<List<EnabledMusicPlugin>> loadEnabledMusicPlugins(Ref ref) async {
   const enabledKey = 'mobileEnabledPlugins';
   const sourceUrlsKey = 'mobilePluginSourceUrlsV1';
   final dataDir = await ref.read(appDataDirProvider.future);
   final directory = Directory(p.join(dataDir, 'plugins'));
-  if (!directory.existsSync()) return const [];
   final prefs = await SharedPreferences.getInstance();
-  final enabled = (prefs.getStringList(enabledKey) ?? const []).toSet();
+  final enabled = (prefs.getStringList(enabledKey) ?? const []).toSet()
+    ..remove(bilibiliProPluginId);
+  final builtIn = prefs.getBool(builtInBilibiliEnabledKey) != false
+      ? await ref.read(builtInBilibiliMetadataProvider.future)
+      : null;
   final savedVariables = readPluginUserVariables(prefs);
   final sourceUrls = _readPluginSourceUrls(prefs, sourceUrlsKey);
   final displayNames = readPluginDisplayNames(prefs);
@@ -683,6 +695,13 @@ Future<List<EnabledMusicPlugin>> loadEnabledMusicPlugins(Ref ref) async {
     orderedIds: orderedIds,
   );
   return [
+    if (builtIn != null)
+      EnabledMusicPlugin(
+        id: bilibiliProPluginId,
+        name: builtIn.name ?? '哔哩哔哩Pro',
+        path: builtInBilibiliPluginAsset,
+        availableMethods: builtIn.availableMethods,
+      ),
     for (final m in maps)
       EnabledMusicPlugin(
         id: m['id']! as String,
@@ -721,6 +740,7 @@ Future<List<Map<String, Object?>>> _loadEnabledMusicPluginsInIsolate({
     final directory = Directory(directoryPath);
     final enabled = enabledIds.toSet();
     final plugins = <Map<String, Object?>>[];
+    if (enabled.isEmpty || !directory.existsSync()) return plugins;
     for (final file in directory.listSync().whereType<File>()) {
       if (p.extension(file.path).toLowerCase() != '.js') continue;
       final id = p.basenameWithoutExtension(file.path);
@@ -2460,6 +2480,10 @@ class PluginRuntimeService {
   Future<String> _loadPluginSource(EnabledMusicPlugin plugin) {
     final bundled = pluginSources[plugin.id];
     if (bundled != null) return Future.value(bundled);
+    if (plugin.id == bilibiliProPluginId &&
+        plugin.path == builtInBilibiliPluginAsset) {
+      return rootBundle.loadString(builtInBilibiliPluginAsset);
+    }
     return _pluginSourceTasks.putIfAbsent(
       plugin.id,
       () async {
@@ -9580,7 +9604,9 @@ class PluginRuntimeService {
       } catch (error) {
         // 第一页就异常（精简版插件裸 buvid 打 arc/search 会被 -412 ban）时
         // 直接整段交给宿主直连，不要在后半页混用两套来源。
-        if (page == 1) return await _bilibiliHostPostsFallback(plugin, artist);
+        if (page == 1 && plugin.path != builtInBilibiliPluginAsset) {
+          return await _bilibiliHostPostsFallback(plugin, artist);
+        }
         rethrow;
       }
       final list = _extractResultList(batch);
@@ -9602,6 +9628,9 @@ class PluginRuntimeService {
   Future<List<Map<String, dynamic>>> _bilibiliHostPostsFallback(
     EnabledMusicPlugin plugin, PluginCatalogResult artist,
   ) async {
+    if (plugin.path == builtInBilibiliPluginAsset) {
+      throw Exception('自带哔哩哔哩音源暂时无法加载该 UP 主的公开投稿');
+    }
     final mid = _extractBilibiliMid(artist.rawData);
     if (!_isBilibiliPlugin(plugin) || mid.isEmpty) {
       throw Exception('插件未能加载该 UP 主的投稿，请使用新版哔哩哔哩Pro');

@@ -79,6 +79,8 @@ class _PluginInfo {
   /// 插件分类（BakaMusic/MusicFree/LX/animemusic/其他）。
   final _PluginKind kind;
 
+  bool get isBuiltIn => path == builtInBilibiliPluginAsset;
+
   bool get isOnline => sourceUrl?.trim().isNotEmpty == true;
 }
 
@@ -211,8 +213,8 @@ class _PluginsNotifier extends AsyncNotifier<List<_PluginInfo>> {
   Future<List<_PluginInfo>> _load() async {
     final dataDir = await ref.read(appDataDirProvider.future);
     final directory = Directory(p.join(dataDir, 'plugins'));
-    if (!directory.existsSync()) return const [];
     final prefs = await SharedPreferences.getInstance();
+    final builtIn = await ref.read(builtInBilibiliMetadataProvider.future);
     final enabled = (prefs.getStringList(_enabledKey) ?? const []).toSet();
     final sourceUrls = _readSourceUrls(prefs);
     final displayNames = readPluginDisplayNames(prefs);
@@ -224,39 +226,52 @@ class _PluginsNotifier extends AsyncNotifier<List<_PluginInfo>> {
     // 几十个插件时主线程逐个 readAsString + PluginMetadata.parse 会卡出
     // 数秒白屏转圈（脚本可达数百 KB，解析是纯 CPU）；缓存命中后进页面
     // 毫秒级，只有安装/更新过的文件才重新解析一次。
-    final rows = await loadPluginRowsInBackground(
-      pluginsDir: directory.path,
-      enabled: enabled,
-      sourceUrls: sourceUrls,
-      displayNames: displayNames,
-      sourceLabels: sourceLabels,
-      kinds: kinds,
-      orderedIds: orderedIds,
-    );
+    final rows = directory.existsSync()
+        ? await loadPluginRowsInBackground(
+            pluginsDir: directory.path,
+            enabled: enabled,
+            sourceUrls: sourceUrls,
+            displayNames: displayNames,
+            sourceLabels: sourceLabels,
+            kinds: kinds,
+            orderedIds: orderedIds,
+          )
+        : const <Map<String, Object?>>[];
     return [
+      _PluginInfo(
+        id: bilibiliProPluginId,
+        name: builtIn.name ?? '哔哩哔哩Pro',
+        version: builtIn.version ?? '',
+        author: builtIn.author,
+        remark: builtIn.remark,
+        path: builtInBilibiliPluginAsset,
+        enabled: prefs.getBool(builtInBilibiliEnabledKey) != false,
+        kind: _PluginKind.musicfree,
+      ),
       for (final row in rows)
-        _PluginInfo(
-          id: row['id'] as String,
-          name: row['name'] as String,
-          version: row['version'] as String,
-          author: row['author'] as String?,
-          remark: row['remark'] as String?,
-          path: row['path'] as String,
-          enabled: row['enabled'] as bool,
-          sourceUrl: row['sourceUrl'] as String?,
-          sourceLabel: row['sourceLabel'] as String?,
-          userVariables: [
-            for (final raw in (row['userVariables'] as List? ?? const []))
-              if (raw is Map)
-                PluginUserVariable(
-                  key: raw['key']?.toString() ?? '',
-                  name: raw['name']?.toString(),
-                  hint: raw['hint']?.toString(),
-                ),
-          ],
-          isStarSea: row['isStarSea'] == true,
-          kind: _kindFromKey(row['kind'] as String),
-        ),
+        if (row['id'] != bilibiliProPluginId)
+          _PluginInfo(
+            id: row['id'] as String,
+            name: row['name'] as String,
+            version: row['version'] as String,
+            author: row['author'] as String?,
+            remark: row['remark'] as String?,
+            path: row['path'] as String,
+            enabled: row['enabled'] as bool,
+            sourceUrl: row['sourceUrl'] as String?,
+            sourceLabel: row['sourceLabel'] as String?,
+            userVariables: [
+              for (final raw in (row['userVariables'] as List? ?? const []))
+                if (raw is Map)
+                  PluginUserVariable(
+                    key: raw['key']?.toString() ?? '',
+                    name: raw['name']?.toString(),
+                    hint: raw['hint']?.toString(),
+                  ),
+            ],
+            isStarSea: row['isStarSea'] == true,
+            kind: _kindFromKey(row['kind'] as String),
+          ),
     ];
   }
 
@@ -373,6 +388,9 @@ class _PluginsNotifier extends AsyncNotifier<List<_PluginInfo>> {
     // 同一段（可能数百 KB 的）脚本反复跑整套正则。
     final metadata = PluginMetadata.parse(script);
     final id = PluginMetadata.resolvePluginIdFromMetadata(metadata, origin);
+    if (id == bilibiliProPluginId) {
+      throw Exception('哔哩哔哩Pro已作为软件自带音源，随软件更新');
+    }
     final indexName = displayName?.trim() ?? '';
     final source = subscriptionSource?.trim() ?? '';
     final sourceLabel = source.isEmpty ? '' : _subscriptionSourceLabel(source);
@@ -882,9 +900,13 @@ class _PluginsNotifier extends AsyncNotifier<List<_PluginInfo>> {
 
   Future<void> toggle(_PluginInfo plugin, bool value) async {
     final prefs = await SharedPreferences.getInstance();
-    final enabled = (prefs.getStringList(_enabledKey) ?? const []).toSet();
-    value ? enabled.add(plugin.id) : enabled.remove(plugin.id);
-    await prefs.setStringList(_enabledKey, enabled.toList());
+    if (plugin.isBuiltIn) {
+      await prefs.setBool(builtInBilibiliEnabledKey, value);
+    } else {
+      final enabled = (prefs.getStringList(_enabledKey) ?? const []).toSet();
+      value ? enabled.add(plugin.id) : enabled.remove(plugin.id);
+      await prefs.setStringList(_enabledKey, enabled.toList());
+    }
     state = AsyncData(await _load());
     ref.invalidate(enabledMusicPluginsProvider);
   }
@@ -1040,7 +1062,7 @@ class _PluginsNotifier extends AsyncNotifier<List<_PluginInfo>> {
   }
 
   Future<void> removeMany(Iterable<_PluginInfo> plugins) async {
-    final targets = plugins.toList(growable: false);
+    final targets = plugins.where((plugin) => !plugin.isBuiltIn).toList();
     if (targets.isEmpty) return;
     for (final plugin in targets) {
       try {
@@ -1365,6 +1387,7 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
                   label: '来源',
                   value: plugin.sourceLabel!.trim(),
                 ),
+              if (plugin.isBuiltIn) const Text('此插件为软件自带音源。'),
               _PluginInfoRow(label: '备注', value: _displayValue(plugin.remark)),
               if (plugin.isOnline) ...[
                 const SizedBox(height: 4),
@@ -1382,14 +1405,15 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
           ),
         ),
         actions: [
-          TextButton(
-            onPressed: () {
-              // 先关闭信息弹窗，再弹分类选择，避免两个弹窗叠在一起。
-              Navigator.pop(dialogContext);
-              _changePluginKind(plugin);
-            },
-            child: const Text('更改分类'),
-          ),
+          if (!plugin.isBuiltIn)
+            TextButton(
+              onPressed: () {
+                // 先关闭信息弹窗，再弹分类选择，避免两个弹窗叠在一起。
+                Navigator.pop(dialogContext);
+                _changePluginKind(plugin);
+              },
+              child: const Text('更改分类'),
+            ),
           TextButton(
             onPressed: () => Navigator.pop(dialogContext),
             child: const Text('关闭'),
@@ -1535,7 +1559,7 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
 
   Future<void> _removeSelected(List<_PluginInfo> items) async {
     final selected = items
-        .where((plugin) => _selectedIds.contains(plugin.id))
+        .where((plugin) => !plugin.isBuiltIn && _selectedIds.contains(plugin.id))
         .toList();
     if (selected.isEmpty) return;
     final confirmed = await showDialog<bool>(
@@ -1572,12 +1596,13 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
   }
 
   Future<void> _removeAll(List<_PluginInfo> items) async {
-    if (items.isEmpty) return;
+    final removable = items.where((plugin) => !plugin.isBuiltIn).toList();
+    if (removable.isEmpty) return;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
         title: const Text('删除全部插件'),
-        content: Text('确定删除全部 ${items.length} 个插件吗？此操作不可恢复。'),
+        content: Text('确定删除全部 ${removable.length} 个插件吗？此操作不可恢复。'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogContext, false),
@@ -1788,7 +1813,7 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
                                   ),
                               ],
                             ),
-                            if (visible.isNotEmpty) ...[
+                            if (visible.any((plugin) => !plugin.isBuiltIn)) ...[
                               const SizedBox(height: 8),
                               Wrap(
                                 spacing: 8,
@@ -1818,6 +1843,9 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
                                           ? null
                                           : () => setState(() {
                                               final visibleIds = visible
+                                                  .where(
+                                                    (plugin) => !plugin.isBuiltIn,
+                                                  )
                                                   .map((plugin) => plugin.id)
                                                   .toSet();
                                               if (visibleIds.every(
@@ -1918,9 +1946,11 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
                               // 批量选择模式下不显示拖拽手柄，避免与勾选冲突。
                               child: _PluginCard(
                                 plugin: plugin,
-                                dragIndex: _selectionMode ? -1 : index,
+                                dragIndex: _selectionMode || plugin.isBuiltIn
+                                    ? -1
+                                    : index,
                                 busy: _busy,
-                                selectable: _selectionMode,
+                                selectable: _selectionMode && !plugin.isBuiltIn,
                                 selected: _selectedIds.contains(plugin.id),
                                 isPlaying: playingPluginId == plugin.id,
                                 onSelect: (value) => setState(() {
@@ -1974,6 +2004,8 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
     int newIndex,
   ) {
     if (oldIndex < 0 || oldIndex >= visible.length) return;
+    if (visible[oldIndex].isBuiltIn) return;
+    if (visible.first.isBuiltIn && newIndex < 1) newIndex = 1;
     if (newIndex < 0) newIndex = 0;
     if (newIndex > visible.length) newIndex = visible.length;
     if (newIndex == oldIndex) return;
@@ -2390,6 +2422,9 @@ class _PluginCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final dark = theme.brightness == Brightness.dark;
+    final officialColor = dark
+        ? const Color(0xFFD6AF65)
+        : const Color(0xFF8C6424);
     return Container(
       padding: const EdgeInsets.fromLTRB(7, 12, 7, 12),
       decoration: BoxDecoration(
@@ -2425,6 +2460,14 @@ class _PluginCard extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                if (plugin.isBuiltIn)
+                  Text(
+                    '此插件为软件自带音源。',
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
                 Row(
                   children: [
                     Flexible(
@@ -2432,9 +2475,16 @@ class _PluginCard extends StatelessWidget {
                         plugin.name,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontWeight: FontWeight.w700),
+                        style: TextStyle(
+                          fontWeight: FontWeight.w700,
+                          color: plugin.isBuiltIn ? officialColor : null,
+                        ),
                       ),
                     ),
+                    if (plugin.isBuiltIn) ...[
+                      const SizedBox(width: 6),
+                      _PluginSourceBadge(label: '官方音源', color: officialColor),
+                    ],
                     if (plugin.isStarSea) ...[
                       const SizedBox(width: 6),
                       _StarSeaBadge(),
@@ -2454,7 +2504,7 @@ class _PluginCard extends StatelessWidget {
                   [
                     'v${plugin.version}',
                     if (plugin.author?.isNotEmpty == true) plugin.author!,
-                    plugin.isOnline ? '在线' : '本地',
+                    if (!plugin.isBuiltIn) plugin.isOnline ? '在线' : '本地',
                   ].join(' · '),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
@@ -2491,7 +2541,8 @@ class _PluginCard extends StatelessWidget {
                 const PopupMenuItem(value: 'variables', child: Text('用户变量')),
               if (onUpdate != null)
                 const PopupMenuItem(value: 'update', child: Text('检查并安装更新')),
-              const PopupMenuItem(value: 'remove', child: Text('卸载插件')),
+              if (!plugin.isBuiltIn)
+                const PopupMenuItem(value: 'remove', child: Text('卸载插件')),
             ],
           ),
         ],
@@ -2533,14 +2584,15 @@ class _StarSeaBadge extends StatelessWidget {
 /// 它们名称完全相同、靠 ID 后缀区分才能并存。ID 不适合展示，故在名称旁
 /// 挂一个来源小标签，让用户在列表里一眼分辨这条音源来自哪个渠道。
 class _PluginSourceBadge extends StatelessWidget {
-  const _PluginSourceBadge({required this.label});
+  const _PluginSourceBadge({required this.label, this.color});
 
   final String label;
+  final Color? color;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final color = theme.colorScheme.tertiary;
+    final color = this.color ?? theme.colorScheme.tertiary;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
       decoration: BoxDecoration(

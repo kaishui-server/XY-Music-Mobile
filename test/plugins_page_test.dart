@@ -1,11 +1,55 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:xy_music/pages/settings/plugins_page.dart';
 import 'package:xy_music/src/core/db_path.dart';
+import 'package:xy_music/src/plugins/plugin_runtime.dart';
+import 'package:xy_music/src/plugins/plugin_metadata.dart';
 
 void main() {
+  final metadata = PluginMetadata.parse(
+    File(builtInBilibiliPluginAsset).readAsStringSync(),
+  );
+  testWidgets('新装时 MusicFree 自带音源默认启用且可停用', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    const dataDirectory = r'Z:\xymusic-built-in-test-missing';
+    final container = ProviderContainer(
+      overrides: [
+        builtInBilibiliMetadataProvider.overrideWith((ref) async => metadata),
+        appDataDirProvider.overrideWith((ref) async => dataDirectory),
+      ],
+    );
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: const MaterialApp(home: PluginsPage()),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final card = find.byKey(const ValueKey(bilibiliProPluginId));
+    await tester.ensureVisible(card);
+    await tester.pumpAndSettle();
+    expect(find.text('MusicFree 1'), findsOneWidget);
+    expect(find.text('官方音源'), findsOneWidget);
+    expect(find.text('此插件为软件自带音源。'), findsOneWidget);
+    final switchFinder = find.descendant(
+      of: card,
+      matching: find.byType(Switch),
+    );
+    expect(tester.widget<Switch>(switchFinder).value, isTrue);
+
+    await tester.tap(switchFinder);
+    await tester.pumpAndSettle();
+    expect(tester.widget<Switch>(switchFinder).value, isFalse);
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getBool(builtInBilibiliEnabledKey), isFalse);
+    await tester.pumpWidget(const SizedBox.shrink());
+    container.dispose();
+  });
+
   testWidgets('点击在线安装会打开网址输入弹窗', (tester) async {
     SharedPreferences.setMockInitialValues({});
     tester.view.physicalSize = const Size(360, 640);
@@ -16,6 +60,7 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
+          builtInBilibiliMetadataProvider.overrideWith((ref) async => metadata),
           appDataDirProvider.overrideWith(
             (ref) async => r'Z:\xymusic-plugin-page-test-missing',
           ),
