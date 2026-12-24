@@ -57,6 +57,8 @@ class _PluginSearchState {
   final bool loading;
   final bool searched;
   final String? error;
+
+  bool get hasResults => songs.isNotEmpty || catalog.isNotEmpty;
 }
 
 enum _SearchCategory { songs, artists, albums, playlists }
@@ -82,6 +84,8 @@ class _SearchSourceTab {
 
   /// 是否需要显示平台下拉按钮。
   bool get canSwitchSource => lxSources.length > 1;
+
+  bool get isBuiltInBilibili => plugin.path == builtInBilibiliPluginAsset;
 }
 
 /// LX 平台显示名，使用各平台的直接名称。
@@ -154,6 +158,9 @@ class _SearchPageState extends ConsumerState<SearchPage>
     text: widget.initialQuery,
   );
   final Map<String, _PluginSearchState> _states = {};
+  final Map<(String, _SearchCategory), Future<_PluginSearchState>>
+      _bilibiliRequests = {};
+  int? _readyBilibiliQuery;
 
   /// 歌手详情页头像补查：会话级缓存 + 并发去重，重复进入页面不重复打接口。
   late final ArtistAvatarResolver _artistAvatarResolver = ArtistAvatarResolver(
@@ -391,83 +398,121 @@ class _SearchPageState extends ConsumerState<SearchPage>
       kindOrder: kindOrder,
       groupByKind: groupByKind,
     );
+    _readyBilibiliQuery = token;
+    final category = _selectedCategory;
+    final songTabs = tabs
+        .where((tab) => !tab.isBuiltInBilibili || category == _SearchCategory.songs)
+        .toList();
     setState(() {
       for (final tab in tabs) {
-        _states[_stateKey(_tabKeyFor(tab), _SearchCategory.songs)] =
-            const _PluginSearchState(loading: true, searched: true);
-        _states[_stateKey(_tabKeyFor(tab), _SearchCategory.artists)] =
-            const _PluginSearchState();
-        _states[_stateKey(_tabKeyFor(tab), _SearchCategory.albums)] =
-            const _PluginSearchState();
-        _states[_stateKey(_tabKeyFor(tab), _SearchCategory.playlists)] =
-            const _PluginSearchState();
+        final tabKey = _tabKeyFor(tab);
+        for (final item in _SearchCategory.values) {
+          _states[_stateKey(tabKey, item)] = const _PluginSearchState();
+        }
+        if (songTabs.contains(tab)) {
+          _states[_stateKey(tabKey, _SearchCategory.songs)] =
+              const _PluginSearchState(loading: true, searched: true);
+        }
       }
     });
-    if (_selectedCategory != _SearchCategory.songs) {
+    if (category != _SearchCategory.songs) {
       for (var tabIndex = 0; tabIndex < tabs.length; tabIndex++) {
-        _ensureCategorySearch(
-          tabs,
-          pluginIndex: tabIndex,
-          category: _selectedCategory,
-        );
+        _ensureCategorySearch(tabs, pluginIndex: tabIndex, category: category);
       }
     }
-    // 搜索并发数（搜索线程）：0=全部并行（默认），1~5=最多同时请求 N 个
-    // 平台/插件，弱网下减少同时请求数、节省调用次数。
+    // 搜索并发数（搜索线程）：0=全部并行（默认），1~5=最多同时请求 N 个平台。
     final concurrency =
         ref.read(settingsProvider).valueOrNull?.searchConcurrency ?? 0;
+    Future<void> searchSongs(_SearchSourceTab tab) =>
+        _searchSource(tab, _SearchCategory.songs, keyword, token);
     if (concurrency > 0) {
-      await runWithConcurrency(
-        tabs,
-        concurrency,
-        (tab) => _searchTabSource(tab, keyword, token),
-      );
+      await runWithConcurrency(songTabs, concurrency, searchSongs);
     } else {
-      await Future.wait(tabs.map((tab) => _searchTabSource(tab, keyword, token)));
+      await Future.wait(songTabs.map(searchSongs));
     }
   }
 
-  Future<void> _searchTabSource(
+  Future<void> _searchSource(
     _SearchSourceTab tab,
+    _SearchCategory category,
     String keyword,
     int token,
   ) async {
-    final tabKey = _tabKeyFor(tab);
+    if (!mounted || token != _queryToken) return;
+    final stateKey = _stateKey(_tabKeyFor(tab), category);
     final lxSource = _lxSourceFor(tab);
+    setState(() {
+      _states[stateKey] = const _PluginSearchState(loading: true, searched: true);
+    });
+    final cacheKey = (keyword, category);
+    Future<_PluginSearchState> fetch() =>
+        _fetchSearchState(tab.plugin, category, keyword, lxSource);
+    final request = tab.isBuiltInBilibili
+        ? _bilibiliRequests.putIfAbsent(cacheKey, fetch)
+        : fetch();
     try {
-      final result = await ref
-          .read(pluginRuntimeProvider)
-          .search(tab.plugin, keyword, lxSource: lxSource);
-      final songs = result
-          .where((item) => item.title.trim().isNotEmpty)
-          .map((item) => _songFromPlugin(tab.plugin, item))
-          .toList();
+      final result = await request;
       if (!mounted || token != _queryToken) return;
-      setState(() {
-        _states[_stateKey(tabKey, _SearchCategory.songs)] = _PluginSearchState(
-          songs: songs,
-          searched: true,
+      setState(() => _states[stateKey] = result);
+      if (category == _SearchCategory.songs) {
+        unawaited(
+          ref
+              .read(authProvider.notifier)
+              .reportSearch(
+                keyword: keyword,
+                source: tab.plugin.id,
+                resultCount: result.songs.length,
+              )
+              .catchError((_) {}),
         );
-      });
-      unawaited(
-        ref
-            .read(authProvider.notifier)
-            .reportSearch(
-              keyword: keyword,
-              source: tab.plugin.id,
-              resultCount: songs.length,
-            )
-            .catchError((_) {}),
-      );
+      }
     } catch (error) {
       if (!mounted || token != _queryToken) return;
       setState(() {
-        _states[_stateKey(tabKey, _SearchCategory.songs)] = _PluginSearchState(
+        _states[stateKey] = _PluginSearchState(
           searched: true,
           error: error.toString().replaceFirst('Exception: ', ''),
         );
       });
+    } finally {
+      if (tab.isBuiltInBilibili &&
+          identical(_bilibiliRequests[cacheKey], request)) {
+        _bilibiliRequests.remove(cacheKey);
+      }
     }
+  }
+
+  Future<_PluginSearchState> _fetchSearchState(
+    EnabledMusicPlugin plugin,
+    _SearchCategory category,
+    String keyword,
+    String? lxSource,
+  ) async {
+    final runtime = ref.read(pluginRuntimeProvider);
+    if (category == _SearchCategory.songs) {
+      final songs = await runtime.search(plugin, keyword, lxSource: lxSource);
+      return _PluginSearchState(
+        songs: [
+          for (final item in songs)
+            if (item.title.trim().isNotEmpty) _songFromPlugin(plugin, item),
+        ],
+        searched: true,
+      );
+    }
+    final catalog = switch (category) {
+      _SearchCategory.artists =>
+        await runtime.searchArtists(plugin, keyword, lxSource: lxSource),
+      _SearchCategory.albums =>
+        await runtime.searchAlbums(plugin, keyword, lxSource: lxSource),
+      _SearchCategory.playlists => await runtime.searchPlaylists(
+        plugin,
+        keyword,
+        includeAlbums: false,
+        lxSource: lxSource,
+      ),
+      _SearchCategory.songs => const <PluginCatalogResult>[],
+    };
+    return _PluginSearchState(catalog: catalog, searched: true);
   }
 
   Song _songFromPlugin(EnabledMusicPlugin plugin, PluginSearchSong item) {
@@ -615,52 +660,21 @@ class _SearchPageState extends ConsumerState<SearchPage>
     return imported.songs;
   }
 
-  Future<void> _searchPluginCategory(
+  Future<void> _retryBilibiliSearch(
     _SearchSourceTab tab,
     _SearchCategory category,
-    String keyword,
-    int token,
   ) async {
-    final plugin = tab.plugin;
-    final key = _stateKey(_tabKeyFor(tab), category);
-    final lxSource = _lxSourceFor(tab);
-    setState(() {
-      _states[key] = const _PluginSearchState(loading: true, searched: true);
-    });
-    try {
-      final runtime = ref.read(pluginRuntimeProvider);
-      final catalog = switch (category) {
-        _SearchCategory.artists => await runtime.searchArtists(
-          plugin,
-          keyword,
-          lxSource: lxSource,
-        ),
-        _SearchCategory.albums => await runtime.searchAlbums(
-          plugin,
-          keyword,
-          lxSource: lxSource,
-        ),
-        _SearchCategory.playlists => await runtime.searchPlaylists(
-          plugin,
-          keyword,
-          includeAlbums: false,
-          lxSource: lxSource,
-        ),
-        _SearchCategory.songs => const <PluginCatalogResult>[],
-      };
-      if (!mounted || token != _queryToken) return;
-      setState(() {
-        _states[key] = _PluginSearchState(catalog: catalog, searched: true);
-      });
-    } catch (error) {
-      if (!mounted || token != _queryToken) return;
-      setState(() {
-        _states[key] = _PluginSearchState(
-          searched: true,
-          error: error.toString().replaceFirst('Exception: ', ''),
-        );
-      });
+    final keyword = _controller.text.trim();
+    if (keyword.isEmpty) return;
+    if (keyword != _lastSearchKeyword) {
+      await _search(keyword);
+      return;
     }
+    if (_readyBilibiliQuery != _queryToken ||
+        _stateForTab(tab, category).loading) {
+      return;
+    }
+    await _searchSource(tab, category, keyword, _queryToken);
   }
 
   void _ensureCategorySearch(
@@ -670,20 +684,17 @@ class _SearchPageState extends ConsumerState<SearchPage>
   }) {
     final index = pluginIndex ?? _selectedPluginIndex;
     final selected = category ?? _selectedCategory;
-    if (index < 0 ||
-        index >= tabs.length ||
-        selected == _SearchCategory.songs) {
-      return;
-    }
+    if (index < 0 || index >= tabs.length) return;
     final tab = tabs[index];
-    final state = _stateForTab(tab, selected);
-    if (state.loading || state.searched || _controller.text.trim().isEmpty) {
+    if (selected == _SearchCategory.songs && !tab.isBuiltInBilibili) return;
+    final keyword = _controller.text.trim();
+    if (tab.isBuiltInBilibili &&
+        (_readyBilibiliQuery != _queryToken || keyword != _lastSearchKeyword)) {
       return;
     }
-    final token = _queryToken;
-    unawaited(
-      _searchPluginCategory(tab, selected, _controller.text.trim(), token),
-    );
+    final state = _stateForTab(tab, selected);
+    if (state.loading || state.searched || keyword.isEmpty) return;
+    unawaited(_searchSource(tab, selected, keyword, _queryToken));
   }
 
   /// 展开来源菜单前清掉搜索框的焦点记忆。
@@ -719,13 +730,13 @@ class _SearchPageState extends ConsumerState<SearchPage>
     final token = _queryToken;
     final songsState = _stateForTab(tab, _SearchCategory.songs);
     if (!songsState.searched) {
-      unawaited(_searchTabSource(tab, keyword, token));
+      unawaited(_searchSource(tab, _SearchCategory.songs, keyword, token));
     }
     if (_selectedCategory != _SearchCategory.songs) {
       final categoryState = _stateForTab(tab, _selectedCategory);
       if (!categoryState.searched) {
         unawaited(
-          _searchPluginCategory(tab, _selectedCategory, keyword, token),
+          _searchSource(tab, _selectedCategory, keyword, token),
         );
       }
     }
@@ -941,17 +952,28 @@ class _SearchPageState extends ConsumerState<SearchPage>
         title: '${tab.name} 搜索失败',
         message: state.error!,
         actionLabel: '重试',
-        onAction: () => _search(_controller.text),
+        onAction: tab.isBuiltInBilibili
+            ? () => _retryBilibiliSearch(tab, category)
+            : () => _search(_controller.text),
       );
     }
-    if (category == _SearchCategory.songs && state.songs.isEmpty ||
-        category != _SearchCategory.songs && state.catalog.isEmpty) {
+    if (!state.hasResults) {
       return const _MessageState(
         icon: Icons.search_off_rounded,
         title: '没有搜索到结果',
         message: '可以换一个关键词再试，或切换其他插件',
       );
     }
+    return _searchResults(tab, category, state, showMiniPlayer);
+  }
+
+  Widget _searchResults(
+    _SearchSourceTab tab,
+    _SearchCategory category,
+    _PluginSearchState state,
+    bool showMiniPlayer,
+  ) {
+    final plugin = tab.plugin;
     if (category != _SearchCategory.songs) {
       return _CatalogListView(
         items: state.catalog,

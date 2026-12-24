@@ -13,6 +13,7 @@ import '../../src/favorites/favorites_provider.dart';
 import '../../src/logging/app_log_store.dart';
 import '../../src/player/player_provider.dart';
 import '../../src/playlists/playlists_provider.dart';
+import '../../src/plugins/bilibili_pro_credentials.dart';
 import '../../src/plugins/plugin_download.dart';
 import '../../src/plugins/plugin_metadata.dart';
 import '../../src/plugins/plugin_meta_loader.dart';
@@ -247,6 +248,7 @@ class _PluginsNotifier extends AsyncNotifier<List<_PluginInfo>> {
         path: builtInBilibiliPluginAsset,
         enabled: prefs.getBool(builtInBilibiliEnabledKey) != false,
         kind: _PluginKind.musicfree,
+        userVariables: builtIn.userVariables,
       ),
       for (final row in rows)
         if (row['id'] != bilibiliProPluginId)
@@ -948,6 +950,12 @@ class _PluginsNotifier extends AsyncNotifier<List<_PluginInfo>> {
     _PluginInfo plugin,
     Map<String, String> values,
   ) async {
+    if (plugin.isBuiltIn) {
+      await saveBilibiliProCredentials(values);
+      ref.invalidate(pluginRuntimeProvider);
+      ref.invalidate(enabledMusicPluginsProvider);
+      return;
+    }
     final prefs = await SharedPreferences.getInstance();
     final stored = readPluginUserVariables(prefs);
     // 只保留插件当前声明的变量键，卸载或插件更新后消失的键会被清理。
@@ -1443,9 +1451,21 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
         )
         .toList();
     if (variables.isEmpty) return;
-    final prefs = await SharedPreferences.getInstance();
+    final Map<String, String> saved;
+    if (plugin.isBuiltIn) {
+      try {
+        saved = await readBilibiliProCredentials();
+      } catch (_) {
+        if (mounted) {
+          XyNotice.show(context, message: '暂时无法读取本机保存的 B 站登录信息');
+        }
+        return;
+      }
+    } else {
+      final prefs = await SharedPreferences.getInstance();
+      saved = readPluginUserVariables(prefs)[plugin.id] ?? const {};
+    }
     if (!mounted) return;
-    final saved = readPluginUserVariables(prefs)[plugin.id] ?? const {};
     final controllers = {
       for (final variable in variables)
         variable.key: TextEditingController(text: saved[variable.key] ?? ''),
@@ -1460,7 +1480,9 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
             mainAxisSize: MainAxisSize.min,
             children: [
               Text(
-                '${plugin.name} 声明了以下变量，填写后插件可通过 env.getUserVariables() 读取。',
+                plugin.isBuiltIn
+                    ? 'B 站登录信息仅保存在本机。清空后保存即可恢复匿名使用。'
+                    : '${plugin.name} 声明了以下变量，填写后插件可通过 env.getUserVariables() 读取。',
                 style: TextStyle(
                   fontSize: 12,
                   color: Theme.of(dialogContext).colorScheme.onSurfaceVariant,
@@ -1487,6 +1509,9 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
                 const SizedBox(height: 6),
                 TextField(
                   controller: controllers[variable.key],
+                  obscureText: plugin.isBuiltIn,
+                  autocorrect: !plugin.isBuiltIn,
+                  enableSuggestions: !plugin.isBuiltIn,
                   decoration: InputDecoration(
                     isDense: true,
                     border: const OutlineInputBorder(),
@@ -1521,10 +1546,17 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
       ),
     );
     if (confirmed != true) return;
-    await ref.read(_pluginsProvider.notifier).saveUserVariables(plugin, {
-      for (final variable in variables)
-        variable.key: controllers[variable.key]!.text.trim(),
-    });
+    try {
+      await ref.read(_pluginsProvider.notifier).saveUserVariables(plugin, {
+        for (final variable in variables)
+          variable.key: controllers[variable.key]!.text.trim(),
+      });
+    } catch (_) {
+      if (mounted) {
+        XyNotice.show(context, message: '暂时无法保存插件用户变量');
+      }
+      return;
+    }
     if (mounted) {
       XyNotice.show(
         context,
@@ -2422,7 +2454,7 @@ class _PluginCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final dark = theme.brightness == Brightness.dark;
-    final officialColor = dark
+    final builtInNameColor = dark
         ? const Color(0xFFD6AF65)
         : const Color(0xFF8C6424);
     return Container(
@@ -2477,14 +2509,10 @@ class _PluginCard extends StatelessWidget {
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                           fontWeight: FontWeight.w700,
-                          color: plugin.isBuiltIn ? officialColor : null,
+                          color: plugin.isBuiltIn ? builtInNameColor : null,
                         ),
                       ),
                     ),
-                    if (plugin.isBuiltIn) ...[
-                      const SizedBox(width: 6),
-                      _PluginSourceBadge(label: '官方音源', color: officialColor),
-                    ],
                     if (plugin.isStarSea) ...[
                       const SizedBox(width: 6),
                       _StarSeaBadge(),
@@ -2584,15 +2612,14 @@ class _StarSeaBadge extends StatelessWidget {
 /// 它们名称完全相同、靠 ID 后缀区分才能并存。ID 不适合展示，故在名称旁
 /// 挂一个来源小标签，让用户在列表里一眼分辨这条音源来自哪个渠道。
 class _PluginSourceBadge extends StatelessWidget {
-  const _PluginSourceBadge({required this.label, this.color});
+  const _PluginSourceBadge({required this.label});
 
   final String label;
-  final Color? color;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final color = this.color ?? theme.colorScheme.tertiary;
+    final color = theme.colorScheme.tertiary;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
       decoration: BoxDecoration(

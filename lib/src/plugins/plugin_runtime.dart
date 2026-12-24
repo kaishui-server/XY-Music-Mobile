@@ -18,6 +18,7 @@ import '../core/db_path.dart';
 import '../logging/app_log_store.dart';
 import '../rust/api.dart';
 import '../player/lx_lyrics_builder.dart';
+import 'bilibili_pro_credentials.dart';
 import 'ikun_api.dart';
 import 'lx_playlist_import.dart';
 import 'plugin_metadata.dart';
@@ -677,6 +678,14 @@ Future<List<EnabledMusicPlugin>> loadEnabledMusicPlugins(Ref ref) async {
   final builtIn = prefs.getBool(builtInBilibiliEnabledKey) != false
       ? await ref.read(builtInBilibiliMetadataProvider.future)
       : null;
+  var bilibiliCredentials = const <String, String>{};
+  if (builtIn != null) {
+    try {
+      bilibiliCredentials = await readBilibiliProCredentials();
+    } catch (_) {
+      // 安全存储不可用时仍可以匿名使用公开功能。
+    }
+  }
   final savedVariables = readPluginUserVariables(prefs);
   final sourceUrls = _readPluginSourceUrls(prefs, sourceUrlsKey);
   final displayNames = readPluginDisplayNames(prefs);
@@ -700,6 +709,7 @@ Future<List<EnabledMusicPlugin>> loadEnabledMusicPlugins(Ref ref) async {
         id: bilibiliProPluginId,
         name: builtIn.name ?? '哔哩哔哩Pro',
         path: builtInBilibiliPluginAsset,
+        userVariables: bilibiliCredentials,
         availableMethods: builtIn.availableMethods,
       ),
     for (final m in maps)
@@ -2987,7 +2997,8 @@ class PluginRuntimeService {
     // 听书类插件（如 one-酷我听书）声明仅支持 album 类型搜索，music
     // 类型永远为空；回退 album 搜索并把最相关专辑的全部章节展平为
     // 歌曲，让默认「歌曲」Tab 也能直接搜到可点播的章节。
-    if (songs.isEmpty) {
+    // 内置哔哩哔哩的 music/album 使用同一视频搜索，空结果无需再查。
+    if (songs.isEmpty && plugin.path != builtInBilibiliPluginAsset) {
       try {
         final albums = await _searchMusicFreeType(plugin, keyword, 'album');
         if (albums.isNotEmpty) {
@@ -3319,7 +3330,10 @@ class PluginRuntimeService {
       // B 站歌手分类实际对应用户/UP 主。即便 user 和 artist 类型都
       // 返回了内容，也只能接受明确带用户身份字段的对象；不能把未匹配
       // 的候选内容继续当作 UP 主，否则会把专辑或歌曲标题显示在这里。
-      for (final type in const ['user', 'artist']) {
+      final types = plugin.path == builtInBilibiliPluginAsset
+          ? const ['artist']
+          : const ['user', 'artist'];
+      for (final type in types) {
         try {
           final candidate = await _searchMusicFreeType(plugin, keyword, type);
           final users = candidate.where(_looksLikeBilibiliUser).toList();
@@ -3685,13 +3699,17 @@ class PluginRuntimeService {
     }
     if (plugin.isAnimemusic) return const [];
     List<Map<String, dynamic>> list = const [];
-    final types = includeAlbums
+    final isBuiltInBilibili = plugin.path == builtInBilibiliPluginAsset;
+    final types = isBuiltInBilibili
+        ? const ['sheet']
+        : includeAlbums
         ? const ['sheet', 'playlist', 'album']
         : const ['sheet', 'playlist'];
     for (final type in types) {
       try {
         list = await _searchMusicFreeType(plugin, keyword, type);
       } catch (_) {
+        if (isBuiltInBilibili) rethrow;
         continue;
       }
       if (list.isNotEmpty) break;
@@ -11234,6 +11252,12 @@ Future<dynamic> _runPluginWorkerRequest(
   );
 }
 
+// B 站会话只发送至原始 API 地址。
+bool _hasBilibiliApiCookie(http.BaseRequest request) =>
+    request.url.scheme == 'https' &&
+    request.url.host == 'api.bilibili.com' &&
+    request.headers.containsKey('cookie');
+
 /// 后台 isolate 不能复用主 isolate 中已经初始化的 Rust 桥，因此直接使用
 /// Dart IO HTTP 客户端。插件响应仍通过 Base64 送进 QuickJS，避免正文中的
 /// 反斜杠、反引号和换行被 XHR 扩展二次解释。
@@ -11251,6 +11275,26 @@ class _PluginBackgroundHttpClient extends http.BaseClient {
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
     await _PluginHostThrottle.acquire(request.url.host);
     try {
+      if (request.method == 'GET' &&
+          request.url.scheme == 'https' &&
+          request.url.host == 'api.bilibili.com' &&
+          request.url.path == '/x/web-interface/search/type') {
+        // QuickJS 的 Axios 适配器不会把 timeout 传到 XHR。限制整次
+        // 请求（含响应体），给插件的后两次尝试留出 30 秒调用预算。
+        final abort = Completer<void>();
+        final search = http.AbortableRequest(
+          request.method,
+          request.url,
+          abortTrigger: abort.future,
+        )..headers.addAll(request.headers);
+        return await _sendThrottled(search).timeout(
+          const Duration(seconds: 8),
+          onTimeout: () {
+            abort.complete();
+            return _syntheticPluginNetworkFailure(request, 'B 站搜索请求超时');
+          },
+        );
+      }
       return await _sendThrottled(request);
     } finally {
       _PluginHostThrottle.release(request.url.host);
@@ -11274,6 +11318,7 @@ class _PluginBackgroundHttpClient extends http.BaseClient {
       }
     }
     request.headers.putIfAbsent('user-agent', () => _desktopUserAgent);
+    if (_hasBilibiliApiCookie(request)) request.followRedirects = false;
     // 该客户端由常驻 worker isolate 长期持有，默认复用 keep-alive 连接。
     // 手机在 Wi-Fi/蜂窝间切换或 CDN 静默断开空闲连接后，复用旧 socket 会
     // 在 TLS 层解密失败（BAD_DECRYPT / DECRYPTION_FAILED_OR_BAD_RECORD_MAC）
@@ -11433,6 +11478,7 @@ class _PluginProxyHttpClient extends http.BaseClient {
       url: url,
       headersJson: jsonEncode(request.headers),
       body: bodyText,
+      follow: _hasBilibiliApiCookie(request) ? 0 : 10,
     );
     // 部分运营商网络会劫持明文 HTTP：连接直接失败、超时，或返回
     // text/html 拦截页（荣耀等设备实测）。此时自动改用 HTTPS 重试一次；
@@ -11494,6 +11540,7 @@ class _PluginProxyHttpClient extends http.BaseClient {
     required String url,
     required String headersJson,
     String? body,
+    int follow = 10,
   }) async {
     try {
       final responseJson = await pluginHttpRequestBinary(
@@ -11506,7 +11553,7 @@ class _PluginProxyHttpClient extends http.BaseClient {
         // 次解析达 40s+，用户全程转圈）。8s 足以覆盖慢速接口，死源由
         // 连接级熔断在首次失败后直接跳过。
         timeout: BigInt.from(8),
-        follow: 10,
+        follow: follow,
       );
       return jsonDecode(responseJson) as Map<String, dynamic>;
     } catch (_) {

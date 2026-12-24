@@ -1,7 +1,7 @@
 "use strict";
 
 // SPDX-License-Identifier: AGPL-3.0-only
-// 哔哩哔哩 Pro 的公开接口版。由兼容 MusicFree 的宿主提供 axios。
+// 由兼容 MusicFree 的宿主提供 axios 和可选的用户变量。
 
 const axios = require("axios");
 
@@ -46,14 +46,31 @@ function pageNumber(page) {
   return Number.isFinite(value) && value > 0 ? Math.floor(value) : 1;
 }
 
-async function request(path, options = {}) {
+function accountCookie() {
+  const variables = typeof env !== "undefined" && typeof env.getUserVariables === "function"
+    ? env.getUserVariables() || {}
+    : {};
+  const cookie = String(variables.cookie || "").trim().replace(/^cookie:\s*/i, "");
+  if (cookie && /^[\x20-\x7e]+$/.test(cookie) && /^[\w.-]+=/.test(cookie)) return cookie;
+
+  const session = String(variables.sessdata || "").trim().replace(/^SESSDATA=/i, "");
+  return /^[\x21-\x3a\x3c-\x5b\x5d-\x7e]+$/.test(session)
+    ? `SESSDATA=${session}`
+    : "";
+}
+
+async function request(path, { authenticated = false, ...options } = {}) {
+  const cookie = authenticated ? accountCookie() : "";
   const response = await axios.get(`${API}${path}`, {
     timeout: 15000,
     ...options,
+    ...(cookie ? { headers: { ...options.headers, cookie }, maxRedirects: 0 } : {}),
   });
   const body = response.data;
   if (!body || body.code !== 0) {
-    throw new Error(body && body.message ? body.message : `Bilibili request failed: ${path}`);
+    const error = new Error(body && body.message ? body.message : `Bilibili request failed: ${path}`);
+    error.code = body && body.code;
+    throw error;
   }
   return body.data;
 }
@@ -83,21 +100,41 @@ function media(result) {
 }
 
 async function searchBase(keyword, page, searchType) {
-  try {
-    return await request("/x/web-interface/search/type", {
-      params: {
-        keyword,
-        page: pageNumber(page),
-        page_size: PAGE_SIZE,
-        search_type: searchType,
-      },
-      headers: SEARCH_HEADERS,
-    });
-  } catch (error) {
-    if (error.response && error.response.status === 412) {
-      throw new Error("B 站暂未向当前连接开放搜索。可从公开视频链接或收藏夹导入。");
+  const options = {
+    authenticated: true,
+    timeout: 8000,
+    params: {
+      keyword,
+      page: pageNumber(page),
+      page_size: PAGE_SIZE,
+      search_type: searchType,
+    },
+    headers: SEARCH_HEADERS,
+  };
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const result = await request("/x/web-interface/search/type", options);
+      if (searchType === "bili_user" &&
+          (!result || typeof result !== "object" || Array.isArray(result) ||
+            (result.result != null && !Array.isArray(result.result)))) {
+        throw new Error("B 站返回了无效的 UP 主搜索结果");
+      }
+      return result;
+    } catch (error) {
+      const status = error.response && error.response.status;
+      const headers = error.response && error.response.headers;
+      const code = Number(error.code);
+      const restricted = status === 412 || status === 429 || code === -412 ||
+        /request was banned/i.test(error.message || "");
+      // 登录/权限错误和服务端明确要求等待时，不继续发送请求。
+      const retryLater = headers && headers["retry-after"] != null;
+      if (attempt === 2 || status === 401 || status === 403 ||
+          code === -101 || code === -403 || retryLater) {
+        if (restricted) throw new Error("搜索暂时失败。");
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 400 : 900));
     }
-    throw error;
   }
 }
 
@@ -117,7 +154,7 @@ async function searchArtists(keyword, page) {
   const result = await searchBase(keyword, page, "bili_user");
   return {
     isEnd: Number(result.numResults || 0) <= pageNumber(page) * PAGE_SIZE,
-    data: (result.result || []).map((item) => ({
+    data: (result.result || []).filter((item) => item && item.mid && item.uname).map((item) => ({
       id: item.mid,
       mid: item.mid,
       uid: item.mid,
@@ -391,7 +428,7 @@ function favoriteFolderId(input) {
 
 async function importMusicSheet(input) {
   const id = favoriteFolderId(input);
-  if (!id) throw new Error("请输入公开 B 站收藏夹ID");
+  if (!id) throw new Error("请输入 B 站收藏夹ID");
 
   const songs = [];
   const seenVideos = new Set();
@@ -401,11 +438,12 @@ async function importMusicSheet(input) {
     let data;
     try {
       data = await request("/x/v3/fav/resource/list", {
+        authenticated: true,
         params: { media_id: id, pn: page, ps: 20, platform: "web" },
         headers: { ...HTTP_HEADERS, referer: "https://www.bilibili.com/" },
       });
     } catch (error) {
-      throw new Error(`B 站收藏夹第 ${page} 页读取失败，请确认收藏夹ID和公开状态（${error.message}）`);
+      throw new Error(`B 站收藏夹第 ${page} 页读取失败，请确认收藏夹ID和访问权限（${error.message}）`);
     }
     if (!data || typeof data.has_more !== "boolean" ||
         (!Array.isArray(data.medias) && (data.medias != null || data.has_more))) {
@@ -452,10 +490,14 @@ module.exports = {
   id: "bilibili-home-complete",
   platform: "哔哩哔哩Pro",
   appVersion: ">=0.0",
-  version: "1.0.12",
+  version: "1.0.16",
   author: "XYMusic-Firefox",
   remark: "更强的哔哩哔哩插件，支持获取作者完整作品、合集、系列、视频，支持导入收藏夹。音乐交流群656117919",
   cacheControl: "no-cache",
+  userVariables: [
+    { key: "cookie", name: "B 站 Cookie", hint: "选填。填写自己账号的完整 Cookie，优先于 SESSDATA。" },
+    { key: "sessdata", name: "B 站 SESSDATA", hint: "选填。只填写自己账号的 SESSDATA 即可，留空时可匿名使用。" },
+  ],
   primaryKey: ["id", "aid", "bvid", "cid"],
   srcUrl: "https://raw.githubusercontent.com/kaishui-server/Bilibili-Pro/main/index.js",
   hints: {

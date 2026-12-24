@@ -2,16 +2,19 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:xy_music/src/core/db_path.dart';
+import 'package:xy_music/src/plugins/bilibili_pro_credentials.dart';
 import 'package:xy_music/src/plugins/plugin_runtime.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  setUp(() => FlutterSecureStorage.setMockInitialValues({}));
 
   test('首次安装无需磁盘插件即可运行自带音源', () async {
     SharedPreferences.setMockInitialValues({});
@@ -48,6 +51,128 @@ void main() {
     addTearDown(runtime.dispose);
     final results = await runtime.search(plugin, 'BV1CZ4y1T7gC');
     expect(results.single.title, '测试视频');
+  });
+
+  test('自带音源仅读取本机凭据，清空后恢复匿名搜索', () async {
+    SharedPreferences.setMockInitialValues({});
+    final directory = await Directory.systemTemp.createTemp('xy-built-in-test');
+    addTearDown(() => directory.delete(recursive: true));
+    final container = ProviderContainer(
+      overrides: [
+        appDataDirProvider.overrideWith((ref) async => directory.path),
+      ],
+    );
+    addTearDown(container.dispose);
+    await saveBilibiliProCredentials({'sessdata': 'mock-session'});
+    final prefs = await SharedPreferences.getInstance();
+    expect(readPluginUserVariables(prefs), isEmpty);
+    final cookies = <String?>[];
+    final runtime = PluginRuntimeService(
+      httpClient: MockClient((request) async {
+        expect(request.url.host, 'api.bilibili.com');
+        expect(request.url.path, '/x/web-interface/search/type');
+        cookies.add(request.headers['cookie']);
+        return http.Response('{"code":0,"data":{"result":[]}}', 200);
+      }),
+    );
+    addTearDown(runtime.dispose);
+    final authenticated = await container.read(
+      enabledMusicPluginsProvider.future,
+    );
+    await runtime.search(authenticated.single, '测试');
+    expect(cookies, ['SESSDATA=mock-session']);
+
+    await saveBilibiliProCredentials({});
+    container.invalidate(enabledMusicPluginsProvider);
+    final anonymous = await container.read(enabledMusicPluginsProvider.future);
+    final anonymousRuntime = PluginRuntimeService(
+      httpClient: MockClient((request) async {
+        expect(request.url.path, '/x/web-interface/search/type');
+        cookies.add(request.headers['cookie']);
+        return http.Response('{"code":0,"data":{"result":[]}}', 200);
+      }),
+    );
+    addTearDown(anonymousRuntime.dispose);
+    await anonymousRuntime.search(anonymous.single, '匿名测试');
+    expect(cookies, ['SESSDATA=mock-session', null]);
+  });
+
+  group('B 站公开关键词搜索', () {
+    const plugin = EnabledMusicPlugin(
+      id: bilibiliProPluginId,
+      name: '哔哩哔哩Pro',
+      path: builtInBilibiliPluginAsset,
+    );
+    const rejected = '{"code":-412,"message":"request was banned"}';
+
+    test('首次与第二次失败后，第三次成功会返回 UP 主', () async {
+      var requests = 0;
+      final runtime = PluginRuntimeService(
+        httpClient: MockClient((request) async {
+          expect(request.url.path, '/x/web-interface/search/type');
+          expect(request.url.queryParameters['search_type'], 'bili_user');
+          if (++requests < 3) return http.Response(rejected, 200);
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode({
+                'code': 0,
+                'data': {
+                  'result': [
+                    {'mid': 42, 'uname': '测试作者'},
+                  ],
+                },
+              }),
+            ),
+            200,
+          );
+        }),
+      );
+      addTearDown(runtime.dispose);
+      final authors = await runtime.searchArtists(plugin, '测试作者');
+      expect(authors.single.title, '测试作者');
+      expect(requests, 3);
+    });
+
+    test('第一次返回空的响应正文时自动重试 UP 主搜索', () async {
+      var requests = 0;
+      final runtime = PluginRuntimeService(
+        httpClient: MockClient((request) async {
+          expect(request.url.queryParameters['search_type'], 'bili_user');
+          if (++requests == 1) {
+            return http.Response('{"code":0,"data":null}', 200);
+          }
+          return http.Response.bytes(
+            utf8.encode(
+              '{"code":0,"data":{"result":[{"mid":42,"uname":"测试作者"}]}}',
+            ),
+            200,
+          );
+        }),
+      );
+      addTearDown(runtime.dispose);
+      final authors = await runtime.searchArtists(plugin, '测试作者');
+      expect(authors.single.title, '测试作者');
+      expect(requests, 2);
+    });
+
+    test('连续失败时最多发三次请求，不从歌单分类重复重试', () async {
+      var requests = 0;
+      final runtime = PluginRuntimeService(
+        httpClient: MockClient((request) async {
+          expect(request.url.path, '/x/web-interface/search/type');
+          requests++;
+          return http.Response(rejected, 200);
+        }),
+      );
+      addTearDown(runtime.dispose);
+      await expectLater(
+        runtime.searchPlaylists(plugin, '测试关键词'),
+        throwsA(
+          predicate((Object error) => error.toString().contains('搜索暂时失败')),
+        ),
+      );
+      expect(requests, 3);
+    });
   });
 
   test('升级时旧的同 ID 脚本不会盖过或重复展示自带音源', () async {
