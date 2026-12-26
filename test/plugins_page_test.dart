@@ -5,11 +5,13 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
+import 'package:qr_flutter/qr_flutter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:xy_music/pages/music_platform/bilibili_login_page.dart';
 import 'package:xy_music/pages/music_platform/platform_account_page.dart';
 import 'package:xy_music/pages/settings/plugins_page.dart';
 import 'package:xy_music/src/core/db_path.dart';
+import 'package:xy_music/src/music_platform/bilibili_qr_login.dart';
 import 'package:xy_music/src/plugins/bilibili_pro_credentials.dart';
 import 'package:xy_music/src/plugins/plugin_runtime.dart';
 import 'package:xy_music/src/plugins/plugin_metadata.dart';
@@ -47,6 +49,9 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
+          bilibiliQrLoginProvider.overrideWithValue(
+            const _TestBilibiliQrLogin(),
+          ),
           builtInBilibiliMetadataProvider.overrideWith((ref) async => metadata),
           appDataDirProvider.overrideWith((ref) async => 'missing-plugin-test'),
         ],
@@ -69,24 +74,20 @@ void main() {
     await tester.pumpAndSettle();
     final sheet = find.byType(BottomSheet);
     expect(sheet, findsOneWidget);
-    expect(find.byType(BilibiliLoginPage), findsNothing);
+    expect(find.byType(BilibiliLoginSheet), findsOneWidget);
     expect(find.text('扫码登录'), findsOneWidget);
     expect(find.text('短信登录'), findsOneWidget);
     expect(find.text('密码登录'), findsOneWidget);
-    await tester.tap(find.text('短信登录'));
+    expect(find.byType(QrImageView), findsOneWidget);
+    expect(find.text('请用哔哩哔哩 App 扫码'), findsOneWidget);
+
+    await tester.pump(const Duration(seconds: 2));
     await tester.pumpAndSettle();
-    expect(
-      tester
-          .widget<SegmentedButton<BilibiliLoginMethod>>(
-            find.byType(SegmentedButton<BilibiliLoginMethod>),
-          )
-          .selected,
-      {BilibiliLoginMethod.sms},
-    );
-    expect(
-      find.descendant(of: sheet, matching: find.text('登录')),
-      findsOneWidget,
-    );
+    expect(sheet, findsNothing);
+    expect(find.text('账户信息已保存至哔哩哔哩Pro'), findsOneWidget);
+    expect(await readBilibiliProCredentials(), {
+      'cookie': 'SESSDATA=test-session; DedeUserID=123',
+    });
   });
 
   testWidgets('新装时 MusicFree 自带音源默认启用且可停用', (tester) async {
@@ -201,4 +202,18 @@ void main() {
     await tester.pump(const Duration(seconds: 3));
     await tester.pumpAndSettle();
   });
+}
+
+class _TestBilibiliQrLogin extends BilibiliQrLogin {
+  const _TestBilibiliQrLogin();
+
+  @override
+  Future<BilibiliQrCode> generate() async =>
+      (key: 'test-key', url: 'https://account.bilibili.com/test');
+
+  @override
+  Future<BilibiliQrResult> poll(String key) async => (
+    status: BilibiliQrStatus.confirmed,
+    cookie: 'SESSDATA=test-session; DedeUserID=123',
+  );
 }

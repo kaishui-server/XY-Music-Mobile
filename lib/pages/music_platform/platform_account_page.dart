@@ -94,7 +94,7 @@ class _BilibiliCard extends ConsumerWidget {
         hasCookie
             ? '哔哩哔哩 Pro 已保存登录信息'
             : supportsBilibiliWebLogin
-            ? '在网页选择扫码、短信或密码登录'
+            ? '支持扫码、短信或密码登录'
             : '可在哔哩哔哩 Pro 用户变量中填写 Cookie',
         style: const TextStyle(fontSize: 13),
       ),
@@ -114,18 +114,13 @@ class _BilibiliCard extends ConsumerWidget {
   }
 
   Future<void> _login(BuildContext context) async {
-    final method = await showModalBottomSheet<BilibiliLoginMethod>(
+    final saved = await showModalBottomSheet<bool>(
       context: context,
       useRootNavigator: true,
       isScrollControlled: true,
+      useSafeArea: true,
       showDragHandle: true,
-      builder: (_) => const _BilibiliLoginSheet(),
-    );
-    if (method == null || !context.mounted) return;
-    final saved = await Navigator.of(context, rootNavigator: true).push(
-      XyAnimatedPageRoute<bool>(
-        builder: (_) => BilibiliLoginPage(method: method),
-      ),
+      builder: (_) => const BilibiliLoginSheet(),
     );
     if (context.mounted && saved == true) {
       XyNotice.show(
@@ -167,49 +162,6 @@ class _BilibiliCard extends ConsumerWidget {
         XyNotice.show(context, message: '暂时无法清除哔哩哔哩登录信息');
       }
     }
-  }
-}
-
-class _BilibiliLoginSheet extends StatefulWidget {
-  const _BilibiliLoginSheet();
-
-  @override
-  State<_BilibiliLoginSheet> createState() => _BilibiliLoginSheetState();
-}
-
-class _BilibiliLoginSheetState extends State<_BilibiliLoginSheet> {
-  BilibiliLoginMethod _method = BilibiliLoginMethod.qr;
-
-  @override
-  Widget build(BuildContext context) {
-    return SafeArea(
-      top: false,
-      minimum: const EdgeInsets.fromLTRB(20, 0, 20, 16),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text('登录哔哩哔哩', style: Theme.of(context).textTheme.titleLarge),
-          const SizedBox(height: 16),
-          SegmentedButton<BilibiliLoginMethod>(
-            showSelectedIcon: false,
-            segments: [
-              for (final method in BilibiliLoginMethod.values)
-                ButtonSegment(value: method, label: Text(method.label)),
-            ],
-            selected: {_method},
-            onSelectionChanged: (methods) {
-              setState(() => _method = methods.single);
-            },
-          ),
-          const SizedBox(height: 16),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(_method),
-            child: const Text('登录'),
-          ),
-        ],
-      ),
-    );
   }
 }
 
