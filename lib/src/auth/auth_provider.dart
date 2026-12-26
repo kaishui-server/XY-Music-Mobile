@@ -404,7 +404,8 @@ class AuthNotifier extends SafeStateNotifier<AuthState> {
     );
     final j = jsonDecode(res) as Map<String, dynamic>;
     final code = (j['code'] as num?)?.toInt() ?? -1;
-    if (code == 401) {
+    // 登录请求的 401 表示服务端拒绝了这次登录，保留服务端的具体提示。
+    if (code == 401 && action != 'user_login') {
       // 登录态失效（token 过期/服务端重置）：清空本地登录态，
       // 引导用户重新登录，避免后续请求持续 401。
       await authClearCredentials(dataDir: dir);
