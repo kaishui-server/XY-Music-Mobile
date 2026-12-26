@@ -100,8 +100,8 @@ function media(result) {
 }
 
 async function searchBase(keyword, page, searchType) {
+  // 关键词搜索是公开查询，不依赖收藏夹的账号会话。
   const options = {
-    authenticated: true,
     timeout: 8000,
     params: {
       keyword,
@@ -490,13 +490,13 @@ module.exports = {
   id: "bilibili-home-complete",
   platform: "哔哩哔哩Pro",
   appVersion: ">=0.0",
-  version: "1.0.16",
+  version: "1.0.17",
   author: "XYMusic-Firefox",
   remark: "更强的哔哩哔哩插件，支持获取作者完整作品、合集、系列、视频，支持导入收藏夹。音乐交流群656117919",
   cacheControl: "no-cache",
   userVariables: [
-    { key: "cookie", name: "B 站 Cookie", hint: "选填。填写自己账号的完整 Cookie，优先于 SESSDATA。" },
-    { key: "sessdata", name: "B 站 SESSDATA", hint: "选填。只填写自己账号的 SESSDATA 即可，留空时可匿名使用。" },
+    { key: "cookie", name: "B 站 Cookie", hint: "导入收藏夹时使用。选填自己账号的完整 Cookie，优先于 SESSDATA。" },
+    { key: "sessdata", name: "B 站 SESSDATA", hint: "导入收藏夹时使用。只填写自己账号的 SESSDATA 也可以。" },
   ],
   primaryKey: ["id", "aid", "bvid", "cid"],
   srcUrl: "https://raw.githubusercontent.com/kaishui-server/Bilibili-Pro/main/index.js",

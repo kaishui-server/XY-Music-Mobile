@@ -53,7 +53,7 @@ void main() {
     expect(results.single.title, '测试视频');
   });
 
-  test('自带音源仅读取本机凭据，清空后恢复匿名搜索', () async {
+  test('登录后公开视频和 UP 主仍可搜索，收藏夹按需使用本机会话', () async {
     SharedPreferences.setMockInitialValues({});
     final directory = await Directory.systemTemp.createTemp('xy-built-in-test');
     addTearDown(() => directory.delete(recursive: true));
@@ -63,40 +63,75 @@ void main() {
       ],
     );
     addTearDown(container.dispose);
-    await saveBilibiliProCredentials({'sessdata': 'mock-session'});
+
+    const session = 'SESSDATA=test%2Csession; DedeUserID=42';
+    await saveBilibiliProCredentials({'cookie': session});
     final prefs = await SharedPreferences.getInstance();
     expect(readPluginUserVariables(prefs), isEmpty);
-    final cookies = <String?>[];
-    final runtime = PluginRuntimeService(
-      httpClient: MockClient((request) async {
-        expect(request.url.host, 'api.bilibili.com');
-        expect(request.url.path, '/x/web-interface/search/type');
-        cookies.add(request.headers['cookie']);
-        return http.Response('{"code":0,"data":{"result":[]}}', 200);
-      }),
-    );
+
+    final favoriteCookies = <String?>[];
+    final searchTypes = <String?>[];
+    final client = MockClient((request) async {
+      expect(request.url.host, 'api.bilibili.com');
+      final cookie = request.headers['cookie'];
+      switch (request.url.path) {
+        case '/x/web-interface/search/type':
+          if (cookie != null) {
+            return http.Response('{"code":-101,"message":"会话无效"}', 200);
+          }
+          final type = request.url.queryParameters['search_type'];
+          searchTypes.add(type);
+          final result = type == 'bili_user'
+              ? {'mid': 42, 'uname': '测试作者'}
+              : {'aid': 11, 'title': '公开视频'};
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode({
+                'code': 0,
+                'data': {
+                  'result': [result],
+                },
+              }),
+            ),
+            200,
+          );
+        case '/x/v3/fav/resource/list':
+          favoriteCookies.add(cookie);
+          return http.Response.bytes(
+            utf8.encode(
+              '{"code":0,"data":{"info":{"title":"收藏夹"},"has_more":false,'
+              '"medias":[{"id":11,"type":2,"title":"收藏视频"}]}}',
+            ),
+            200,
+          );
+        default:
+          fail('意外请求 ${request.url.path}');
+      }
+    });
+    final runtime = PluginRuntimeService(httpClient: client);
     addTearDown(runtime.dispose);
-    final authenticated = await container.read(
+    final loggedIn = (await container.read(
       enabledMusicPluginsProvider.future,
-    );
-    await runtime.search(authenticated.single, '测试');
-    expect(cookies, ['SESSDATA=mock-session']);
+    )).single;
+    expect((await runtime.search(loggedIn, '测试')).single.title, '公开视频');
+    expect((await runtime.searchArtists(loggedIn, '测试')).single.title, '测试作者');
+    expect(searchTypes, ['video', 'bili_user']);
+    expect((await runtime.importPlaylist(loggedIn, '1052622027')).name, '收藏夹');
 
     await saveBilibiliProCredentials({});
     container.invalidate(enabledMusicPluginsProvider);
-    final anonymous = await container.read(enabledMusicPluginsProvider.future);
-    final anonymousRuntime = PluginRuntimeService(
-      httpClient: MockClient((request) async {
-        expect(request.url.path, '/x/web-interface/search/type');
-        cookies.add(request.headers['cookie']);
-        return http.Response('{"code":0,"data":{"result":[]}}', 200);
-      }),
+    final loggedOut = (await container.read(
+      enabledMusicPluginsProvider.future,
+    )).single;
+    // 退出账号后，页面会重建插件运行时并重新加载插件变量。
+    final loggedOutRuntime = PluginRuntimeService(httpClient: client);
+    addTearDown(loggedOutRuntime.dispose);
+    expect(
+      (await loggedOutRuntime.importPlaylist(loggedOut, '1052622027')).name,
+      '收藏夹',
     );
-    addTearDown(anonymousRuntime.dispose);
-    await anonymousRuntime.search(anonymous.single, '匿名测试');
-    expect(cookies, ['SESSDATA=mock-session', null]);
+    expect(favoriteCookies, [session, null]);
   });
-
   group('B 站公开关键词搜索', () {
     const plugin = EnabledMusicPlugin(
       id: bilibiliProPluginId,
