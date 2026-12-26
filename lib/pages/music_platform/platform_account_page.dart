@@ -8,7 +8,10 @@ import 'package:qr_flutter/qr_flutter.dart';
 
 import '../../src/music_platform/platform_api.dart';
 import '../../src/music_platform/platform_session.dart';
+import '../../src/plugins/bilibili_pro_credentials.dart';
+import '../../src/plugins/plugin_runtime.dart';
 import '../../src/widgets/top_notice.dart';
+import 'bilibili_login_page.dart';
 import 'web_login_page.dart';
 import '../../src/navigation/animated_page_route.dart';
 
@@ -45,7 +48,7 @@ class PlatformAccountPage extends ConsumerWidget {
         ),
         children: [
           Text(
-            '登录后可拉取该账号的在线歌单并导入到本地。',
+            '登录后可导入在线歌单，哔哩哔哩账号用于哔哩哔哩 Pro。',
             style: TextStyle(
               fontSize: 13,
               color: Theme.of(context).colorScheme.onSurfaceVariant,
@@ -54,6 +57,156 @@ class PlatformAccountPage extends ConsumerWidget {
           const SizedBox(height: 12),
           for (final platform in MusicPlatform.values)
             _PlatformCard(platform: platform, account: accounts[platform]),
+          const _BilibiliCard(),
+        ],
+      ),
+    );
+  }
+}
+
+class _BilibiliCard extends ConsumerWidget {
+  const _BilibiliCard();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final configured = ref.watch(bilibiliLoginConfiguredProvider);
+    final hasCookie = configured.valueOrNull ?? false;
+    final scheme = Theme.of(context).colorScheme;
+    return ListTile(
+      tileColor: scheme.surfaceContainerLow,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      contentPadding: const EdgeInsets.all(14),
+      leading: Container(
+        width: 46,
+        height: 46,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: const Color(0xFFCF3D73),
+          borderRadius: BorderRadius.circular(14),
+        ),
+        child: const Icon(Icons.live_tv_rounded, color: Colors.white),
+      ),
+      title: const Text(
+        '哔哩哔哩',
+        style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+      ),
+      subtitle: Text(
+        hasCookie
+            ? '哔哩哔哩 Pro 已保存登录信息'
+            : supportsBilibiliWebLogin
+            ? '在网页选择扫码、短信或密码登录'
+            : '可在哔哩哔哩 Pro 用户变量中填写 Cookie',
+        style: const TextStyle(fontSize: 13),
+      ),
+      trailing: hasCookie
+          ? IconButton(
+              tooltip: '退出哔哩哔哩登录',
+              onPressed: () => _removeLogin(context, ref),
+              icon: const Icon(Icons.logout_rounded),
+            )
+          : FilledButton.tonal(
+              onPressed: supportsBilibiliWebLogin && !configured.isLoading
+                  ? () => _login(context)
+                  : null,
+              child: const Text('登录'),
+            ),
+    );
+  }
+
+  Future<void> _login(BuildContext context) async {
+    final method = await showModalBottomSheet<BilibiliLoginMethod>(
+      context: context,
+      useRootNavigator: true,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (_) => const _BilibiliLoginSheet(),
+    );
+    if (method == null || !context.mounted) return;
+    final saved = await Navigator.of(context, rootNavigator: true).push(
+      XyAnimatedPageRoute<bool>(
+        builder: (_) => BilibiliLoginPage(method: method),
+      ),
+    );
+    if (context.mounted && saved == true) {
+      XyNotice.show(
+        context,
+        message: '账户信息已保存至哔哩哔哩Pro',
+        type: XyNoticeType.success,
+      );
+    }
+  }
+
+  Future<void> _removeLogin(BuildContext context, WidgetRef ref) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('退出哔哩哔哩登录'),
+        content: const Text('退出后，哔哩哔哩 Pro 将使用匿名会话。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('退出'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !context.mounted) return;
+    try {
+      await clearBilibiliWebSession();
+      await saveBilibiliProCredentials({});
+      if (!context.mounted) return;
+      ref.invalidate(bilibiliLoginConfiguredProvider);
+      ref.invalidate(pluginRuntimeProvider);
+      ref.invalidate(enabledMusicPluginsProvider);
+    } catch (_) {
+      if (context.mounted) {
+        XyNotice.show(context, message: '暂时无法清除哔哩哔哩登录信息');
+      }
+    }
+  }
+}
+
+class _BilibiliLoginSheet extends StatefulWidget {
+  const _BilibiliLoginSheet();
+
+  @override
+  State<_BilibiliLoginSheet> createState() => _BilibiliLoginSheetState();
+}
+
+class _BilibiliLoginSheetState extends State<_BilibiliLoginSheet> {
+  BilibiliLoginMethod _method = BilibiliLoginMethod.qr;
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      top: false,
+      minimum: const EdgeInsets.fromLTRB(20, 0, 20, 16),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text('登录哔哩哔哩', style: Theme.of(context).textTheme.titleLarge),
+          const SizedBox(height: 16),
+          SegmentedButton<BilibiliLoginMethod>(
+            showSelectedIcon: false,
+            segments: [
+              for (final method in BilibiliLoginMethod.values)
+                ButtonSegment(value: method, label: Text(method.label)),
+            ],
+            selected: {_method},
+            onSelectionChanged: (methods) {
+              setState(() => _method = methods.single);
+            },
+          ),
+          const SizedBox(height: 16),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(_method),
+            child: const Text('登录'),
+          ),
         ],
       ),
     );

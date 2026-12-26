@@ -24,6 +24,7 @@ import '../../src/ui/xy_surface.dart';
 import '../../src/ui/xy_theme.dart';
 import '../../src/widgets/top_notice.dart';
 import '../../src/navigation/sidebar_controller.dart';
+import '../music_platform/music_platform_login_entry.dart';
 
 /// 插件分类：按契约与后端分为四页展示。
 enum _PluginKind {
@@ -952,6 +953,7 @@ class _PluginsNotifier extends AsyncNotifier<List<_PluginInfo>> {
   ) async {
     if (plugin.isBuiltIn) {
       await saveBilibiliProCredentials(values);
+      ref.invalidate(bilibiliLoginConfiguredProvider);
       ref.invalidate(pluginRuntimeProvider);
       ref.invalidate(enabledMusicPluginsProvider);
       return;
@@ -1756,6 +1758,13 @@ class _PluginsPageState extends ConsumerState<PluginsPage> {
                             const _PluginHeroBanner(),
                             const SizedBox(height: 10),
                             const _SecurityNotice(),
+                            const SizedBox(height: 14),
+                            Material(
+                              color: scheme.surfaceContainerLow,
+                              borderRadius: BorderRadius.circular(16),
+                              clipBehavior: Clip.antiAlias,
+                              child: const MusicPlatformLoginEntry(),
+                            ),
                             const SizedBox(height: 14),
                             _InstallPanel(
                               busy: _busy,

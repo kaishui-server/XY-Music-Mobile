@@ -4,7 +4,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:xy_music/pages/music_platform/bilibili_login_page.dart';
+import 'package:xy_music/pages/music_platform/platform_account_page.dart';
 import 'package:xy_music/pages/settings/plugins_page.dart';
 import 'package:xy_music/src/core/db_path.dart';
 import 'package:xy_music/src/plugins/bilibili_pro_credentials.dart';
@@ -15,6 +18,77 @@ void main() {
   final metadata = PluginMetadata.parse(
     File(builtInBilibiliPluginAsset).readAsStringSync(),
   );
+  test('B 站只导入支持的会话 Cookie', () {
+    expect(
+      bilibiliCookieHeader({
+        'SESSDATA': 'example%2Cvalue',
+        'DedeUserID': '123',
+        'bili_jct': 'example-csrf',
+      }),
+      'SESSDATA=example%2Cvalue; DedeUserID=123',
+    );
+    expect(bilibiliCookieHeader({'DedeUserID': '123'}), isNull);
+    expect(bilibiliCookieHeader({'SESSDATA': 'bad; value'}), isNull);
+  });
+
+  testWidgets('插件管理可打开含哔哩哔哩的第三方登录页', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    FlutterSecureStorage.setMockInitialValues({});
+    final router = GoRouter(
+      routes: [
+        GoRoute(path: '/', builder: (_, _) => const PluginsPage()),
+        GoRoute(
+          path: '/account/music-platform',
+          builder: (_, _) => const PlatformAccountPage(),
+        ),
+      ],
+    );
+    addTearDown(router.dispose);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          builtInBilibiliMetadataProvider.overrideWith((ref) async => metadata),
+          appDataDirProvider.overrideWith((ref) async => 'missing-plugin-test'),
+        ],
+        child: MaterialApp.router(routerConfig: router),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final entry = find.text('第三方音乐平台登录');
+    await tester.ensureVisible(entry);
+    await tester.tap(entry);
+    await tester.pumpAndSettle();
+    expect(find.text('第三方音乐平台'), findsOneWidget);
+    expect(find.text('哔哩哔哩'), findsOneWidget);
+    final bilibili = find.ancestor(
+      of: find.text('哔哩哔哩'),
+      matching: find.byType(ListTile),
+    );
+    await tester.ensureVisible(bilibili);
+    await tester.tap(find.descendant(of: bilibili, matching: find.text('登录')));
+    await tester.pumpAndSettle();
+    final sheet = find.byType(BottomSheet);
+    expect(sheet, findsOneWidget);
+    expect(find.byType(BilibiliLoginPage), findsNothing);
+    expect(find.text('扫码登录'), findsOneWidget);
+    expect(find.text('短信登录'), findsOneWidget);
+    expect(find.text('密码登录'), findsOneWidget);
+    await tester.tap(find.text('短信登录'));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<SegmentedButton<BilibiliLoginMethod>>(
+            find.byType(SegmentedButton<BilibiliLoginMethod>),
+          )
+          .selected,
+      {BilibiliLoginMethod.sms},
+    );
+    expect(
+      find.descendant(of: sheet, matching: find.text('登录')),
+      findsOneWidget,
+    );
+  });
+
   testWidgets('新装时 MusicFree 自带音源默认启用且可停用', (tester) async {
     SharedPreferences.setMockInitialValues({});
     const dataDirectory = r'Z:\xymusic-built-in-test-missing';
@@ -103,6 +177,8 @@ void main() {
     );
     await tester.pumpAndSettle();
     final card = find.byKey(const ValueKey(bilibiliProPluginId));
+    await tester.ensureVisible(card);
+    await tester.pumpAndSettle();
     await tester.tap(
       find.descendant(of: card, matching: find.byType(PopupMenuButton<String>)),
     );

@@ -8,7 +8,7 @@ import '../../src/auth/auth_provider.dart';
 import '../../src/core/settings.dart';
 import '../../src/favorites/favorites_provider.dart';
 import '../../src/home/home_providers.dart';
-import '../../src/music_platform/platform_session.dart';
+import '../music_platform/music_platform_login_entry.dart';
 import '../../src/navigation/sidebar_controller.dart';
 import '../../src/playlists/playlists_provider.dart';
 import '../../src/sync/account_cloud_sync.dart';
@@ -767,9 +767,6 @@ class _ProfileView extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final scheme = Theme.of(context).colorScheme;
-    final platformAccounts =
-        ref.watch(musicPlatformSessionsProvider).valueOrNull?.accounts ??
-        const <MusicPlatform, MusicPlatformAccount>{};
     // 「喜欢 / 歌单」数量：都取 XY 现有真实数据，不写死。
     // 喜欢 = 本机收藏路径集合的大小（favoritesProvider）；
     // 歌单 = 本机歌单列表长度（playlistsProvider）。
@@ -782,11 +779,6 @@ class _ProfileView extends ConsumerWidget {
     final stats = ref.watch(homeStatisticsProvider).valueOrNull;
     final listenSeconds = stats?.listenDuration;
     final listenDays = stats?.listenDays;
-    // 第三方平台登录行的副标题：汇总已登录的平台（原有逻辑）。
-    final loggedInPlatforms = MusicPlatform.values
-        .where((platform) => platformAccounts[platform] != null)
-        .map((platform) => platform.label)
-        .join('、');
     // 底部留白计入悬浮底栏与系统安全区（Shell 已把二者注入
     // MediaQuery.padding.bottom），避免退出登录按钮被底栏遮挡。
     return ListView(
@@ -851,12 +843,7 @@ class _ProfileView extends ConsumerWidget {
         _ProfileCardGroup(
           title: '账号',
           children: [
-            _ProfileEntryRow(
-              icon: Icons.library_music_rounded,
-              title: '第三方平台登录',
-              subtitle: loggedInPlatforms.isEmpty
-                  ? '网易云音乐、QQ音乐、酷狗音乐'
-                  : '已登录：$loggedInPlatforms',
+            MusicPlatformLoginEntry(
               onTap: (rowContext) =>
                   _openExpandRoute(rowContext, '/account/music-platform'),
             ),
