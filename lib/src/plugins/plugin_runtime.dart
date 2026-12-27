@@ -9630,7 +9630,55 @@ class PluginRuntimeService {
     }
     if (!_isHttpUrl(normalized)) return '';
     normalized = _stripBilibiliImageTransform(normalized);
+    normalized = _upgradeKugouCoverSize(normalized);
     return _withNeteaseCoverScale(normalized);
+  }
+
+  /// 酷狗已知封面尺寸档（`imge.kugou.com/stdmusic/240/<日期>/<文件>`）。
+  static const Set<int> _kugouCoverSizeSteps = {
+    100,
+    120,
+    150,
+    200,
+    240,
+    300,
+    400,
+    480,
+    500,
+    600,
+    700,
+    800,
+    1000,
+  };
+
+  static final RegExp _kugouDateSegment = RegExp(r'^\d{8}$');
+
+  /// 与 cover_image.dart 的 _upgradeKugouCoverSize 一致：酷狗图床把尺寸
+  /// 编进路径，导入 / 平台歌单接口此前把 `{size}` 占位固定填成 240（歌曲级
+  /// 400 / 480），在线搜索结果则是 800 级。这里把低于 800 的尺寸档抬到
+  /// 800，让导入歌单与在线搜索取同一档高清封面。尺寸档必须命中已知档位
+  /// 且后一段是 8 位日期才改写，避免把路径里的 ID 段误当尺寸。
+  static String _upgradeKugouCoverSize(String url) {
+    final uri = Uri.tryParse(url);
+    if (uri == null || !uri.hasScheme || uri.host.isEmpty) return url;
+    final host = uri.host.toLowerCase();
+    final isKugouCdn =
+        host == 'imge.kugou.com' ||
+        host.endsWith('.kugou.com') ||
+        host.endsWith('.kgimg.com');
+    if (!isKugouCdn) return url;
+    final segments = uri.pathSegments;
+    if (segments.length < 4) return url;
+    final sizeIndex = segments.length - 3;
+    final size = int.tryParse(segments[sizeIndex]);
+    if (size == null ||
+        size >= 800 ||
+        !_kugouCoverSizeSteps.contains(size)) {
+      return url;
+    }
+    if (!_kugouDateSegment.hasMatch(segments[sizeIndex + 1])) return url;
+    final upgraded = List<String>.of(segments)..[sizeIndex] = '800';
+    return uri.replace(pathSegments: upgraded).toString();
   }
 
   /// Bilibili 图床（hdslb.com/biliimg.com）会在 /bfs/ 路径尾部追加
@@ -9659,7 +9707,9 @@ class PluginRuntimeService {
   }
 
   /// 与 cover_image.dart 的 normalizeCoverImageUrl 一致：网易云 CDN 封面
-  /// 统一追加官方缩放参数，避免大原图超过 Rust 图片代理 5MB 上限。
+  /// 统一追加官方缩放参数，避免大原图超过 Rust 图片代理 5MB 上限。已有
+  /// `param`（旧数据 / 插件写死的 120y120、300y300 等小图）短边不足 800
+  /// 时同样抬到 800y800，超过 800 的高清地址保持原样。
   static String _withNeteaseCoverScale(String url) {
     final uri = Uri.tryParse(url);
     if (uri == null) return url;
@@ -9667,7 +9717,14 @@ class PluginRuntimeService {
     if (host != 'music.126.net' && !host.endsWith('.music.126.net')) {
       return url;
     }
-    if (uri.queryParameters.containsKey('param')) return url;
+    final existing = uri.queryParameters['param'];
+    if (existing != null) {
+      final match = RegExp(r'^(\d+)y(\d+)$').firstMatch(existing);
+      if (match == null) return url;
+      final width = int.tryParse(match.group(1) ?? '') ?? 0;
+      final height = int.tryParse(match.group(2) ?? '') ?? 0;
+      if (width >= 800 && height >= 800) return url;
+    }
     final merged = <String, String>{...uri.queryParameters, 'param': '800y800'};
     return uri.replace(queryParameters: merged).toString();
   }

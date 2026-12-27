@@ -207,7 +207,8 @@ class _PlatformPlaylistsPageState
             : 0;
     final duration = durationRaw.toInt();
     var cover = item['cover']?.toString() ?? item['img']?.toString() ?? '';
-    if (cover.contains('{size}')) cover = cover.replaceAll('{size}', '240');
+    // 酷狗图床 {size} 支持到 800；原来填 240，歌单内曲目封面被放大后发糊。
+    if (cover.contains('{size}')) cover = cover.replaceAll('{size}', '800');
     return {
       'id': hash,
       'title': name,

@@ -787,7 +787,9 @@ String normalizeCoverImageUrl(String? imageUrl) {
   if (normalized.startsWith('http://') && !isLocalHost && !keepPlain) {
     normalized = 'https://${normalized.substring(7)}';
   }
-  return _applyNeteaseCoverScale(_stripBilibiliImageTransform(normalized));
+  return _applyNeteaseCoverScale(
+    _upgradeKugouCoverSize(_stripBilibiliImageTransform(normalized)),
+  );
 }
 
 /// Bilibili 图床（hdslb.com/biliimg.com）的 /bfs/ 路径常带
@@ -812,9 +814,57 @@ String _stripBilibiliImageTransform(String url) {
   return uri.replace(path: path.substring(0, atIndex)).toString();
 }
 
+/// 酷狗图床（imge.kugou.com 等）把尺寸编进路径：`stdmusic/240/<日期>/<文件>`。
+/// 旧导入链路 / 平台歌单接口此前把 `{size}` 占位固定填成 240（歌曲级 400 /
+/// 480），这些地址已经随歌单落库，仅修导入逻辑管不到历史数据，因此渲染层
+/// 再兜一层：识别「目录 / 尺寸档 / 8 位日期 / 文件名」结构，把低于 800 的
+/// 尺寸档抬到 800。尺寸档必须命中酷狗已知档位才改写，避免把路径里的 ID 段
+/// 误当尺寸。
+const Set<int> _kKugouCoverSizeSteps = {
+  100,
+  120,
+  150,
+  200,
+  240,
+  300,
+  400,
+  480,
+  500,
+  600,
+  700,
+  800,
+  1000,
+};
+
+final RegExp _kKugouDateSegment = RegExp(r'^\d{8}$');
+
+String _upgradeKugouCoverSize(String url) {
+  final uri = Uri.tryParse(url);
+  if (uri == null || !uri.hasScheme || uri.host.isEmpty) return url;
+  final host = uri.host.toLowerCase();
+  final isKugouCdn =
+      host == 'imge.kugou.com' ||
+      host.endsWith('.kugou.com') ||
+      host.endsWith('.kgimg.com');
+  if (!isKugouCdn) return url;
+  final segments = uri.pathSegments;
+  if (segments.length < 4) return url;
+  final sizeIndex = segments.length - 3;
+  final size = int.tryParse(segments[sizeIndex]);
+  if (size == null || size >= 800 || !_kKugouCoverSizeSteps.contains(size)) {
+    return url;
+  }
+  if (!_kKugouDateSegment.hasMatch(segments[sizeIndex + 1])) return url;
+  final upgraded = List<String>.of(segments)..[sizeIndex] = '800';
+  return uri.replace(pathSegments: upgraded).toString();
+}
+
 /// 网易云 CDN 的 picUrl 指向原始尺寸图片，部分专辑（如「一生一世 影视
 /// 原声带」）原图高达 7MB+：直连加载缓慢，且 Rust 图片代理有 5MB 上限
 /// 会直接拒绝，表现为封面永远不显示。统一追加官方缩放参数。
+///
+/// 地址里已有 `param`（插件 / 旧数据可能写死 120y120、300y300 等小图）
+/// 时，短边不足 800 同样抬到 800y800，超过 800 的高清地址保持原样。
 String _applyNeteaseCoverScale(String url) {
   final uri = Uri.tryParse(url);
   if (uri == null) return url;
@@ -823,7 +873,14 @@ String _applyNeteaseCoverScale(String url) {
     return url;
   }
   final query = uri.queryParameters;
-  if (query.containsKey('param')) return url;
+  final existing = query['param'];
+  if (existing != null) {
+    final match = RegExp(r'^(\d+)y(\d+)$').firstMatch(existing);
+    if (match == null) return url;
+    final width = int.tryParse(match.group(1) ?? '') ?? 0;
+    final height = int.tryParse(match.group(2) ?? '') ?? 0;
+    if (width >= 800 && height >= 800) return url;
+  }
   final merged = <String, String>{...query, 'param': '800y800'};
   return uri.replace(queryParameters: merged).toString();
 }

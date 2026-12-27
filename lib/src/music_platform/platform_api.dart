@@ -1140,7 +1140,9 @@ class KugouApi {
         if (id.isEmpty || name.isEmpty) continue;
         var cover = _text(item['img'] ?? item['pic']);
         if (cover.contains('{size}')) {
-          cover = cover.replaceAll('{size}', '240');
+          // 酷狗图床 {size} 支持到 800（实测 240/400/480/800 均返回真图）。
+          // 原来填 240，歌单封面在列表 48~56 与详情大图上都发糊。
+          cover = cover.replaceAll('{size}', '800');
         }
         playlists.add(
           OnlinePlaylist(

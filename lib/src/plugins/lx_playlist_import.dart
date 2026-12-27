@@ -11,6 +11,15 @@ import 'package:http/http.dart' as http;
 /// `kHostLxSearchSources`（含 qs），需要「可导入歌单平台」时用本常量。
 const kLxSourceIds = ['kw', 'kg', 'tx', 'wy', 'mg'];
 
+/// 歌单导入链路的封面尺寸档（酷狗图床 `{size}` 占位）。
+///
+/// 实测 `imge.kugou.com/stdmusic/{size}/<日期>/<文件>.jpg` 对 100 / 240 /
+/// 300 / 400 / 480 / 800 均返回对应尺寸的真图（800 档约 190KB，远低于
+/// Rust 图片代理 5MB 上限）。此前这里统一填 240，导致导入歌单的封面在
+/// 「歌单详情页头部 124 逻辑像素 × DPR（≥3）」「歌曲列表 48~56」等位置
+/// 被放大，观感明显发糊；而在线搜索结果取到的是 500~800 级，两者不一致。
+const String _kLxCoverSize = '800';
+
 /// 洛雪音源 ID → 展示名。
 ///
 /// 除内置五平台外，订阅源可自行扩展平台（ikun 的 git、lx-cit 的 qs/jo/
@@ -468,7 +477,7 @@ Future<LxPlaylistImportResult> _kgByCode(http.Client client, String id) async {
 
   if (info.isNotEmpty) {
     var cover = _text(info['img_size']);
-    if (cover.contains('{size}')) cover = cover.replaceAll('{size}', '240');
+    if (cover.contains('{size}')) cover = cover.replaceAll('{size}', _kLxCoverSize);
     if (cover.isEmpty) cover = _text(info['img']);
     final meta = (name: _text(info['name']), cover: _normalizeCover(cover));
     final specialId = _text(info['id']);
@@ -735,7 +744,7 @@ Future<LxPlaylistImportResult> _kgByPcShare(
       if (param is Map) {
         name = _text(param['specialname']);
         cover = _normalizeCover(
-          _text(param['imgurl']).replaceAll('{size}', '240'),
+          _text(param['imgurl']).replaceAll('{size}', _kLxCoverSize),
         );
       }
     }
@@ -842,7 +851,7 @@ Future<LxPlaylistImportResult?> _kgFromMPage(
       final declaredTotal = _toInt(listinfo['count']);
       if (declaredTotal > 0 && hashes.length < declaredTotal) return null;
       var cover = _text(listinfo['pic']);
-      if (cover.contains('{size}')) cover = cover.replaceAll('{size}', '240');
+      if (cover.contains('{size}')) cover = cover.replaceAll('{size}', _kLxCoverSize);
       return await _kgSongsFromHashes(
         client,
         name: _text(listinfo['name']),
@@ -1072,7 +1081,9 @@ Future<LxPlaylistImportResult> _kgGatewayDetail(
     if (name.isEmpty) {
       name = _decodeJsName(_text(listInfo['name']));
       var pic = _text(listInfo['pic']);
-      if (pic.contains('{size}')) pic = pic.replaceAll('{size}', '240');
+      if (pic.contains('{size}')) {
+        pic = pic.replaceAll('{size}', _kLxCoverSize);
+      }
       cover = _normalizeCover(pic);
     }
     final songs = data['songs'] is List ? data['songs'] as List : const [];
@@ -1168,7 +1179,9 @@ Future<LxPlaylistImportResult> _kgDetail2(
     }
     if (hashes.isNotEmpty) {
       var cover = _text(info['imgurl']);
-      if (cover.contains('{size}')) cover = cover.replaceAll('{size}', '240');
+      if (cover.contains('{size}')) {
+        cover = cover.replaceAll('{size}', _kLxCoverSize);
+      }
       return await _kgSongsFromHashes(
         client,
         name: _text(info['specialname']),
@@ -1287,11 +1300,11 @@ Future<LxPlaylistImportResult> _kgSongsFromHashes(
         ? Map<String, dynamic>.from(audio['trans_param'] as Map)
         : const <String, dynamic>{};
     var songCover = _normalizeCover(
-      _text(albumInfo['sizable_cover']).replaceAll('{size}', '480'),
+      _text(albumInfo['sizable_cover']).replaceAll('{size}', _kLxCoverSize),
     );
     if (songCover.isEmpty) {
       songCover = _normalizeCover(
-        _text(transParam['union_cover']).replaceAll('{size}', '400'),
+        _text(transParam['union_cover']).replaceAll('{size}', _kLxCoverSize),
       );
     }
     final types = qualityInfo[hash] ?? _kgTypes(audio);
@@ -1498,7 +1511,9 @@ Future<LxPlaylistImportResult> _importTx(http.Client client, String input) async
           : const <String, dynamic>{};
       final albumMid = _text(album['mid']);
       final artwork = albumMid.isNotEmpty
-          ? 'https://y.gtimg.cn/music/photo_new/T002R500x500M000$albumMid.jpg'
+          // 与在线搜索路径（plugin_runtime 的 T002R800x800M000）保持一致，
+          // 原来取 500x500，导入歌单在头部大图上会明显偏糊。
+          ? 'https://y.gtimg.cn/music/photo_new/T002R800x800M000$albumMid.jpg'
           : '';
       final file = item['file'] is Map
           ? Map<String, dynamic>.from(item['file'] as Map)

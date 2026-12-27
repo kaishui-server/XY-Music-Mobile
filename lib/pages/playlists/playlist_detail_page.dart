@@ -742,7 +742,12 @@ Future<void> _editPlaylistCover(
                   maxScale: 5,
                   child: url.startsWith('file://')
                       ? Image.file(File.fromUri(Uri.parse(url)))
-                      : Image.network(url),
+                      // 走统一归一化：HTTP 升级 + 低分辨率尺寸档抬到 800，
+                      // 否则旧歌单里 240 档酷狗封面在大图里被放大明显发糊。
+                      : Image.network(
+                          normalizeCoverImageUrl(url),
+                          headers: coverImageNetworkHeaders(url),
+                        ),
                 ),
               ),
               Positioned(
