@@ -36,8 +36,6 @@ pub struct PitchRateProcessor {
     /// sample_rate 倍率
     rate_multiplier: f32,
 
-    /// inner 是否已 EOF
-    eof: bool,
 }
 
 impl PitchRateProcessor {
@@ -52,7 +50,6 @@ impl PitchRateProcessor {
             active: false,
             sample_rate_mode: false,
             rate_multiplier: 1.0,
-            eof: false,
         }
     }
 
@@ -61,13 +58,11 @@ impl PitchRateProcessor {
         self.channels = channels.max(1);
         self.input_buf.clear();
         self.read_pos = 0.0;
-        self.eof = false;
     }
 
     pub fn reset(&mut self) {
         self.input_buf.clear();
         self.read_pos = 0.0;
-        self.eof = false;
     }
 
     /// 同步参数（每 64 帧由音频线程调用）。
@@ -88,6 +83,9 @@ impl PitchRateProcessor {
 
         let pitch_changed = (pitch - 1.0).abs() >= 0.001;
         let rate_changed = (rate - 1.0).abs() >= 0.001;
+        if self.active && !pitch_changed {
+            self.reset();
+        }
 
         // ================================================================
         // 复现 YinDongMusic Rust 后端行为：
@@ -144,130 +142,81 @@ impl PitchRateProcessor {
         }
     }
 
-    /// 从 inner 读取并填充一帧（channels 个样本）到 out。
-    /// 返回 false 表示 inner 已结束且缓冲已耗尽。
+    /// 从当前 PCM 块产生一帧。块用完后保留未消费的样本和相位，
+    /// 下一块继续插值，避免把块边界当成整首歌的 EOF。
     pub fn fill<I: Iterator<Item = f32>>(&mut self, inner: &mut I, out: &mut [f32]) -> bool {
         let ch = self.channels;
+        if !self.active {
+            for sample in &mut out[..ch] {
+                let Some(input) = inner.next() else { return false };
+                *sample = input;
+            }
+            return true;
+        }
 
-        if !self.active && !self.sample_rate_mode {
-            // 直通
-            for i in 0..ch.min(out.len()) {
-                if let Some(s) = inner.next() {
-                    out[i] = s;
-                } else {
+        let index = self.read_pos.floor() as usize;
+        let needed = (index + 2) * ch;
+        while self.input_buf.len() < needed {
+            let frame_start = self.input_buf.len();
+            for _ in 0..ch {
+                let Some(sample) = inner.next() else {
+                    self.input_buf.truncate(frame_start);
                     return false;
-                }
+                };
+                self.input_buf.push_back(sample);
             }
-            return true;
         }
 
-        if self.sample_rate_mode {
-            // 纯变速变调：样本直通，sample_rate 已调整
-            for i in 0..ch.min(out.len()) {
-                if let Some(s) = inner.next() {
-                    out[i] = s;
-                } else {
-                    return false;
-                }
-            }
-            return true;
+        let fraction = (self.read_pos - index as f64) as f32;
+        for (channel, sample) in out[..ch].iter_mut().enumerate() {
+            let first = self.input_buf[index * ch + channel];
+            let second = self.input_buf[(index + 1) * ch + channel];
+            *sample = first + (second - first) * fraction;
         }
 
-        // 重采样模式：线性插值
-        if !self.eof {
-            self.ensure_input(inner);
-        }
-
-        // 确保有足够输入进行插值（至少 2 帧）
-        let need_frames = (self.read_pos as usize) + 2;
-        if self.input_buf.len() < need_frames * ch {
-            if self.eof {
-                // EOF 且缓冲不足：输出残余并返回 false
-                let idx = self.read_pos as usize;
-                if idx * ch < self.input_buf.len() {
-                    for c in 0..ch.min(out.len()) {
-                        out[c] = self.input_buf.get(idx * ch + c).copied().unwrap_or(0.0);
-                    }
-                } else {
-                    for i in 0..ch.min(out.len()) {
-                        out[i] = 0.0;
-                    }
-                }
-                return false;
-            }
-            // 缓冲不足但未 EOF：输出零（避免卡顿）
-            for i in 0..ch.min(out.len()) {
-                out[i] = 0.0;
-            }
-            return true;
-        }
-
-        // 线性插值生成一个输出帧
-        let idx = self.read_pos.floor() as usize;
-        let frac = (self.read_pos - idx as f64) as f32;
-        for c in 0..ch.min(out.len()) {
-            let s0 = self.input_buf[idx * ch + c];
-            let s1 = self.input_buf[(idx + 1) * ch + c];
-            out[c] = s0 + (s1 - s0) * frac;
-        }
-
-        // 推进读取位置
         self.read_pos += self.ratio;
-
-        // 消费已过输入帧
-        let consumed = self.read_pos.floor() as usize;
-        if consumed > 0 {
-            let to_remove = (consumed * ch).min(self.input_buf.len());
-            for _ in 0..to_remove {
-                self.input_buf.pop_front();
-            }
-            self.read_pos -= consumed as f64;
-        }
-
+        // 升调时可能跳过当前块末尾，保留尚未消费的整帧偏移到下一块。
+        let consumed = (self.read_pos.floor() as usize).min(self.input_buf.len() / ch);
+        drop(self.input_buf.drain(..consumed * ch));
+        self.read_pos -= consumed as f64;
         true
     }
+}
 
-    /// 从 inner 非阻塞增量读取样本补充输入缓冲。
-    /// 按消耗率动态决定读取帧数，避免缓冲耗尽。
-    fn ensure_input<I: Iterator<Item = f32>>(&mut self, inner: &mut I) {
-        if self.eof {
-            return;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render(channels: usize, input: &[f32], block_frames: usize, pitch: f32) -> Vec<f32> {
+        let mut processor = PitchRateProcessor::new(channels as u16, 48_000);
+        processor.update_params(&SoundEffectSettings {
+            pitch_shift: pitch,
+            ..SoundEffectSettings::default()
+        });
+        let mut output = Vec::new();
+        let mut frame = vec![0.0; channels];
+        for block in input.chunks(block_frames * channels) {
+            let mut samples = block.iter().copied();
+            while processor.fill(&mut samples, &mut frame) {
+                output.extend_from_slice(&frame);
+            }
         }
+        output
+    }
 
-        // 消耗率：每输出 1 帧消耗的输入帧数
-        let consumption = self.ratio.max(1.0);
-        let max_per_call = (consumption.ceil() as usize).max(1).min(32);
-
-        // 目标缓冲：至少 read_pos + 2 帧（插值需要 2 帧）
-        let target = (self.read_pos as usize) + 4; // 留余量防抖
-
-        for _ in 0..max_per_call {
-            let need_more = self.input_buf.len() < target * self.channels;
-            if !need_more {
-                break;
-            }
-            // 读取一帧交错样本
-            let mut frame_eof = false;
-            for ci in 0..self.channels {
-                match inner.next() {
-                    Some(s) => {
-                        self.input_buf.push_back(s);
-                    }
-                    None => {
-                        frame_eof = true;
-                        self.input_buf.push_back(0.0);
-                    }
-                }
-                // ci unused warning suppression
-                let _ = ci;
-            }
-            if frame_eof {
-                self.eof = true;
-                // 尾部补零让重采样自然衰减
-                for _ in 0..self.channels * 2 {
-                    self.input_buf.push_back(0.0);
-                }
-                break;
+    #[test]
+    fn pitch_keeps_producing_audio_across_pcm_blocks() {
+        for channels in [1, 2] {
+            let frames = 257;
+            let input: Vec<_> = (0..frames * channels)
+                .map(|i| 0.25 + i as f32 / 4096.0)
+                .collect();
+            for pitch in [75.0, 125.0, 200.0] {
+                let continuous = render(channels, &input, frames, pitch);
+                assert!(!continuous.is_empty());
+                assert!(continuous.iter().all(|sample| *sample >= 0.25));
+                assert_eq!(render(channels, &input, 1, pitch), continuous);
+                assert_eq!(render(channels, &input, 32, pitch), continuous);
             }
         }
     }

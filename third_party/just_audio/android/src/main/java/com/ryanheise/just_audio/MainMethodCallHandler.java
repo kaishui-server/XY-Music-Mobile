@@ -17,6 +17,7 @@ public class MainMethodCallHandler implements MethodCallHandler {
     private final BinaryMessenger messenger;
 
     private final Map<String, AudioPlayer> players = new HashMap<>();
+    private String animeFxParams;
 
     public MainMethodCallHandler(Context applicationContext,
             BinaryMessenger messenger) {
@@ -34,20 +35,27 @@ public class MainMethodCallHandler implements MethodCallHandler {
                 break;
             }
             List<Object> rawAudioEffects = call.argument("androidAudioEffects");
-            players.put(
+            AudioPlayer player = new AudioPlayer(
+                applicationContext,
+                messenger,
                 id,
-                new AudioPlayer(
-                    applicationContext,
-                    messenger,
-                    id,
-                    call.argument("audioLoadConfiguration"),
-                    rawAudioEffects,
-                    call.argument("androidAudioOffloadPreferences"),
-                    call.argument("androidOffloadSchedulingEnabled"),
-		    call.argument("useLazyPreparation")
-                )
+                call.argument("audioLoadConfiguration"),
+                rawAudioEffects,
+                call.argument("androidAudioOffloadPreferences"),
+                call.argument("androidOffloadSchedulingEnabled"),
+                call.argument("useLazyPreparation")
             );
+            player.setAnimeFxParams(animeFxParams);
+            players.put(id, player);
             result.success(null);
+            break;
+        }
+        case "xySetAnimeFx": {
+            animeFxParams = call.argument("params");
+            for (AudioPlayer player : players.values()) {
+                player.setAnimeFxParams(animeFxParams);
+            }
+            result.success(XyAnimeAudioProcessor.AVAILABLE);
             break;
         }
         case "disposePlayer": {

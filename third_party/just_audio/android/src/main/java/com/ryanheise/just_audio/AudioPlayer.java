@@ -9,6 +9,9 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import androidx.media3.common.C;
+import androidx.media3.common.audio.AudioProcessor;
+import androidx.media3.exoplayer.audio.AudioSink;
+import androidx.media3.exoplayer.audio.DefaultAudioSink;
 import androidx.media3.exoplayer.DefaultLivePlaybackSpeedControl;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
@@ -807,10 +810,28 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
         player.prepare();
     }
 
+    private final XyAnimeAudioProcessor animeAudioProcessor = new XyAnimeAudioProcessor();
+
+    void setAnimeFxParams(String params) {
+        animeAudioProcessor.setParams(params);
+    }
+
     private void ensurePlayerInitialized() {
         if (player == null) {
             RenderersFactory renderersFactory = (eventHandler, videoListener, audioListener, textOutput, metadataOutput) -> {
-                Renderer[] defaultRenderers = new DefaultRenderersFactory(context)
+                Renderer[] defaultRenderers = new DefaultRenderersFactory(context) {
+                    @Override
+                    protected AudioSink buildAudioSink(
+                            Context context, boolean enableFloatOutput, boolean enablePlaybackParams) {
+                        if (!XyAnimeAudioProcessor.AVAILABLE) {
+                            return super.buildAudioSink(context, enableFloatOutput, enablePlaybackParams);
+                        }
+                        return new DefaultAudioSink.Builder(context)
+                            .setAudioProcessors(new AudioProcessor[] { animeAudioProcessor })
+                            .setEnableAudioOutputPlaybackParameters(enablePlaybackParams)
+                            .build();
+                    }
+                }
                     .createRenderers(eventHandler, videoListener, audioListener, textOutput, metadataOutput);
                 Renderer[] allRenderers = Arrays.copyOf(defaultRenderers, defaultRenderers.length + 1);
                 allRenderers[defaultRenderers.length] = new ObserverRenderer();

@@ -1334,16 +1334,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       if (speedChanged) {
         unawaited(_applyEffectsSpeedPitch());
       }
-      // DSP 管线出声期间，任何音效修改都重发完整设置到 Rust 侧。
-      if (_dspPipelineActive) {
-        unawaited(_pushDspSoundEffect());
-      } else if (state.isPlaying) {
-        // 管线未出声但正在播放（起播时接管失败/已被看门狗回收）：补一次
-        // 接管。默认接管后正常路径下管线在起播即已激活，此处主要覆盖
-        // 失败冷却过期、源信息晚到等边界，避免整段播放都退回原生输出、
-        // 用户感知「除均衡器/变速变调外全部音效失效」。
-        _scheduleDspTakeover();
-      }
+      unawaited(_syncEffectsOutput(fx));
     });
     // 收藏在播放页/歌曲列表/通知栏任何一处切换时，刷新通知栏收藏
     // 按钮的实心/空心图标（通知栏按钮见 _MediaSessionBridge）。
@@ -2037,54 +2028,90 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
 
   final Ref _ref;
 
-  /// 当前曲目是否需要 DSP 共享模式管线出声。
-  ///
-  /// 参考 XianYu-Music-Mobile：Android 播放默认由 Rust 共享管线出声，
-  /// 保证全部音效（含无原生实现的混响/空间/消人声/低音增强/延迟等）
-  /// 始终生效。接管失败时回退原生输出，不影响正常播放。
+  static const _androidAudioEffectsChannel =
+      MethodChannel('com.ryanheise.just_audio.methods');
+  String? _requestedInlineAnimeParams;
+  Future<bool>? _inlineAnimeConfiguration;
+  bool _inlineAnimeActive = false;
+  int _effectsOutputRevision = 0;
+
+  // 惜梦广场音效本身在 Media3 输出前处理 PCM。叠加仅 Rust 支持的
+  // 应用内混响或空间音效时，整条效果链仍交给共享 DSP，避免重复处理。
+  String? _inlineAnimeParams(EffectsSettings fx) =>
+      fx.hasAnimeEffect &&
+          !fx.bypass &&
+          fx.reverbKind == 'none' &&
+          fx.spatialMode == 'none'
+      ? fx.animeParams
+      : null;
+
+  Future<bool> _configureInlineAnime(String? params) async {
+    try {
+      return await _androidAudioEffectsChannel.invokeMethod<bool>(
+            'xySetAnimeFx',
+            {'params': params},
+          ) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> _syncEffectsOutput(EffectsSettings fx) async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
+    final revision = ++_effectsOutputRevision;
+    final params = _inlineAnimeParams(fx);
+    if (_inlineAnimeConfiguration == null || params != _requestedInlineAnimeParams) {
+      _requestedInlineAnimeParams = params;
+      _inlineAnimeConfiguration = _configureInlineAnime(params);
+    }
+    final configured = await _inlineAnimeConfiguration ?? false;
+    if (revision != _effectsOutputRevision) return;
+    _inlineAnimeActive = configured && params != null;
+    if (!_requiresSharedDsp(fx)) {
+      _dspTakeoverTimer?.cancel();
+      _dspDeferredTakeoverTimer?.cancel();
+      _pendingDspTakeover = null;
+      await _stopDspPipeline(restoreAfterStop: true);
+    } else if (_dspPipelineActive) {
+      await _pushDspSoundEffect();
+    } else if (state.isPlaying) {
+      _scheduleDspTakeover();
+    }
+  }
+
+  bool _requiresSharedDsp(EffectsSettings? fx) {
+    if (fx == null || (_inlineAnimeActive && _inlineAnimeParams(fx) != null)) {
+      return false;
+    }
+    // 变速和变调已有播放器自己的 PCM 处理。仅在需要完整音效链时
+    // 启动共享 DSP，单独拖动音调不切换出声的播放器。
+    return fx.equalizerEnabled ||
+        fx.reverbKind != 'none' ||
+        fx.spatialMode != 'none' ||
+        fx.hasAnimeEffect;
+  }
+
   bool _dspWanted(String itemPath) {
-    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return false;
-    // B 站视频歌曲走视频伴音 + 静音时钟桥接，管线不参与。
-    if (_videoMediaBridgeActive) return false;
-    // A6：音效全关时直接走原生输出。用户预期「关掉音效=听原声」，而默认
-    // 接管会让 PCM 仍然过一遍 Rust 音效链（即使参数全默认，链路本身也
-    // 不等价于原生输出），还多一次 AAudio 建流 + 双轨拉流。仅在
-    // effectsProvider 已就绪时据此跳过（首次冷启未加载时不误伤默认接管）；
-    // 均衡器/变速变调/混响/空间/anime 任一开启仍照旧接管。
-    final fxState = _ref.read(effectsProvider).valueOrNull;
-    if (fxState != null && !fxState.hasActiveEffects) {
+    if (kIsWeb ||
+        defaultTargetPlatform != TargetPlatform.android ||
+        _videoMediaBridgeActive) {
+      return false;
+    }
+    if (!_requiresSharedDsp(_ref.read(effectsProvider).valueOrNull)) {
       if (_dspEffectsOffLogPath != itemPath) {
         _dspEffectsOffLogPath = itemPath;
-        playbackChainLog('[DSP] 音效全关，跳过接管，走原生输出: $itemPath');
+        playbackChainLog('[DSP] 使用播放器 PCM 输出: $itemPath');
       }
       return false;
     }
-    // 参考 XianYu-Music-Mobile：Android 播放默认由 Rust 共享模式 DSP 管线
-    // 出声，而非「只在开启高级音效时按需接管」。
-    //
-    // 原按需接管存在链路脆弱点：只要接管未能成功（effectsProvider 尚未
-    // 就绪、60s 失败冷却、源信息时序错位等），播放就静默回退到原生输出，
-    // 而原生路径只能覆盖 5 段映射 EQ + 响度增益 + setSpeed/setPitch，
-    // 混响/空间/消人声/低音增强/延迟等「无原生实现」的音效全部失效——
-    // 用户感知即「除均衡器和变速变调外其他音效失效」。
-    //
-    // 改为默认接管后，全音效链始终生效；接管失败由 [_startDspPipeline]
-    // 记 60s 冷却并回退原生输出（静音时钟音量恢复），不影响正常播放。
-    // content:// 等无直读地址的源由 [_startDspPipeline] 内部兜底为原生输出。
-    //
-    // 在线流也纳入接管（5566）：此前在线流恒走原生输出，anime 音效
-    // （仅存在于 Rust DSP 管线）对在线歌完全无效——用户反馈「打开音效
-    // 听不出变化」的根因之一。策略：起播仍走 ExoPlayer（满带宽缓冲），
-    // just_audio ready 后延迟 3s 再接管（见 [_scheduleDeferredDspTakeover]），
-    // 接管瞬间时钟静音、管线从当前进度位置拉流追实时——切换有短促
-    // 静音窗口，属预期行为；接管失败仍走 60s 冷却回退原生输出。
     if (_dspStreamUrl != null) {
       // A4：同一在线流只登记一次（本方法被延迟接管、看门狗、音效防抖
       // 多处调用，逐次打印会把链路日志刷成噪音，掩盖真正的失败点）。
       final logUrl = _dspStreamUrl;
       if (_dspTakeoverLogUrl != logUrl) {
         _dspTakeoverLogUrl = logUrl;
-        playbackChainLog('[DSP] 在线流纳入接管（延迟3s）: $logUrl');
+        playbackChainLog('[DSP] 在线流延迟接管: $logUrl');
       }
     }
     return true;
@@ -2235,7 +2262,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     await _alignPipelineAndFadeIn(requestId, itemPath);
   }
 
-  /// 接管收尾：轮询管线真实播放位置追上时钟进度（≤1.5s）后执行 B6
+  /// 接管收尾：等待管线播放位置追上时钟，再切换输出。
   /// 交叉淡变（管线 0→目标音量、时钟 目标→0）完成接管。
   ///
   /// 【回跳修复】seekUsbExclusive 只是下发命令、立即返回：音频线程收到
@@ -2257,7 +2284,8 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
         isPlaying: state.isPlaying,
       );
     } catch (_) {}
-    while (waitedMs < 8000 && requestId == _playRequestId) {
+    while (waitedMs < 8000 && requestId == _playRequestId &&
+        _dspPipelineActive && _dspWanted(itemPath)) {
       await Future<void>.delayed(const Duration(milliseconds: 200));
       waitedMs += 200;
       double pipelinePos;
@@ -2266,11 +2294,11 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       } catch (_) {
         break; // 管线线程已退出：交给看门狗/失败冷却路径处理
       }
-      // ≤0.3s 才算对齐：接管残差直接决定整曲「歌词领先/落后声音」的量级
-      // （残差会被时钟与音频的系统性偏差放大到所有直读者）。Rust 侧位置
-      // 已改为「出声口径」（扣掉流缓冲内待播帧），这里再收一档，容差从
-      // 早期 1.5s → 0.6s 继续收紧到 0.3s。
-      if ((pipelinePos - state.position).abs() <= 0.3) {
+      // 对齐用原生播放器当前位置，避开 UI 更新的采样延迟。
+      // 允许少量设备缓冲差异，接管后的逐字歌词直接跟 DSP 的出声位置。
+      final clockPos = _player.position.inMilliseconds / 1000.0;
+      if (pipelinePos.isFinite && pipelinePos >= 0 &&
+          (pipelinePos - clockPos).abs() <= 0.45) {
         aligned = true;
         break;
       }
@@ -2289,6 +2317,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     if (requestId != _playRequestId || state.current?.path != itemPath) {
       return;
     }
+    if (!_dspPipelineActive || !_dspWanted(itemPath)) return;
     if (!aligned) {
       playbackChainLog(
         '[DSP] 管线进度对齐超时（seeks=$seeks），放弃接管保持原生输出（避免回跳）',
@@ -2310,15 +2339,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     unawaited(_setClockCaptureExcluded(true));
     await _crossFadeTakeoverVolume();
     _posHook('接管翻转为出声');
-    // 接管瞬间立刻把 UI 位置对齐到管线位置：泵每 250ms 一拍，若等下一拍
-    // 再同步，接管残差（≤0.3s）会在这段时间里表现为「歌词先走、声音后到」。
-    try {
-      final pipelinePos = await getUsbExclusivePositionSecs();
-      if (_dspPipelineActive && (pipelinePos - state.position).abs() > 0.05) {
-        _posHook('接管-UI对齐管线', pipelinePos: pipelinePos);
-        state = state.copyWith(position: pipelinePos);
-      }
-    } catch (_) {}
+    await _syncPositionFromDspPipeline();
   }
 
   /// B6：接管音量交叉淡变（6 步 × 20ms）。任一路下发失败立即落到终态，
@@ -2329,7 +2350,9 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     try {
       for (var i = 1; i <= steps; i++) {
         final t = i / steps;
+        if (!_dspOwnsAudible || !_dspPipelineActive) return;
         await setUsbExclusiveVolume(volume: target * t);
+        if (!_dspOwnsAudible || !_dspPipelineActive) return;
         // 走串行通道：与淡化帧共用一条下发队列，避免陈旧帧反超把时钟
         // 留在非 0 音量（与管线同时出声）或留在 0（真·静音）。
         await _clockVolumeWriter.write(target * (1 - t));
@@ -2341,6 +2364,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       try {
         await setUsbExclusiveVolume(volume: target);
       } catch (_) {}
+      if (!_dspOwnsAudible || !_dspPipelineActive) return;
       try {
         await _clockVolumeWriter.write(0.0);
       } catch (_) {}
@@ -2354,6 +2378,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     required bool isPlaying,
     bool startMuted = false,
   }) async {
+    if (!_dspWanted(itemPath)) return false;
     // A3：冷却按失败原因分类，且只压制「同一首、同一次起播请求」的重复
     // 重建。原实现成功与否都记 60s 一刀切冷却且与请求无关，一次瞬时
     // 失败（OpenSL 资源占用、建流超时）会让整首歌甚至切歌后 60s 内
@@ -2440,6 +2465,10 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
           await Future<void>.delayed(const Duration(milliseconds: 400));
         }
       }
+      if (!_dspWanted(itemPath)) {
+        await stopUsbExclusivePlayback();
+        return false;
+      }
       _dspPipelineActive = true;
       _dspPipelinePath = itemPath;
       _dspPipelinePlaying = isPlaying;
@@ -2513,8 +2542,10 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
 
   /// 停止 DSP 管线（just_audio 进入 idle 时由 playerStateStream 触发，
   /// 覆盖切歌/停止/换源等所有路径）。
-  Future<void> _stopDspPipeline() async {
-    if (!_dspPipelineActive) return;
+  Future<void> _stopDspPipeline({bool restoreAfterStop = false}) async {
+    if (!_dspPipelineActive && !(restoreAfterStop && _dspOwnsAudible)) {
+      return;
+    }
     _dspPipelineActive = false;
     _dspPipelinePath = null;
     _dspPipelinePlaying = false;
@@ -2525,6 +2556,12 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     _stopDspWatchdog();
     // B1：管线已停，饥饿轮询随之停止。
     _stopBufferedStarvationMonitor();
+    if (restoreAfterStop) {
+      // 切回内联音效：释放已经出声的轨，再抬升播放器音量。
+      try {
+        await stopUsbExclusivePlayback();
+      } catch (_) {}
+    }
     try {
       // 放弃接管/回收时必须把出声权交还时钟：管线停止后若时钟仍被静音，
       // 用户听到的是无声（对齐超时→停管线的路径此前漏了这一步，是 vivo
@@ -2532,6 +2569,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       // _writeClockVolume 此刻必然写时钟而非管线。
       await _writeClockVolume();
     } catch (_) {}
+    if (restoreAfterStop) return;
     try {
       await stopUsbExclusivePlayback();
     } catch (_) {}
@@ -4542,17 +4580,30 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     return pitch.clamp(0.5, 2.0);
   }
 
-  /// 应用合成速度/变调到音频播放器（视频走自身倍速状态，不叠加变调）。
-  Future<void> _applyEffectsSpeedPitch() async {
-    try {
-      await _player.setSpeed(_combinedEffectsSpeed());
-      await _player.setPitch(_combinedEffectsPitch());
-    } catch (error) {
-      // 部分平台（如 Windows）不支持 setPitch：速度仍生效，变调忽略。
-      debugPrint('音效变速变调应用失败：$error');
-    }
-  }
+  Future<void> _effectsPlaybackParams = Future<void>.value();
+  int _effectsPlaybackParamsRevision = 0;
 
+  /// 连续拖动滑条时跳过已经过期的设置，避免旧参数在切歌或重建后落地。
+  Future<void> _applyEffectsSpeedPitch() {
+    final revision = ++_effectsPlaybackParamsRevision;
+    _effectsPlaybackParams = _effectsPlaybackParams.then((_) async {
+      if (revision != _effectsPlaybackParamsRevision) return;
+      final player = _player;
+      final speed = _combinedEffectsSpeed();
+      final pitch = _combinedEffectsPitch();
+      try {
+        if (player.speed != speed) await player.setSpeed(speed);
+        if (revision != _effectsPlaybackParamsRevision ||
+            !identical(player, _player)) {
+          return;
+        }
+        if (player.pitch != pitch) await player.setPitch(pitch);
+      } catch (error) {
+        debugPrint('音效变速变调应用失败：$error');
+      }
+    });
+    return _effectsPlaybackParams;
+  }
   // 音频中断由本类按设置处理：开启“不中断”时忽略其他应用的音频焦点
   // 中断，避免 just_audio 默认行为直接暂停当前歌曲。
   // 均衡器音效经 xyAndroidEqualizer 门面驱动真实平台播放器上的原生
@@ -4830,6 +4881,8 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
         unawaited(_player.pause());
       });
     }
+    final fx = _ref.read(effectsProvider).valueOrNull;
+    if (fx != null) await _syncEffectsOutput(fx);
     _attachPlayerStreams();
     _startPlayerHeartbeat();
     await _restoreSession();
@@ -4966,7 +5019,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
   /// >0.35s 时把时钟直接 seek 回音频位置（直呼 _player.seek 不经过公开
   /// seek 包装，不会反噬管线触发重拉），限频 2s/次防 seek 风暴。
   ///
-  /// 阈值从 0.6s 收紧到 0.35s：与接管对齐容差（0.3s）同量级。0.6s 时
+  /// 阈值从 0.6s 收紧到 0.35s：与接管对齐容差同量级。0.6s 时
   /// 残差 0.35~0.6s 的曲目永远不会被校正，而这个量级的偏差在中文歌词
   /// 上正好是「整句差半个字」的显著不同步。
   DateTime? _lastClockAlignAt;
@@ -5053,7 +5106,10 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
         return;
       }
       await _refreshDspOutputLatency();
-      if (requestId != _playRequestId || _isPreparingTrackPosition) return;
+      if (requestId != _playRequestId || _isPreparingTrackPosition ||
+          !_dspOwnsAudible || !_dspPipelineActive || !state.isPlaying) {
+        return;
+      }
       final latency = _dspOutputLatencySecs ?? 0.0;
       // 出声时间（耳中/歌词应卡的时间点）= 管线提交位置 − 输出延迟。
       // 不补偿的话音效听感恒落后歌词几百毫秒（录屏里原声轨与音效轨的
@@ -7245,21 +7301,8 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
         _resetTransitionGain('续播定位', applyVolume: false);
       }
       await _writeClockVolume();
-      // 新音源的原生参数默认为 1，有变速或变调时才需要重放。
-      final speed = _combinedEffectsSpeed();
-      if (speed != 1.0 || _player.speed != 1.0) {
-        await _player.setSpeed(speed);
-        if (requestId != _playRequestId) return;
-      }
-      final pitch = _combinedEffectsPitch();
-      if (pitch != 1.0 || _player.pitch != 1.0) {
-        try {
-          await _player.setPitch(pitch);
-        } catch (_) {
-          // 平台不支持变调：忽略，速度仍生效。
-        }
-        if (requestId != _playRequestId) return;
-      }
+      await _applyEffectsSpeedPitch();
+      if (requestId != _playRequestId) return;
       // 恢复会话后重试起播：先把播放器定位到记录的进度再起播，否则会从
       // 0 开始，用户感受为“记不住上次播放位置”。普通切歌 resumeSecs 为 0，
       // 但开启自定义播放区间（跳过头部）时 startSecs 会定位到头部之后。
@@ -11079,7 +11122,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     );
     state = state.copyWith(playbackSpeed: normalized);
     try {
-      await _player.setSpeed(_combinedEffectsSpeed());
+      await _applyEffectsSpeedPitch();
       // 管线变速合成随档位变化，静音时钟与出声侧保持同速。
       unawaited(_pushDspSoundEffect());
       final video = VideoPlaybackSession.isFor(state.current?.path)
@@ -11514,6 +11557,8 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
 
   @override
   void dispose() {
+    _effectsOutputRevision++;
+    _effectsPlaybackParamsRevision++;
     _flushCurrentPlaybackStats();
     // 销毁前尽力落库一次（Provider 容器销毁等路径）。_persistSession 内部
     // 已吞掉 ref 已失效的异常，失败不影响后续释放流程。防抖待办的写回

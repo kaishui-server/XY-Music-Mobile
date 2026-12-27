@@ -42,9 +42,16 @@ tasks.withType<JavaCompile>().configureEach {
 android {
     namespace = "com.ryanheise.just_audio"
     compileSdk = 35
+    ndkVersion = "28.2.13676358"
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
 
     defaultConfig {
-        minSdk = 16
+        minSdk = 21
     }
 
     compileOptions {
