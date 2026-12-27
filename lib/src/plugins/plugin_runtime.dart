@@ -11252,11 +11252,28 @@ Future<dynamic> _runPluginWorkerRequest(
   );
 }
 
-// B 站会话只发送至原始 API 地址。
-bool _hasBilibiliApiCookie(http.BaseRequest request) =>
+bool _isBilibiliApiRequest(http.BaseRequest request) =>
     request.url.scheme == 'https' &&
     request.url.host == 'api.bilibili.com' &&
-    request.headers.containsKey('cookie');
+    request.url.port == 443 &&
+    request.url.userInfo.isEmpty;
+
+// B 站会话只发送至原始 API 地址。
+bool _hasBilibiliApiCookie(http.BaseRequest request) =>
+    _isBilibiliApiRequest(request) && request.headers.containsKey('cookie');
+
+// 与哔哩哔哩Pro 的 Axios 超时保持一致，涵盖响应头和正文。
+const _bilibiliAccountLookupTimeout = Duration(seconds: 3);
+const _bilibiliSearchPath = '/x/web-interface/search/type';
+
+bool _isBilibiliAccountLookup(http.BaseRequest request) =>
+    request.method == 'GET' &&
+    _hasBilibiliApiCookie(request) &&
+    const {
+      _bilibiliSearchPath,
+      '/x/web-interface/view',
+      '/x/player/playurl',
+    }.contains(request.url.path);
 
 /// 后台 isolate 不能复用主 isolate 中已经初始化的 Rust 桥，因此直接使用
 /// Dart IO HTTP 客户端。插件响应仍通过 Base64 送进 QuickJS，避免正文中的
@@ -11275,23 +11292,26 @@ class _PluginBackgroundHttpClient extends http.BaseClient {
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
     await _PluginHostThrottle.acquire(request.url.host);
     try {
-      if (request.method == 'GET' &&
-          request.url.scheme == 'https' &&
-          request.url.host == 'api.bilibili.com' &&
-          request.url.path == '/x/web-interface/search/type') {
-        // QuickJS 的 Axios 适配器不会把 timeout 传到 XHR。限制整次
-        // 请求（含响应体），给插件的后两次尝试留出 30 秒调用预算。
+      final timeout = _isBilibiliAccountLookup(request)
+          ? _bilibiliAccountLookupTimeout
+          : request.method == 'GET' &&
+                _isBilibiliApiRequest(request) &&
+                request.url.path == _bilibiliSearchPath
+          ? const Duration(seconds: 8)
+          : null;
+      if (timeout != null) {
+        // QuickJS 的 Axios 适配器不会把 timeout 传给 XHR。
         final abort = Completer<void>();
-        final search = http.AbortableRequest(
+        final boundedRequest = http.AbortableRequest(
           request.method,
           request.url,
           abortTrigger: abort.future,
         )..headers.addAll(request.headers);
-        return await _sendThrottled(search).timeout(
-          const Duration(seconds: 8),
+        return await _sendThrottled(boundedRequest).timeout(
+          timeout,
           onTimeout: () {
             abort.complete();
-            return _syntheticPluginNetworkFailure(request, 'B 站搜索请求超时');
+            return _syntheticPluginNetworkFailure(request, 'B 站请求超时');
           },
         );
       }
@@ -11479,6 +11499,9 @@ class _PluginProxyHttpClient extends http.BaseClient {
       headersJson: jsonEncode(request.headers),
       body: bodyText,
       follow: _hasBilibiliApiCookie(request) ? 0 : 10,
+      timeout: _isBilibiliAccountLookup(request)
+          ? _bilibiliAccountLookupTimeout
+          : const Duration(seconds: 8),
     );
     // 部分运营商网络会劫持明文 HTTP：连接直接失败、超时，或返回
     // text/html 拦截页（荣耀等设备实测）。此时自动改用 HTTPS 重试一次；
@@ -11541,6 +11564,7 @@ class _PluginProxyHttpClient extends http.BaseClient {
     required String headersJson,
     String? body,
     int follow = 10,
+    Duration timeout = const Duration(seconds: 8),
   }) async {
     try {
       final responseJson = await pluginHttpRequestBinary(
@@ -11552,7 +11576,7 @@ class _PluginProxyHttpClient extends http.BaseClient {
         // 起播和它后面的 fallback 源被拖得越久（实测 20s×拦截重试使单
         // 次解析达 40s+，用户全程转圈）。8s 足以覆盖慢速接口，死源由
         // 连接级熔断在首次失败后直接跳过。
-        timeout: BigInt.from(8),
+        timeout: BigInt.from(timeout.inSeconds),
         follow: follow,
       );
       return jsonDecode(responseJson) as Map<String, dynamic>;

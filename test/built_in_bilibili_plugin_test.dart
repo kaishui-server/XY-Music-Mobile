@@ -53,7 +53,7 @@ void main() {
     expect(results.single.title, '测试视频');
   });
 
-  test('登录后公开视频和 UP 主仍可搜索，收藏夹按需使用本机会话', () async {
+  test('登录搜索的超时或会话过期可恢复，收藏夹继续使用本机会话', () async {
     SharedPreferences.setMockInitialValues({});
     final directory = await Directory.systemTemp.createTemp('xy-built-in-test');
     addTearDown(() => directory.delete(recursive: true));
@@ -70,17 +70,20 @@ void main() {
     expect(readPluginUserVariables(prefs), isEmpty);
 
     final favoriteCookies = <String?>[];
-    final searchTypes = <String?>[];
+    final searchRequests = <(String?, String?)>[];
     final client = MockClient((request) async {
       expect(request.url.host, 'api.bilibili.com');
       final cookie = request.headers['cookie'];
       switch (request.url.path) {
         case '/x/web-interface/search/type':
-          if (cookie != null) {
-            return http.Response('{"code":-101,"message":"会话无效"}', 200);
-          }
           final type = request.url.queryParameters['search_type'];
-          searchTypes.add(type);
+          searchRequests.add((type, cookie));
+          if (cookie != null) {
+            if (type == 'video') {
+              return http.Response('{"code":599,"message":"timeout"}', 599);
+            }
+            return http.Response('{"code":-101,"message":"session expired"}', 200);
+          }
           final result = type == 'bili_user'
               ? {'mid': 42, 'uname': '测试作者'}
               : {'aid': 11, 'title': '公开视频'};
@@ -115,7 +118,12 @@ void main() {
     )).single;
     expect((await runtime.search(loggedIn, '测试')).single.title, '公开视频');
     expect((await runtime.searchArtists(loggedIn, '测试')).single.title, '测试作者');
-    expect(searchTypes, ['video', 'bili_user']);
+    expect(searchRequests, [
+      ('video', session),
+      ('video', null),
+      ('bili_user', session),
+      ('bili_user', null),
+    ]);
     expect((await runtime.importPlaylist(loggedIn, '1052622027')).name, '收藏夹');
 
     await saveBilibiliProCredentials({});

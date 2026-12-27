@@ -59,20 +59,48 @@ function accountCookie() {
     : "";
 }
 
-async function request(path, { authenticated = false, ...options } = {}) {
-  const cookie = authenticated ? accountCookie() : "";
-  const response = await axios.get(`${API}${path}`, {
-    timeout: 15000,
-    ...options,
-    ...(cookie ? { headers: { ...options.headers, cookie }, maxRedirects: 0 } : {}),
-  });
-  const body = response.data;
-  if (!body || body.code !== 0) {
-    const error = new Error(body && body.message ? body.message : `Bilibili request failed: ${path}`);
-    error.code = body && body.code;
-    throw error;
+const QUICK_LOOKUPS = new Set([
+  "/x/web-interface/search/type", "/x/web-interface/view", "/x/player/playurl",
+]);
+
+function publicSession() {
+  return { cookie: accountCookie(), canUsePublic: true };
+}
+
+async function request(path, options = {}, session = publicSession()) {
+  async function fetchData(cookie) {
+    const timeout = options.timeout || 15000;
+    const response = await axios.get(`${API}${path}`, {
+      ...options,
+      timeout: cookie && QUICK_LOOKUPS.has(path) ? Math.min(timeout, 3000) : timeout,
+      ...(cookie ? { headers: { ...options.headers, cookie }, maxRedirects: 0 } : {}),
+    });
+    const body = response.data;
+    if (!body || body.code !== 0) {
+      const error = new Error(body && body.message ? body.message : `Bilibili request failed: ${path}`);
+      error.code = body && body.code;
+      error.response = response;
+      throw error;
+    }
+    return body.data;
   }
-  return body.data;
+
+  try {
+    return await fetchData(session.cookie);
+  } catch (error) {
+    const response = error.response;
+    const status = response && response.status;
+    const retryAfter = response && response.headers && response.headers["retry-after"] != null;
+    const invalidSession = status === 401 || Number(error.code) === -101;
+    // XY Music 的 XHR 桥按 JSON code 暴露宿主生成的网络错误。
+    const networkFailure = status === 599 || Number(error.code) === 599 ||
+      error.code === "ECONNABORTED" || error.code === "ETIMEDOUT";
+    if (!session.cookie || !session.canUsePublic || retryAfter || !(invalidSession || networkFailure)) {
+      throw error;
+    }
+    session.cookie = "";
+    return fetchData("");
+  }
 }
 
 function media(result) {
@@ -100,7 +128,7 @@ function media(result) {
 }
 
 async function searchBase(keyword, page, searchType) {
-  // 关键词搜索是公开查询，不依赖收藏夹的账号会话。
+  const session = publicSession();
   const options = {
     timeout: 8000,
     params: {
@@ -113,7 +141,7 @@ async function searchBase(keyword, page, searchType) {
   };
   for (let attempt = 0; ; attempt++) {
     try {
-      const result = await request("/x/web-interface/search/type", options);
+      const result = await request("/x/web-interface/search/type", options, session);
       if (searchType === "bili_user" &&
           (!result || typeof result !== "object" || Array.isArray(result) ||
             (result.result != null && !Array.isArray(result.result)))) {
@@ -169,9 +197,9 @@ async function searchArtists(keyword, page) {
   };
 }
 
-async function getVideoView(item) {
+async function getVideoView(item, session) {
   const params = item.bvid ? { bvid: item.bvid } : { aid: item.aid || item.id };
-  return request("/x/web-interface/view", { params, headers: HTTP_HEADERS });
+  return request("/x/web-interface/view", { params, headers: HTTP_HEADERS }, session);
 }
 
 async function artistMid(artistItem) {
@@ -226,11 +254,13 @@ function hasNextCollectionPage(info, page) {
 async function getArtistCollections(artistItem) {
   const mid = await artistMid(artistItem);
   const collections = new Map();
+  const session = publicSession();
   for (let page = 1; ; page++) {
     const data = await request("/x/polymer/web-space/seasons_series_list", {
       params: { mid, page_num: page, page_size: 20 },
       headers: spaceHeaders(mid),
-    });
+    }, session);
+    session.canUsePublic = false;
     const items = data && data.items_lists;
     if (!items) throw new Error("B 站返回了无效的合集列表");
     for (const [key, type, isSeries] of [
@@ -257,6 +287,7 @@ async function getArtistCollections(artistItem) {
 async function getCollectionWorks(artistItem, collection) {
   const mid = await artistMid(artistItem);
   const songs = new Map();
+  const session = publicSession();
   for (let page = 1; ; page++) {
     const data = await request(collection.isSeries
       ? "/x/series/archives" : "/x/polymer/web-space/seasons_archives_list", {
@@ -264,7 +295,8 @@ async function getCollectionWorks(artistItem, collection) {
         ? { mid, series_id: collection.id, pn: page, ps: 50 }
         : { mid, season_id: collection.id, page_num: page, page_size: 50 },
       headers: spaceHeaders(mid),
-    });
+    }, session);
+    session.canUsePublic = false;
     if (!data || !Array.isArray(data.archives)) throw new Error("B 站返回了无效的合集作品");
     for (const row of data.archives) {
       if (!row || !(row.bvid || row.aid) || typeof row.title !== "string") continue;
@@ -290,11 +322,13 @@ async function getArtistWorks(artistItem, page, type) {
   const cursors = new Set();
   let cursor = {};
   let total;
+  const session = publicSession();
   for (;;) {
     const data = await request("/x/v2/medialist/resource/list", {
       params: { type: 1, biz_id: mid, ps: 50, direction: "false", ...cursor },
       headers: HTTP_HEADERS,
-    });
+    }, session);
+    session.canUsePublic = false;
     const count = data && data.total_count != null ? Number(data.total_count) : NaN;
     const more = data && data.has_more;
     const rows = data && data.media_list;
@@ -337,7 +371,7 @@ async function getArtistWorks(artistItem, page, type) {
         const stats = await request("/x/space/navnum", {
           params: { mid },
           headers: { ...HTTP_HEADERS, referer: `https://space.bilibili.com/${mid}/` },
-        });
+        }, session);
         complete = Number(stats && stats.video) === seen.size;
       } catch (_) {
         // 无法独立核对时保留分页错误。
@@ -351,13 +385,14 @@ async function getArtistWorks(artistItem, page, type) {
 }
 
 async function getMediaSource(item) {
+  const session = publicSession();
   let cid = item.cid;
   if (!cid) {
-    const view = await getVideoView(item);
+    const view = await getVideoView(item, session);
     cid = view.cid || (view.pages && view.pages[0] && view.pages[0].cid);
   }
   const params = { ...(item.bvid ? { bvid: item.bvid } : { aid: item.aid || item.id }), cid, fnval: 16, fnver: 0, fourk: 1 };
-  const data = await request("/x/player/playurl", { params, headers: HTTP_HEADERS });
+  const data = await request("/x/player/playurl", { params, headers: HTTP_HEADERS }, session);
   const audios = data.dash && Array.isArray(data.dash.audio) ? data.dash.audio : [];
   const selected = [...audios].sort((a, b) => b.bandwidth - a.bandwidth)
     .find(audio => audio.baseUrl || audio.base_url);
@@ -372,7 +407,8 @@ async function getMediaSource(item) {
 }
 
 async function getMvSource(item, quality) {
-  const detail = item.cid ? item : await getVideoView(item);
+  const session = publicSession();
+  const detail = item.cid ? item : await getVideoView(item, session);
   const cid = detail.cid || (detail.pages && detail.pages[0] && detail.pages[0].cid);
   if (!cid) throw new Error("B 站视频缺少 CID");
   const bvid = detail.bvid || item.bvid;
@@ -381,7 +417,7 @@ async function getMvSource(item, quality) {
   const data = await request("/x/player/playurl", {
     headers: HTTP_HEADERS,
     params: { ...(bvid ? { bvid } : { aid }), cid, qn, fnval: 1 },
-  });
+  }, session);
   const segments = data.durl || [];
   if (segments.length !== 1 || !segments[0].url) {
     throw new Error("B 站未返回可直接播放的单段视频");
@@ -434,14 +470,14 @@ async function importMusicSheet(input) {
   const seenVideos = new Set();
   const seenPages = new Set();
   let info;
+  const session = { cookie: accountCookie(), canUsePublic: false };
   for (let page = 1; page <= 1000; page++) {
     let data;
     try {
       data = await request("/x/v3/fav/resource/list", {
-        authenticated: true,
         params: { media_id: id, pn: page, ps: 20, platform: "web" },
         headers: { ...HTTP_HEADERS, referer: "https://www.bilibili.com/" },
-      });
+      }, session);
     } catch (error) {
       throw new Error(`B 站收藏夹第 ${page} 页读取失败，请确认收藏夹ID和访问权限（${error.message}）`);
     }
@@ -490,13 +526,13 @@ module.exports = {
   id: "bilibili-home-complete",
   platform: "哔哩哔哩Pro",
   appVersion: ">=0.0",
-  version: "1.0.17",
+  version: "1.0.18",
   author: "XYMusic-Firefox",
   remark: "更强的哔哩哔哩插件，支持获取作者完整作品、合集、系列、视频，支持导入收藏夹。音乐交流群656117919",
   cacheControl: "no-cache",
   userVariables: [
-    { key: "cookie", name: "B 站 Cookie", hint: "导入收藏夹时使用。选填自己账号的完整 Cookie，优先于 SESSDATA。" },
-    { key: "sessdata", name: "B 站 SESSDATA", hint: "导入收藏夹时使用。只填写自己账号的 SESSDATA 也可以。" },
+    { key: "cookie", name: "B 站 Cookie", hint: "选填自己账号的完整 Cookie，用于搜索、作品、播放和收藏夹，优先于 SESSDATA。" },
+    { key: "sessdata", name: "B 站 SESSDATA", hint: "可填写自己账号的 SESSDATA，作为 Cookie 的简化配置。" },
   ],
   primaryKey: ["id", "aid", "bvid", "cid"],
   srcUrl: "https://raw.githubusercontent.com/kaishui-server/Bilibili-Pro/main/index.js",
