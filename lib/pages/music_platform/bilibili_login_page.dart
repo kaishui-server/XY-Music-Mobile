@@ -101,7 +101,9 @@ class _BilibiliLoginSheetState extends ConsumerState<BilibiliLoginSheet> {
   Widget build(BuildContext context) {
     return SafeArea(
       top: false,
-      minimum: const EdgeInsets.fromLTRB(20, 0, 20, 16),
+      minimum: _method == BilibiliLoginMethod.qr
+          ? const EdgeInsets.fromLTRB(20, 0, 20, 16)
+          : const EdgeInsets.fromLTRB(8, 0, 8, 16),
       child: Padding(
         padding: EdgeInsets.only(
           bottom: MediaQuery.viewInsetsOf(context).bottom,
@@ -109,8 +111,8 @@ class _BilibiliLoginSheetState extends ConsumerState<BilibiliLoginSheet> {
         child: LayoutBuilder(
           builder: (context, constraints) {
             final formHeight = math.min(
-              365.0,
-              math.max(140.0, constraints.maxHeight - 125),
+              445.0,
+              math.max(140.0, constraints.maxHeight - 155),
             );
             return SingleChildScrollView(
               child: Column(
@@ -312,6 +314,7 @@ class _BilibiliNativeFormState extends State<_BilibiliNativeForm> {
   bool _checking = false;
   bool _ready = false;
   bool _loadFailed = false;
+  bool _openingVerification = false;
   bool _verification = false;
   bool _verificationPage = false;
   bool _hidePassword = true;
@@ -342,11 +345,11 @@ class _BilibiliNativeFormState extends State<_BilibiliNativeForm> {
     try {
       final url = await controller.getUrl();
       if (!mounted) return;
-      if (_action != null && _isBilibiliLoginUrl(url)) {
+      if (_action == _LoginAction.login && _isBilibiliLoginUrl(url)) {
         final cookies = await CookieManager.instance().getCookies(
           url: WebUri(_cookieUrl),
         );
-        if (!mounted || _action == null) return;
+        if (!mounted || _action != _LoginAction.login) return;
         final header = bilibiliCookieHeader({
           for (final cookie in cookies) cookie.name: cookie.value,
         });
@@ -378,7 +381,7 @@ class _BilibiliNativeFormState extends State<_BilibiliNativeForm> {
             source: _officialStatus,
           );
           if (!mounted) return;
-          final decoded = result is String ? jsonDecode(result) : null;
+          final decoded = result is String ? jsonDecode(result) : result;
           if (decoded is Map) _updateStatus(decoded);
         }
       }
@@ -397,8 +400,15 @@ class _BilibiliNativeFormState extends State<_BilibiliNativeForm> {
       } else if (mounted &&
           _action != null &&
           !_verification &&
-          _elapsed(_submittedAt, const Duration(seconds: 20))) {
-        _finish('B 站登录服务响应超时，请重试。');
+          !_verificationPage &&
+          _elapsed(_submittedAt, const Duration(seconds: 30))) {
+        _finish(
+          _openingVerification
+              ? 'B 站安全验证未加载，请重试。'
+              : _action == _LoginAction.sendSms
+              ? 'B 站未确认验证码是否发送，请稍后重试。'
+              : 'B 站登录服务响应超时，请重试。',
+        );
       }
     }
   }
@@ -421,6 +431,7 @@ class _BilibiliNativeFormState extends State<_BilibiliNativeForm> {
       setState(() {
         _smsSeconds = seconds;
         _verification = verification;
+        if (verification) _openingVerification = false;
         if (wasVerifying && !verification) _submittedAt = DateTime.now();
       });
     }
@@ -440,6 +451,7 @@ class _BilibiliNativeFormState extends State<_BilibiliNativeForm> {
     setState(() {
       _action = null;
       _submittedAt = null;
+      _openingVerification = false;
       _verification = false;
       _verificationPage = false;
       _status = message;
@@ -452,6 +464,7 @@ class _BilibiliNativeFormState extends State<_BilibiliNativeForm> {
       _status = null;
       _ready = false;
       _loadFailed = false;
+      _openingVerification = false;
       _verification = false;
       _verificationPage = false;
       _loadStarted = DateTime.now();
@@ -493,10 +506,14 @@ class _BilibiliNativeFormState extends State<_BilibiliNativeForm> {
     FocusScope.of(context).unfocus();
     setState(() {
       _action = action;
+      _openingVerification = action == _LoginAction.sendSms || !_sms;
       _submittedPhone = _sms ? phone : null;
       _submittedAt = DateTime.now();
       _status = null;
     });
+    // 官方短信发送先打开验证。等待 WebView 进入可见区域再点击。
+    if (_openingVerification) await WidgetsBinding.instance.endOfFrame;
+    if (!mounted || _action != action) return;
     try {
       final result = await controller.callAsyncJavaScript(
         functionBody: _submitOfficialForm,
@@ -522,7 +539,9 @@ class _BilibiliNativeFormState extends State<_BilibiliNativeForm> {
   Widget build(BuildContext context) {
     final enabled = _ready && _action == null && !_loadFailed;
     final showVerification =
-        !_loadFailed && (_verification || _verificationPage);
+        !_loadFailed &&
+        ((_ready && (_openingVerification || _verification)) ||
+            _verificationPage);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -615,11 +634,17 @@ class _BilibiliNativeFormState extends State<_BilibiliNativeForm> {
                 width: double.infinity,
               )
             else
-              _buildFields(enabled),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                child: _buildFields(enabled),
+              ),
           ],
         ),
-        if (showVerification)
+        if (showVerification) ...[
+          if (_openingVerification && !_verificationPage)
+            const Text('正在打开 B 站安全验证…', textAlign: TextAlign.center),
           TextButton(onPressed: _reload, child: const Text('取消验证，返回登录')),
+        ],
         if (_status case final status?) ...[
           const SizedBox(height: 8),
           Text(status, textAlign: TextAlign.center),
@@ -791,7 +816,8 @@ String _prepareOfficialForm(bool sms) =>
     style.id = 'xy-login-layout';
     style.textContent = `
       #biliMainHeader, #biliMainFooter, .bread-cut_wp, .login-protocol,
-      .login__main .main__left, .main__middle-line, .main__right { display: none !important; }
+      .login_mask, .login__main .main__left, .main__middle-line,
+      .main__right { display: none !important; }
       html, body, #passport-app { min-width: 0 !important; }
       .login_wp { box-sizing: border-box; width: 100% !important; }
     `;
@@ -849,7 +875,9 @@ const _officialStatus = r'''
           Number(style.opacity) === 0) return false;
     }
     const bounds = node.getBoundingClientRect();
-    return bounds.width > 0 && bounds.height > 0;
+    return bounds.width > 0 && bounds.height > 0 &&
+      bounds.bottom > 0 && bounds.right > 0 &&
+      bounds.top < window.innerHeight && bounds.left < window.innerWidth;
   };
   const codeButton = document.querySelector('.tab-sms .clickable');
   const seconds = codeButton?.textContent?.match(/[（(](\d+)[)）]/);
@@ -866,7 +894,8 @@ const _officialStatus = r'''
     message,
     verification: Array.from(document.querySelectorAll(
       '.dialog__mask .body__captcha-input, .geetest_panel, .geetest_holder, ' +
-      '.geetest_box, [class*="geetest_popup_wrap"], [class*="geetest_panel_"]'
+      '.geetest_box, .geetest_captcha, [class*="geetest_popup_wrap"], ' +
+      '[class*="geetest_panel_"], [class*="geetest_captcha_"], iframe[src*="geetest"]'
     )).some(visible),
   });
 })()
