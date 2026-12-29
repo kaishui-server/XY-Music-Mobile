@@ -315,6 +315,7 @@ class _BilibiliNativeFormState extends State<_BilibiliNativeForm> {
   bool _ready = false;
   bool _loadFailed = false;
   bool _openingVerification = false;
+  bool _awaitingConfirmation = false;
   bool _verification = false;
   bool _verificationPage = false;
   bool _hidePassword = true;
@@ -345,7 +346,9 @@ class _BilibiliNativeFormState extends State<_BilibiliNativeForm> {
     try {
       final url = await controller.getUrl();
       if (!mounted) return;
-      if (_action == _LoginAction.login && _isBilibiliLoginUrl(url)) {
+      if (_action == _LoginAction.login &&
+          !_awaitingConfirmation &&
+          _isBilibiliLoginUrl(url)) {
         final cookies = await CookieManager.instance().getCookies(
           url: WebUri(_cookieUrl),
         );
@@ -401,10 +404,11 @@ class _BilibiliNativeFormState extends State<_BilibiliNativeForm> {
           _action != null &&
           !_verification &&
           !_verificationPage &&
+          !_awaitingConfirmation &&
           _elapsed(_submittedAt, const Duration(seconds: 30))) {
         _finish(
           _openingVerification
-              ? 'B 站安全验证未加载，请重试。'
+              ? 'B 站安全验证未加载，可重试或切换到扫码登录。'
               : _action == _LoginAction.sendSms
               ? 'B 站未确认验证码是否发送，请稍后重试。'
               : 'B 站登录服务响应超时，请重试。',
@@ -417,6 +421,12 @@ class _BilibiliNativeFormState extends State<_BilibiliNativeForm> {
       start != null && DateTime.now().difference(start) >= limit;
 
   void _updateStatus(Map status) {
+    if (_awaitingConfirmation && status['confirmed'] == true) {
+      setState(() {
+        _awaitingConfirmation = false;
+        _submittedAt = DateTime.now();
+      });
+    }
     final countries = status['countries'];
     if (_sms &&
         _dialCodes.length == 1 &&
@@ -452,6 +462,7 @@ class _BilibiliNativeFormState extends State<_BilibiliNativeForm> {
       _action = null;
       _submittedAt = null;
       _openingVerification = false;
+      _awaitingConfirmation = false;
       _verification = false;
       _verificationPage = false;
       _status = message;
@@ -465,6 +476,7 @@ class _BilibiliNativeFormState extends State<_BilibiliNativeForm> {
       _ready = false;
       _loadFailed = false;
       _openingVerification = false;
+      _awaitingConfirmation = false;
       _verification = false;
       _verificationPage = false;
       _loadStarted = DateTime.now();
@@ -507,11 +519,12 @@ class _BilibiliNativeFormState extends State<_BilibiliNativeForm> {
     setState(() {
       _action = action;
       _openingVerification = action == _LoginAction.sendSms || !_sms;
+      _awaitingConfirmation = _openingVerification;
       _submittedPhone = _sms ? phone : null;
       _submittedAt = DateTime.now();
       _status = null;
     });
-    // 官方短信发送先打开验证。等待 WebView 进入可见区域再点击。
+    // 先显示验证区域，再交给用户点击官方确认按钮。
     if (_openingVerification) await WidgetsBinding.instance.endOfFrame;
     if (!mounted || _action != action) return;
     try {
@@ -520,6 +533,7 @@ class _BilibiliNativeFormState extends State<_BilibiliNativeForm> {
         arguments: {
           'sms': _sms,
           'sendSms': action == _LoginAction.sendSms,
+          'requireConfirmation': _awaitingConfirmation,
           'account': account,
           'dialCode': _dialCode,
           'secret': action == _LoginAction.sendSms ? '' : secret,
@@ -572,8 +586,10 @@ class _BilibiliNativeFormState extends State<_BilibiliNativeForm> {
                             allowContentAccess: false,
                             mixedContentMode:
                                 MixedContentMode.MIXED_CONTENT_NEVER_ALLOW,
+                            useWideViewPort: false,
+                            loadWithOverviewMode: false,
                             preferredContentMode:
-                                UserPreferredContentMode.DESKTOP,
+                                UserPreferredContentMode.RECOMMENDED,
                             supportMultipleWindows: false,
                             isInspectable: false,
                           ),
@@ -641,7 +657,9 @@ class _BilibiliNativeFormState extends State<_BilibiliNativeForm> {
           ],
         ),
         if (showVerification) ...[
-          if (_openingVerification && !_verificationPage)
+          if (_awaitingConfirmation)
+            const Text('请点击上方按钮，继续 B 站安全验证。', textAlign: TextAlign.center)
+          else if (_openingVerification && !_verificationPage)
             const Text('正在打开 B 站安全验证…', textAlign: TextAlign.center),
           TextButton(onPressed: _reload, child: const Text('取消验证，返回登录')),
         ],
@@ -816,10 +834,34 @@ String _prepareOfficialForm(bool sms) =>
     style.id = 'xy-login-layout';
     style.textContent = `
       #biliMainHeader, #biliMainFooter, .bread-cut_wp, .login-protocol,
-      .login_mask, .login__main .main__left, .main__middle-line,
-      .main__right { display: none !important; }
+      .login_mask, .login__main .main__left, .main__middle-line { display: none !important; }
+      .main__right { visibility: hidden !important; }
+      .main__right [data-xy-confirm-login] {
+        visibility: visible !important;
+        position: fixed !important;
+        inset: 50% auto auto 50% !important;
+        transform: translate(-50%, -50%) !important;
+        z-index: 1000 !important;
+        background: #006ecb !important;
+        color: white !important;
+        border-radius: 10px !important;
+        min-width: 140px !important;
+        width: auto !important;
+        height: auto !important;
+        line-height: 1.5 !important;
+        padding: 12px 20px !important;
+        text-align: center;
+      }
       html, body, #passport-app { min-width: 0 !important; }
       .login_wp { box-sizing: border-box; width: 100% !important; }
+      .dialog__mask { position: fixed !important; inset: 0 !important; height: auto !important; }
+      .dialog__outline {
+        position: fixed !important;
+        top: 50% !important;
+        left: 50% !important;
+        transform: translate(-50%, -50%);
+        max-width: calc(100vw - 16px);
+      }
     `;
     document.head.appendChild(style);
   }
@@ -860,7 +902,23 @@ if (button.classList.contains('disabled') ||
     ['true', 'disabled', ''].includes(button.getAttribute('disabled'))) return false;
 window.xyPreviousLoginToast = document.querySelector('.toast__content');
 window.xyPreviousLoginToastText = window.xyPreviousLoginToast?.textContent;
-button.click();
+window.xyLoginConfirmed = false;
+if (!requireConfirmation) {
+  button.click();
+  return true;
+}
+button.setAttribute('data-xy-confirm-login', '');
+button.setAttribute('role', 'button');
+button.setAttribute('tabindex', '0');
+button.addEventListener('click', function confirm(event) {
+  if (!event.isTrusted) {
+    event.stopImmediatePropagation();
+    return;
+  }
+  button.removeEventListener('click', confirm, true);
+  button.removeAttribute('data-xy-confirm-login');
+  window.xyLoginConfirmed = true;
+}, true);
 return true;
 ''';
 
@@ -887,6 +945,7 @@ const _officialStatus = r'''
     !toast.previousElementSibling?.classList.contains('toast__img_loading')
     ? toast.textContent.trim() : '';
   return JSON.stringify({
+    confirmed: window.xyLoginConfirmed === true,
     smsSeconds: seconds ? Number(seconds[1]) : 0,
     countries: Object.fromEntries(Array.from(document.querySelectorAll('.tab-sms .area-code-select .option'))
       .map(node => [node.lastElementChild.textContent.trim().slice(1), node.firstElementChild.textContent.trim()])
