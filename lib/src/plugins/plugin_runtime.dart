@@ -202,6 +202,20 @@ typedef BilibiliCollection = ({
   int? count,
 });
 
+class BilibiliRecognizedSong {
+  const BilibiliRecognizedSong({
+    required this.title,
+    required this.artist,
+    required this.coverUrl,
+  });
+
+  final String title;
+  final String artist;
+  final String coverUrl;
+
+  String get searchQuery => artist.isEmpty ? title : '$title $artist';
+}
+
 class PluginPlaylistImport {
   const PluginPlaylistImport({
     required this.name,
@@ -8816,7 +8830,11 @@ class PluginRuntimeService {
     }
   }
 
-  Future<http.Response> _rawGet(Uri uri, {Map<String, String>? headers}) async {
+  Future<http.Response> _rawGet(
+    Uri uri, {
+    Map<String, String>? headers,
+    Duration timeout = const Duration(seconds: 20),
+  }) async {
     Future<http.Response> once(Uri target) async {
       final injectedClient = httpClient;
       final canUseInjected =
@@ -8828,7 +8846,7 @@ class PluginRuntimeService {
       try {
         return await client
             .get(target, headers: headers)
-            .timeout(const Duration(seconds: 20));
+            .timeout(timeout);
       } finally {
         if (!canUseInjected) client.close();
       }
@@ -9696,6 +9714,104 @@ class PluginRuntimeService {
     return rows!
         .map((raw) => _toSearchSong(plugin.id, _resetMediaItem(plugin, {...raw})))
         .toList();
+  }
+
+  /// 读取对应分 P 的 B 站识曲标签，再查询音乐条目的公开元数据。
+  Future<BilibiliRecognizedSong?> getBilibiliRecognizedSong(
+    Map<String, dynamic> rawData, {
+    String? path,
+  }) async {
+    final identity = _extractBilibiliIdentity(rawData, path: path);
+    final query = <String, String>{
+      if (identity.bvid.isNotEmpty) 'bvid': identity.bvid
+      else if (identity.aid.isNotEmpty) 'aid': identity.aid,
+    };
+    if (query.isEmpty) return null;
+    final referer = identity.bvid.isNotEmpty ? identity.bvid : 'av${identity.aid}';
+    final headers = {
+      'User-Agent': _bilibiliSpaceUa,
+      'Referer': 'https://www.bilibili.com/video/$referer/',
+    };
+    Future<http.Response> get(String endpoint, Map<String, String> params) =>
+        _rawGet(
+          Uri.https('api.bilibili.com', endpoint, params),
+          headers: headers,
+          timeout: const Duration(seconds: 5),
+        );
+
+    final positiveId = RegExp(r'^[1-9]\d*$');
+    var cid = identity.cid;
+    if (!positiveId.hasMatch(cid)) {
+      final view = _parseBilibiliResponse(
+        await get('/x/web-interface/view', query),
+        'B 站分 P 查询',
+      );
+      cid = view['cid']?.toString() ?? '';
+      final pages = view['pages'];
+      final page = _nestedTrackNodes(rawData)
+          .map((node) => int.tryParse('${node['page'] ?? ''}'))
+          .whereType<int>()
+          .firstOrNull;
+      if (pages is List && pages.isNotEmpty) {
+        if (page != null && page > 0) {
+          if (page > pages.length) return null;
+          final part = pages[page - 1];
+          cid = part is Map ? part['cid']?.toString() ?? '' : '';
+        } else if (!positiveId.hasMatch(cid)) {
+          final part = pages.first;
+          cid = part is Map ? part['cid']?.toString() ?? '' : '';
+        }
+      }
+    }
+    if (!positiveId.hasMatch(cid)) return null;
+
+    final response = await get('/x/web-interface/view/detail/tag', {
+      ...query,
+      'cid': cid,
+    });
+    if (response.statusCode != 200) return null;
+    final tags = jsonDecode(utf8.decode(response.bodyBytes));
+    if (tags is! Map || tags['code'] != 0 || tags['data'] is! List) {
+      return null;
+    }
+    final musicId = (tags['data'] as List)
+        .whereType<Map>()
+        .where((tag) => tag['tag_type'] == 'bgm')
+        .map((tag) => tag['music_id']?.toString() ?? '')
+        .where(RegExp(r'^MA[0-9]+$').hasMatch)
+        .firstOrNull;
+    if (musicId == null) return null;
+
+    final detail = _parseBilibiliResponse(
+      await get('/x/copyright-music-publicity/bgm/detail', {'music_id': musicId}),
+      'B 站识曲信息查询',
+    );
+    final title = detail['music_title']?.toString().trim() ?? '';
+    if (title.isEmpty) return null;
+    final artist = [
+      detail['origin_artist'],
+      detail['origin_artist_list'],
+      if (detail['artists'] is List)
+        (detail['artists'] as List)
+            .whereType<Map>()
+            .map((artist) => artist['name']?.toString().trim() ?? '')
+            .where((name) => name.isNotEmpty)
+            .join('、'),
+    ].whereType<String>().map((name) => name.trim()).firstWhere(
+      (name) => name.isNotEmpty,
+      orElse: () => '',
+    );
+    final cover = _normalizeImageUrl(detail['mv_cover']?.toString() ?? '');
+    final coverUri = Uri.tryParse(cover);
+    return BilibiliRecognizedSong(
+      title: title,
+      artist: artist,
+      coverUrl: coverUri != null &&
+              (coverUri.scheme == 'https' || coverUri.scheme == 'http') &&
+              coverUri.host.isNotEmpty
+          ? coverUri.replace(scheme: 'https').toString()
+          : '',
+    );
   }
 
   Future<PluginVideoSource?> _resolveBilibiliVideoSource(

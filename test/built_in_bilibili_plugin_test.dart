@@ -82,7 +82,10 @@ void main() {
             if (type == 'video') {
               return http.Response('{"code":599,"message":"timeout"}', 599);
             }
-            return http.Response('{"code":-101,"message":"session expired"}', 200);
+            return http.Response(
+              '{"code":-101,"message":"session expired"}',
+              200,
+            );
           }
           final result = type == 'bili_user'
               ? {'mid': 42, 'uname': '测试作者'}
@@ -139,6 +142,86 @@ void main() {
       '收藏夹',
     );
     expect(favoriteCookies, [session, null]);
+  });
+  test('识曲使用当前分 P 的 BGM 标签和对应歌手、封面', () async {
+    final requests = <String>[];
+    final runtime = PluginRuntimeService(
+      httpClient: MockClient((request) async {
+        expect(request.url.host, 'api.bilibili.com');
+        requests.add(request.url.path);
+        final params = request.url.queryParameters;
+        final Object data;
+        switch (request.url.path) {
+          case '/x/web-interface/view':
+            expect(params['bvid'], 'BV1M741177Kg');
+            data = {
+              'cid': 100,
+              'pages': [
+                {'cid': 100},
+                {'cid': 200},
+              ],
+            };
+          case '/x/web-interface/view/detail/tag':
+            expect(params['bvid'], 'BV1M741177Kg');
+            expect(params['cid'], '200');
+            data = [
+              {'tag_type': 'old_channel', 'music_id': ''},
+              {'tag_type': 'bgm', 'music_id': 'MA42'},
+            ];
+          case '/x/copyright-music-publicity/bgm/detail':
+            expect(params['music_id'], 'MA42');
+            data = {
+              'music_title': '测试歌曲',
+              'origin_artist': '测试歌手',
+              'mv_cover':
+                  '//i0.hdslb.com/bfs/station_src/music_metadata/test.jpg',
+            };
+          default:
+            fail('意外请求 ${request.url}');
+        }
+        return http.Response.bytes(
+          utf8.encode(jsonEncode({'code': 0, 'data': data})),
+          200,
+        );
+      }),
+    );
+    addTearDown(runtime.dispose);
+
+    final song = await runtime.getBilibiliRecognizedSong({
+      'rawData': {'bvid': 'BV1M741177Kg', 'page': 2},
+    });
+
+    expect(song?.title, '测试歌曲');
+    expect(song?.artist, '测试歌手');
+    expect(song?.searchQuery, '测试歌曲 测试歌手');
+    expect(song?.coverUrl, startsWith('https://i0.hdslb.com/'));
+    expect(requests, [
+      '/x/web-interface/view',
+      '/x/web-interface/view/detail/tag',
+      '/x/copyright-music-publicity/bgm/detail',
+    ]);
+  });
+
+  test('已有 CID 时直接查标签，没有识曲结果则不查歌曲详情', () async {
+    var calls = 0;
+    final runtime = PluginRuntimeService(
+      httpClient: MockClient((request) async {
+        calls++;
+        expect(request.url.path, '/x/web-interface/view/detail/tag');
+        expect(request.url.queryParameters, {'aid': '1234', 'cid': '5678'});
+        return http.Response(
+          '{"code":0,"data":[{"tag_type":"topic","music_id":"MA42"}]}',
+          200,
+        );
+      }),
+    );
+    addTearDown(runtime.dispose);
+
+    expect(
+      await runtime.getBilibiliRecognizedSong({'aid': 1234, 'cid': 5678}),
+      isNull,
+    );
+    expect(calls, 1);
   });
   group('B 站公开关键词搜索', () {
     const plugin = EnabledMusicPlugin(

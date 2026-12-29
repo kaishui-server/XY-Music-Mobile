@@ -5125,6 +5125,97 @@ class _PlayerMoreSheetState extends ConsumerState<_PlayerMoreSheet> {
     );
   }
 
+  late final Future<BilibiliRecognizedSong?>? _recognizedSong =
+      _isBilibiliQueueItem(widget.item)
+      ? ref.read(pluginRuntimeProvider).getBilibiliRecognizedSong(
+          widget.item.pluginData ?? const {},
+          path: widget.item.path,
+        )
+      : null;
+
+  Widget _withRecognizedSong(
+    Widget Function(BilibiliRecognizedSong?) builder,
+  ) {
+    final lookup = _recognizedSong;
+    if (lookup == null) return builder(null);
+    return FutureBuilder<BilibiliRecognizedSong?>(
+      future: lookup,
+      builder: (_, snapshot) => builder(snapshot.data),
+    );
+  }
+
+  Widget _recognizedSongCard(
+    ColorScheme scheme,
+    BilibiliRecognizedSong song,
+  ) {
+    return Material(
+      color: scheme.surfaceContainerHighest.withValues(alpha: .55),
+      borderRadius: BorderRadius.circular(14),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: () {
+          final router = GoRouter.of(context);
+          final location = Uri(
+            path: '/search',
+            queryParameters: {'q': song.searchQuery},
+          ).toString();
+          _popThen(() => unawaited(router.push<void>(location)));
+        },
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '已识别到歌曲：',
+                style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+              ),
+              const SizedBox(height: 4),
+              Row(
+                children: [
+                  CoverImage(
+                    songPath: '',
+                    imageUrl: song.coverUrl,
+                    width: 40,
+                    height: 40,
+                    radius: 8,
+                    icon: Icons.music_note_rounded,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          song.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                        if (song.artist.isNotEmpty)
+                          Text(
+                            song.artist,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Icon(Icons.search_rounded, size: 20, color: scheme.primary),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _landscapeSongCard(ColorScheme scheme) {
     final subtitle = widget.item.album.trim().isEmpty
         ? widget.item.artist
@@ -5465,7 +5556,26 @@ class _PlayerMoreSheetState extends ConsumerState<_PlayerMoreSheet> {
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Expanded(child: _landscapeSongCard(scheme)),
+                Expanded(
+                  child: _withRecognizedSong((song) {
+                    if (song == null) return _landscapeSongCard(scheme);
+                    return LayoutBuilder(
+                      builder: (context, constraints) => SingleChildScrollView(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            SizedBox(
+                              height: math.max(130.0, constraints.maxHeight - 88),
+                              child: _landscapeSongCard(scheme),
+                            ),
+                            const SizedBox(height: 8),
+                            _recognizedSongCard(scheme, song),
+                          ],
+                        ),
+                      ),
+                    );
+                  }),
+                ),
                 const SizedBox(width: 16),
                 Expanded(
                   child: Column(
@@ -5577,6 +5687,13 @@ class _PlayerMoreSheetState extends ConsumerState<_PlayerMoreSheet> {
                   ),
                 ),
               ),
+              _withRecognizedSong((song) {
+                if (song == null) return const SizedBox.shrink();
+                return Padding(
+                  padding: const EdgeInsets.fromLTRB(6, 8, 6, 0),
+                  child: _recognizedSongCard(scheme, song),
+                );
+              }),
               const SizedBox(height: 14),
               // 5 个圆形快捷按钮。
               shortcuts,
