@@ -172,7 +172,7 @@ class AppShell extends ConsumerWidget {
       XyNotice.show(
         context,
         message: next.message,
-        type: XyNoticeType.warning,
+        type: next.success ? XyNoticeType.success : XyNoticeType.warning,
         duration: const Duration(seconds: 5),
       );
       ref.read(playbackNoticeEventProvider.notifier).state = null;

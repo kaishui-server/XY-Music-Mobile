@@ -9716,8 +9716,76 @@ class PluginRuntimeService {
         .toList();
   }
 
-  /// 读取对应分 P 的 B 站识曲标签，再查询音乐条目的公开元数据。
+  static const _recognizedSongCacheKey = 'bilibiliRecognizedSongCacheV1';
+  final _recognizedSongRequests = <String, Future<BilibiliRecognizedSong?>>{};
+
   Future<BilibiliRecognizedSong?> getBilibiliRecognizedSong(
+    Map<String, dynamic> rawData, {
+    String? path,
+  }) {
+    final identity = _extractBilibiliIdentity(rawData, path: path);
+    final video = identity.bvid.isNotEmpty ? identity.bvid : identity.aid;
+    if (video.isEmpty) return Future.value();
+    final part = _nestedTrackNodes(rawData)
+        .map((node) => int.tryParse('${node['page'] ?? ''}'))
+        .whereType<int>()
+        .firstOrNull;
+    final key = '$video:${identity.cid}:${identity.cid.isEmpty ? part ?? 1 : ''}';
+    return _recognizedSongRequests.putIfAbsent(key, () async {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        Map<String, dynamic> readCache() {
+          try {
+            final raw = jsonDecode(prefs.getString(_recognizedSongCacheKey) ?? '{}');
+            return raw is Map ? Map<String, dynamic>.from(raw) : {};
+          } catch (_) {
+            return {};
+          }
+        }
+
+        final cache = readCache();
+        final entry = cache[key];
+        if (entry is Map) {
+          final title = entry['title'];
+          if (title is String && title.isNotEmpty) {
+            return BilibiliRecognizedSong(
+              title: title,
+              artist: entry['artist']?.toString() ?? '',
+              coverUrl: entry['coverUrl']?.toString() ?? '',
+            );
+          }
+          final checkedAt = entry['checkedAt'];
+          if (checkedAt is int &&
+              DateTime.now().millisecondsSinceEpoch - checkedAt <
+                  const Duration(days: 1).inMilliseconds) {
+            return null;
+          }
+        }
+
+        final song = await _fetchBilibiliRecognizedSong(rawData, path: path);
+        // 请求可能并发，写入前重取缓存，避免覆盖另一首歌刚完成的结果。
+        final updated = readCache()..remove(key);
+        updated[key] = {
+          'checkedAt': DateTime.now().millisecondsSinceEpoch,
+          if (song != null) ...{
+            'title': song.title,
+            'artist': song.artist,
+            'coverUrl': song.coverUrl,
+          },
+        };
+        while (updated.length > 150) {
+          updated.remove(updated.keys.first);
+        }
+        await prefs.setString(_recognizedSongCacheKey, jsonEncode(updated));
+        return song;
+      } finally {
+        _recognizedSongRequests.remove(key);
+      }
+    });
+  }
+
+  /// 读取对应分 P 的 B 站识曲标签，再查询音乐条目的公开元数据。
+  Future<BilibiliRecognizedSong?> _fetchBilibiliRecognizedSong(
     Map<String, dynamic> rawData, {
     String? path,
   }) async {
@@ -9769,10 +9837,10 @@ class PluginRuntimeService {
       ...query,
       'cid': cid,
     });
-    if (response.statusCode != 200) return null;
+    if (response.statusCode != 200) throw StateError('B 站识曲接口暂不可用');
     final tags = jsonDecode(utf8.decode(response.bodyBytes));
     if (tags is! Map || tags['code'] != 0 || tags['data'] is! List) {
-      return null;
+      throw const FormatException('B 站识曲标签响应无效');
     }
     final musicId = (tags['data'] as List)
         .whereType<Map>()

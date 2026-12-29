@@ -5394,157 +5394,152 @@ class _PlayerMoreSheetState extends ConsumerState<_PlayerMoreSheet> {
         ),
       ],
     );
-    final settingsList = SingleChildScrollView(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          _coverEditRow(context),
-          _switchRow(
-            context,
-            icon: Icons.subtitles_outlined,
-            title: '桌面歌词',
-            value: desktopLyricsEnabled,
-            onChanged: (_) => widget.onToggleDesktopLyrics(),
-          ),
-          _settingRow(
-            context,
-            icon: Icons.format_size_rounded,
-            title: '歌词设置',
-            value: '${lyricFontSize.toInt()}号',
-            trailing: Icon(
-              Icons.chevron_right_rounded,
+    final settingsRows = <Widget>[
+      _coverEditRow(context),
+      _switchRow(
+        context,
+        icon: Icons.subtitles_outlined,
+        title: '桌面歌词',
+        value: desktopLyricsEnabled,
+        onChanged: (_) => widget.onToggleDesktopLyrics(),
+      ),
+      _settingRow(
+        context,
+        icon: Icons.format_size_rounded,
+        title: '歌词设置',
+        value: '${lyricFontSize.toInt()}号',
+        trailing: Icon(
+          Icons.chevron_right_rounded,
+          size: 20,
+          color: scheme.outline,
+        ),
+        onTap: () => _popThen(widget.onLyricSettings),
+      ),
+      _switchRow(
+        context,
+        icon: Icons.fullscreen_rounded,
+        title: '沉浸式歌词',
+        value: immersiveEnabled,
+        onChanged: (next) {
+          // 横屏控制右半屏“仅歌词”形态，竖屏控制歌词页播放栏的
+          // 弹出/隐藏（各自的设置互不影响）。
+          widget.isLandscape
+              ? ref
+                    .read(settingsProvider.notifier)
+                    .setLandscapeImmersiveLyrics(next)
+              : ref
+                    .read(settingsProvider.notifier)
+                    .setPortraitImmersiveLyrics(next);
+        },
+      ),
+      // 本地歌曲的歌词偏移入口已移到上方快捷按钮位，
+      // 此处仅在在线歌曲时保留设置行。
+      if (!isLocal)
+        _panelRow(
+          context,
+          icon: Icons.sync_alt_rounded,
+          title: '歌词偏移',
+          value: lyricsOffsetLabel(widget.initialOffsetTenths),
+          onOpen: widget.onShowLyricsOffset,
+        ),
+      _panelRow(
+        context,
+        icon: Icons.equalizer_rounded,
+        title: '音效',
+        value: effectsActive ? '开' : '关',
+        onOpen: widget.onShowEffects,
+      ),
+      // 全屏音乐可视化页（粒子地形/星云 + 歌词 + 脉冲触发）。
+      _panelRow(
+        context,
+        icon: Icons.graphic_eq_rounded,
+        title: '音乐可视化',
+        value: '',
+        onOpen: () => context.push('/visualizer'),
+      ),
+      // 应用内音量：与设置页滑杆/音量键同源（settingsProvider.
+      // setVolume），拖动实时下发、弹层不收起；悬浮窗音量条
+      // 同源跟随。行高与 _settingRow 对齐（52），避免弹层
+      // 行高不均。
+      Container(
+        constraints: const BoxConstraints(minHeight: 52),
+        alignment: Alignment.centerLeft,
+        padding: const EdgeInsets.symmetric(horizontal: 6),
+        child: Row(
+          children: [
+            Icon(
+              Icons.volume_up_rounded,
               size: 20,
-              color: scheme.outline,
+              color: scheme.onSurfaceVariant,
             ),
-            onTap: () => _popThen(widget.onLyricSettings),
-          ),
-          _switchRow(
-            context,
-            icon: Icons.fullscreen_rounded,
-            title: '沉浸式歌词',
-            value: immersiveEnabled,
-            onChanged: (next) {
-              // 横屏控制右半屏“仅歌词”形态，竖屏控制歌词页播放栏的
-              // 弹出/隐藏（各自的设置互不影响）。
-              widget.isLandscape
-                  ? ref
-                        .read(settingsProvider.notifier)
-                        .setLandscapeImmersiveLyrics(next)
-                  : ref
-                        .read(settingsProvider.notifier)
-                        .setPortraitImmersiveLyrics(next);
-            },
-          ),
-          // 本地歌曲的歌词偏移入口已移到上方快捷按钮位，
-          // 此处仅在在线歌曲时保留设置行。
-          if (!isLocal)
-            _panelRow(
-              context,
-              icon: Icons.sync_alt_rounded,
-              title: '歌词偏移',
-              value: lyricsOffsetLabel(widget.initialOffsetTenths),
-              onOpen: widget.onShowLyricsOffset,
+            const SizedBox(width: 11),
+            Text(
+              '应用内音量',
+              style: TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w600,
+                color: scheme.onSurface,
+              ),
             ),
-          _panelRow(
-            context,
-            icon: Icons.equalizer_rounded,
-            title: '音效',
-            value: effectsActive ? '开' : '关',
-            onOpen: widget.onShowEffects,
-          ),
-          // 全屏音乐可视化页（粒子地形/星云 + 歌词 + 脉冲触发）。
-          _panelRow(
-            context,
-            icon: Icons.graphic_eq_rounded,
-            title: '音乐可视化',
-            value: '',
-            onOpen: () => context.push('/visualizer'),
-          ),
-          // 应用内音量：与设置页滑杆/音量键同源（settingsProvider.
-          // setVolume），拖动实时下发、弹层不收起；悬浮窗音量条
-          // 同源跟随。行高与 _settingRow 对齐（52），避免弹层
-          // 行高不均。
-          Container(
-            constraints: const BoxConstraints(minHeight: 52),
-            alignment: Alignment.centerLeft,
-            padding: const EdgeInsets.symmetric(horizontal: 6),
-            child: Row(
-              children: [
-                Icon(
-                  Icons.volume_up_rounded,
-                  size: 20,
+            Expanded(
+              child: SliderTheme(
+                data: SliderThemeData(
+                  trackHeight: 3,
+                  overlayShape: SliderComponentShape.noOverlay,
+                ),
+                child: Slider(
+                  value: (settings?.volume ?? 1.0).clamp(
+                    0.0,
+                    1.0,
+                  ),
+                  onChanged: (v) => ref
+                      .read(settingsProvider.notifier)
+                      .setVolume(v),
+                ),
+              ),
+            ),
+            SizedBox(
+              width: 40,
+              child: Text(
+                '${((settings?.volume ?? 1.0) * 100).round()}%',
+                textAlign: TextAlign.end,
+                style: TextStyle(
+                  fontSize: 12,
                   color: scheme.onSurfaceVariant,
                 ),
-                const SizedBox(width: 11),
-                Text(
-                  '应用内音量',
-                  style: TextStyle(
-                    fontSize: 15,
-                    fontWeight: FontWeight.w600,
-                    color: scheme.onSurface,
-                  ),
-                ),
-                Expanded(
-                  child: SliderTheme(
-                    data: SliderThemeData(
-                      trackHeight: 3,
-                      overlayShape: SliderComponentShape.noOverlay,
-                    ),
-                    child: Slider(
-                      value: (settings?.volume ?? 1.0).clamp(
-                        0.0,
-                        1.0,
-                      ),
-                      onChanged: (v) => ref
-                          .read(settingsProvider.notifier)
-                          .setVolume(v),
-                    ),
-                  ),
-                ),
-                SizedBox(
-                  width: 40,
-                  child: Text(
-                    '${((settings?.volume ?? 1.0) * 100).round()}%',
-                    textAlign: TextAlign.end,
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: scheme.onSurfaceVariant,
-                    ),
-                  ),
-                ),
-              ],
+              ),
             ),
-          ),
-          _settingRow(
-            context,
-            icon: coverStyleIcon(coverStyle),
-            title: '封面样式',
-            value: coverStyleLabel(coverStyle),
-            onTap: widget.onCycleCoverStyle,
-          ),
-          _panelRow(
-            context,
-            icon: Icons.mode_comment_outlined,
-            title: '查看评论',
-            onOpen: widget.onShowComments,
-          ),
-          _panelRow(
-            context,
-            icon: Icons.timer_outlined,
-            title: '定时关闭',
-            value: _sleepTimerLabel(sleepTimerEndsAt),
-            onOpen: widget.onPickSleepTimer,
-          ),
-          _panelRow(
-            context,
-            icon: Icons.content_cut_rounded,
-            title: '自定义播放区间',
-            value: '跳过头部/尾部',
-            onOpen: widget.onShowSkipRange,
-          ),
-        ],
+          ],
+        ),
       ),
-    );
+      _settingRow(
+        context,
+        icon: coverStyleIcon(coverStyle),
+        title: '封面样式',
+        value: coverStyleLabel(coverStyle),
+        onTap: widget.onCycleCoverStyle,
+      ),
+      _panelRow(
+        context,
+        icon: Icons.mode_comment_outlined,
+        title: '查看评论',
+        onOpen: widget.onShowComments,
+      ),
+      _panelRow(
+        context,
+        icon: Icons.timer_outlined,
+        title: '定时关闭',
+        value: _sleepTimerLabel(sleepTimerEndsAt),
+        onOpen: widget.onPickSleepTimer,
+      ),
+      _panelRow(
+        context,
+        icon: Icons.content_cut_rounded,
+        title: '自定义播放区间',
+        value: '跳过头部/尾部',
+        onOpen: widget.onShowSkipRange,
+      ),
+    ];
 
     if (widget.isLandscape) {
       return SafeArea(
@@ -5578,11 +5573,11 @@ class _PlayerMoreSheetState extends ConsumerState<_PlayerMoreSheet> {
                 ),
                 const SizedBox(width: 16),
                 Expanded(
-                  child: Column(
+                  child: ListView(
                     children: [
                       shortcuts,
                       const SizedBox(height: 8),
-                      Expanded(child: settingsList),
+                      ...settingsRows,
                     ],
                   ),
                 ),
@@ -5593,18 +5588,16 @@ class _PlayerMoreSheetState extends ConsumerState<_PlayerMoreSheet> {
       );
     }
 
-    // 弹层总高不超过屏幕 60%：信息条与 5 个快捷按钮固定可见，
-    // 下方设置列表独立滚动。
+    // 竖屏将顶部卡片、快捷按钮和设置放进同一个滚动区。
     return SafeArea(
       child: ConstrainedBox(
         constraints: BoxConstraints(
-          maxHeight: MediaQuery.sizeOf(context).height * .60,
+          maxHeight: MediaQuery.sizeOf(context).height * .76,
         ),
         child: Padding(
           padding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
+          child: ListView(
+            shrinkWrap: true,
             children: [
               // 顶部当前歌曲信息卡：封面缩略图 + 歌名/副标题 + 分享，
               // 整卡可点进入歌曲信息面板（平台/ID/作者）。参考 BakaMusic
@@ -5698,7 +5691,7 @@ class _PlayerMoreSheetState extends ConsumerState<_PlayerMoreSheet> {
               // 5 个圆形快捷按钮。
               shortcuts,
               const SizedBox(height: 14),
-              Flexible(child: settingsList),
+              ...settingsRows,
             ],
           ),
         ),
@@ -6537,7 +6530,9 @@ class _AssociatedLyricsCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final source = association.source == 'plugin'
+    final source = association.source == 'bilibili-auto'
+        ? '自动关联 · '
+        : association.source == 'plugin'
         ? (association.pluginName?.trim().isNotEmpty == true
               ? '插件：${association.pluginName}'
               : '插件歌词')

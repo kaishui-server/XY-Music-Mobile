@@ -127,10 +127,11 @@ class PlaybackRelinkProposal {
 }
 
 class PlaybackNoticeEvent {
-  const PlaybackNoticeEvent(this.id, this.message);
+  const PlaybackNoticeEvent(this.id, this.message, {this.success = false});
 
   final int id;
   final String message;
+  final bool success;
 }
 
 final playbackRelinkProposalProvider = StateProvider<PlaybackRelinkProposal?>(
@@ -7324,7 +7325,10 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       state = state.copyWith(isLoading: false, errorMessage: null);
       // 空闲预解析下一首的播放地址，切歌时直接命中运行时缓存。
       unawaited(_prefetchNextSource());
-      if (plugin != null && !(state.current?.lyricsAttempted ?? false)) {
+      if (plugin != null &&
+          (!(state.current?.lyricsAttempted ?? false) ||
+              (plugin.id == bilibiliProPluginId &&
+                  state.current?.lyricsRaw?.trim().isNotEmpty != true))) {
         unawaited(_loadPluginLyrics(index, plugin, item));
       } else if (plugin == null &&
           playbackSourceTypeFor(item) == PlaybackSourceType.localFile &&
@@ -8156,10 +8160,11 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     );
   }
 
-  void _publishNotice(String message) {
+  void _publishNotice(String message, {bool success = false}) {
     _ref.read(playbackNoticeEventProvider.notifier).state = PlaybackNoticeEvent(
       ++_noticeId,
       message,
+      success: success,
     );
   }
 
@@ -10094,11 +10099,137 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     }
   }
 
+  static const _bilibiliAutoLyricsOptOutKey = 'bilibiliAutoLyricsOptOutV1';
+  (int, String)? _bilibiliAutoLyricsAttempt;
+  int _lyricsChoiceRevision = 0;
+  Future<void> _lyricsAssociationWrites = Future.value();
+
+  Future<void> _queueLyricsAssociationWrite(Future<void> Function() action) {
+    final write = _lyricsAssociationWrites.then((_) => action());
+    _lyricsAssociationWrites = write.catchError((Object _) {});
+    return write;
+  }
+
+  Future<void> _loadBilibiliAutoLyrics(
+    int index,
+    EnabledMusicPlugin plugin,
+    QueueItem item,
+  ) async {
+    if (state.current?.path != item.path || state.queueIndex != index) return;
+    final request = (_playRequestId, item.path);
+    if (_bilibiliAutoLyricsAttempt == request) return;
+    _bilibiliAutoLyricsAttempt = request;
+    final revision = _lyricsChoiceRevision;
+    bool stillCurrent() =>
+        mounted &&
+        request.$1 == _playRequestId &&
+        revision == _lyricsChoiceRevision &&
+        state.queueIndex == index &&
+        state.current?.path == item.path;
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (!stillCurrent() ||
+          (prefs.getStringList(_bilibiliAutoLyricsOptOutKey) ?? []).contains(item.path) ||
+          await rememberedLyricsAssociation(item.path) != null) {
+        return;
+      }
+      final runtime = _ref.read(pluginRuntimeProvider);
+      final song = await runtime.getBilibiliRecognizedSong(
+        item.pluginData ?? const {},
+        path: item.path,
+      );
+      if (!stillCurrent() || song == null || song.artist.isEmpty) return;
+      final duration = state.duration > 0
+          ? (state.duration * 1000).round()
+          : item.durationMs;
+      final result = await _findBilibiliLyrics(
+        runtime, plugin, item, song, duration,
+      );
+      if (!stillCurrent() || result == null) return;
+
+      await setCurrentLyrics(
+        result.lyrics,
+        association: RememberedLyricsAssociation(
+          source: 'bilibili-auto',
+          pluginName: result.source,
+          title: song.title,
+          artist: song.artist,
+          durationMs: duration,
+        ),
+      );
+      if (mounted &&
+          request.$1 == _playRequestId &&
+          revision + 1 == _lyricsChoiceRevision &&
+          state.current?.path == item.path) {
+        _publishNotice('已自动识别并关联歌词', success: true);
+      }
+    } catch (_) {
+      // 识曲和歌词搜索均不阻塞播放。
+    } finally {
+      if (stillCurrent()) {
+        _markLyricsAttemptedForPath(index, item.path);
+        _schedulePersistSession();
+      }
+    }
+  }
+
+  Future<({String lyrics, String source})?> _findBilibiliLyrics(
+    PluginRuntimeService runtime,
+    EnabledMusicPlugin plugin,
+    QueueItem item,
+    BilibiliRecognizedSong song,
+    int durationMs,
+  ) async {
+    final timed = RegExp(r'\[\d{1,3}:\d{2}|\[\d+,\d+\]|<\d{1,3}:\d{2}');
+    try {
+      final lyrics = await runtime.getLyrics(plugin, {
+        ...?item.pluginData,
+        'durationMs': durationMs,
+        'bilibiliRecognizedSong': {'title': song.title, 'artist': song.artist},
+      }).timeout(const Duration(seconds: 8));
+      if (timed.hasMatch(lyrics)) return (lyrics: lyrics, source: 'LRCLIB');
+    } catch (_) {}
+
+    final others = (await _ref.read(enabledMusicPluginsProvider.future))
+        .where((candidate) => !isBilibiliPluginSource(candidate))
+        .take(3);
+    final results = await Future.wait(others.map((candidate) async {
+      try {
+        final songs = await runtime.search(candidate, song.searchQuery)
+            .timeout(const Duration(seconds: 5));
+        for (final track in songs) {
+          if (pluginLyricsSongMatchScore(
+                title: song.title,
+                artist: song.artist,
+                candidateTitle: track.title,
+                candidateArtist: track.artist,
+              ) != 100 ||
+              (durationMs > 0 &&
+                  (track.durationMs <= 0 ||
+                      (track.durationMs - durationMs).abs() > max(8000, durationMs * .05)))) {
+            continue;
+          }
+          final lyrics = await runtime.getLyrics(candidate, track.rawData)
+              .timeout(const Duration(seconds: 5));
+          if (timed.hasMatch(lyrics)) return (lyrics: lyrics, source: candidate.name);
+          break;
+        }
+      } catch (_) {}
+      return null;
+    }));
+    return results.whereType<({String lyrics, String source})>().firstOrNull;
+  }
+
   Future<void> _loadPluginLyrics(
     int index,
     EnabledMusicPlugin plugin,
     QueueItem item,
   ) async {
+    if (plugin.id == bilibiliProPluginId) {
+      await _loadBilibiliAutoLyrics(index, plugin, item);
+      return;
+    }
     if (item.pluginData == null) return;
     try {
       final lyrics = await _ref
@@ -10694,23 +10825,42 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       return;
     }
     final item = state.queue[index];
+    _lyricsChoiceRevision++;
     _updateQueueLyrics(index, lyrics);
-    await _saveRememberedLyrics(item.path, lyrics);
-    if (association != null) {
-      await _saveRememberedLyricsAssociation(
-        item.path,
-        association,
-        item.lyricsRaw ?? '',
-      );
-    }
-    await _persistSession();
+    await _queueLyricsAssociationWrite(() async {
+      await _saveRememberedLyrics(item.path, lyrics);
+      if (association != null) {
+        await _saveRememberedLyricsAssociation(
+          item.path,
+          association,
+          item.lyricsRaw ?? '',
+        );
+      }
+    });
+    if (mounted) await _persistSession();
   }
 
-  /// 取消当前歌曲的手动关联歌词，恢复关联前保存的默认歌词，并重新探测歌词。
+  /// 取消关联并恢复原歌词。主动取消时保留用户选择，避免自动重新关联。
   Future<void> clearCurrentLyricsAssociation() async {
     final item = state.current;
     if (item == null) return;
-    final original = await _removeRememberedLyricsAssociation(item.path);
+    final revision = ++_lyricsChoiceRevision;
+    String? original;
+    await _queueLyricsAssociationWrite(() async {
+      if (item.pluginId == bilibiliProPluginId) {
+        final prefs = await SharedPreferences.getInstance();
+        final paths = [...?prefs.getStringList(_bilibiliAutoLyricsOptOutKey)]
+          ..remove(item.path)
+          ..add(item.path);
+        await prefs.setStringList(
+          _bilibiliAutoLyricsOptOutKey,
+          paths.length > 150 ? paths.sublist(paths.length - 150) : paths,
+        );
+      }
+      original = await _removeRememberedLyricsAssociation(item.path);
+    });
+    if (!mounted || revision != _lyricsChoiceRevision ||
+        state.current?.path != item.path) return;
     final index = state.queueIndex;
     if (index < 0 || index >= state.queue.length) return;
     final restoredLyrics = original?.trim() ?? '';
@@ -10718,7 +10868,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     queue[index] = item.copyWith(
       lyricsRaw: restoredLyrics.isEmpty ? null : restoredLyrics,
       clearLyricsRaw: restoredLyrics.isEmpty,
-      lyricsAttempted: restoredLyrics.isNotEmpty,
+      lyricsAttempted: restoredLyrics.isNotEmpty || item.pluginId == bilibiliProPluginId,
     );
     state = state.copyWith(queue: queue, current: queue[index]);
     if (playbackSourceTypeFor(item) == PlaybackSourceType.localFile &&
@@ -10740,7 +10890,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       }
     }
     await _persistSession();
-    if (restoredLyrics.isEmpty) {
+    if (restoredLyrics.isEmpty && item.pluginId != bilibiliProPluginId) {
       await ensureCurrentLyricsChecked();
     }
   }

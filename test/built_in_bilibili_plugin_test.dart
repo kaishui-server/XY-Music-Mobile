@@ -143,7 +143,8 @@ void main() {
     );
     expect(favoriteCookies, [session, null]);
   });
-  test('识曲使用当前分 P 的 BGM 标签和对应歌手、封面', () async {
+  test('识曲使用当前分 P 且跨运行时复用缓存', () async {
+    SharedPreferences.setMockInitialValues({});
     final requests = <String>[];
     final runtime = PluginRuntimeService(
       httpClient: MockClient((request) async {
@@ -195,6 +196,15 @@ void main() {
     expect(song?.artist, '测试歌手');
     expect(song?.searchQuery, '测试歌曲 测试歌手');
     expect(song?.coverUrl, startsWith('https://i0.hdslb.com/'));
+    final reopened = PluginRuntimeService(
+      httpClient: MockClient((_) async => fail('缓存命中不应发请求')),
+    );
+    addTearDown(reopened.dispose);
+    final cached = await reopened.getBilibiliRecognizedSong({
+      'rawData': {'bvid': 'BV1M741177Kg', 'page': 2},
+    });
+    expect(cached?.title, '测试歌曲');
+    expect(cached?.artist, '测试歌手');
     expect(requests, [
       '/x/web-interface/view',
       '/x/web-interface/view/detail/tag',
@@ -202,7 +212,8 @@ void main() {
     ]);
   });
 
-  test('已有 CID 时直接查标签，没有识曲结果则不查歌曲详情', () async {
+  test('无识曲结果同样缓存并跳过歌曲详情', () async {
+    SharedPreferences.setMockInitialValues({});
     var calls = 0;
     final runtime = PluginRuntimeService(
       httpClient: MockClient((request) async {
@@ -221,7 +232,50 @@ void main() {
       await runtime.getBilibiliRecognizedSong({'aid': 1234, 'cid': 5678}),
       isNull,
     );
+    expect(
+      await runtime.getBilibiliRecognizedSong({'aid': 1234, 'cid': 5678}),
+      isNull,
+    );
     expect(calls, 1);
+  });
+  test('已识曲的 B 站歌曲通过插件取外部同步歌词', () async {
+    const plugin = EnabledMusicPlugin(
+      id: bilibiliProPluginId,
+      name: '哔哩哔哩Pro',
+      path: builtInBilibiliPluginAsset,
+    );
+    final runtime = PluginRuntimeService(
+      httpClient: MockClient((request) async {
+        expect(request.url.host, 'lrclib.net');
+        expect(request.url.path, '/api/search');
+        expect(request.url.queryParameters, {
+          'track_name': '测试曲目',
+          'artist_name': '测试歌手',
+        });
+        expect(request.headers['cookie'], isNull);
+        return http.Response.bytes(
+          utf8.encode(
+            jsonEncode([
+              {
+                'trackName': '测试曲目',
+                'artistName': '测试歌手',
+                'duration': 180,
+                'syncedLyrics': '[00:01.00]测试同步文本',
+              },
+            ]),
+          ),
+          200,
+        );
+      }),
+    );
+    addTearDown(runtime.dispose);
+    expect(
+      await runtime.getLyrics(plugin, {
+        'durationMs': 180000,
+        'bilibiliRecognizedSong': {'title': '测试曲目', 'artist': '测试歌手'},
+      }),
+      '[00:01.00]测试同步文本',
+    );
   });
   group('B 站公开关键词搜索', () {
     const plugin = EnabledMusicPlugin(

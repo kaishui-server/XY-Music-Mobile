@@ -452,6 +452,74 @@ async function importMusicItem(urlLike) {
   return getMusicInfo({ id: bvid || aid, bvid, aid });
 }
 
+async function recognizedMusic(item) {
+  if (item.bilibiliRecognizedSong) return item.bilibiliRecognizedSong;
+  const identity = item.bvid ? { bvid: item.bvid } : { aid: item.aid || item.id };
+  const detail = item.cid ? item : await getVideoView(item);
+  const part = Array.isArray(detail.pages) && detail.pages[Number(item.page || 1) - 1];
+  const cid = item.cid || (part && part.cid) || detail.cid;
+  if (!cid) return null;
+
+  const tags = await request("/x/web-interface/view/detail/tag", {
+    params: { ...identity, cid },
+    headers: HTTP_HEADERS,
+  });
+  const tag = Array.isArray(tags) && tags.find(row =>
+    row && row.tag_type === "bgm" && /^MA\d+$/.test(row.music_id),
+  );
+  if (!tag) return null;
+  const music = await request("/x/copyright-music-publicity/bgm/detail", {
+    params: { music_id: tag.music_id },
+    headers: HTTP_HEADERS,
+  });
+  return music && {
+    title: music.music_title,
+    artist: music.origin_artist || music.origin_artist_list ||
+      (Array.isArray(music.artists) ? music.artists.map(artist => artist && artist.name).filter(Boolean).join("、") : ""),
+  };
+}
+
+function lyricMatchKey(value) {
+  return String(value || "").normalize("NFKC").toLowerCase()
+    .replace(/[\s·・.'’\-_,，、]+/g, "");
+}
+
+async function getLyrics(item) {
+  if (!item || typeof item !== "object") return { lyric: "" };
+  try {
+    const song = await recognizedMusic(item);
+    const title = lyricMatchKey(song && song.title);
+    const artist = lyricMatchKey(song && song.artist);
+    if (!title || !artist) return { lyric: "" };
+    const response = await axios.get("https://lrclib.net/api/search", {
+      params: { track_name: song.title, artist_name: song.artist },
+      headers: {
+        "user-agent": "XY Music/Bilibili-Pro (https://github.com/kaishui-server/Bilibili-Pro)",
+        accept: "application/json",
+      },
+      timeout: 7000,
+    });
+    const duration = Number(item.durationMs) > 0 ? Number(item.durationMs) / 1000 : seconds(item.duration);
+    const distance = row => duration > 0 && Number(row.duration) > 0
+      ? Math.abs(Number(row.duration) - duration)
+      : Infinity;
+    const matches = (Array.isArray(response.data) ? response.data : []).filter(row =>
+      row && !row.instrumental &&
+      lyricMatchKey(row.trackName || row.name) === title &&
+      lyricMatchKey(row.artistName) === artist &&
+      typeof row.syncedLyrics === "string" && /\[\d{1,3}:\d{2}/.test(row.syncedLyrics) &&
+      (duration <= 0 || distance(row) <= Math.max(8, duration * 0.05)),
+    );
+    matches.sort((left, right) => distance(left) - distance(right));
+    if (duration <= 0 && new Set(matches.map(row => row.syncedLyrics.trim())).size > 1) {
+      return { lyric: "" };
+    }
+    return { lyric: matches.length ? matches[0].syncedLyrics : "" };
+  } catch (_) {
+    return { lyric: "" };
+  }
+}
+
 function favoriteFolderId(input) {
   const text = String(input || "").trim();
   if (/^[1-9]\d*$/.test(text)) return text;
@@ -526,7 +594,7 @@ module.exports = {
   id: "bilibili-home-complete",
   platform: "哔哩哔哩Pro",
   appVersion: ">=0.0",
-  version: "1.0.18",
+  version: "1.0.19",
   author: "XYMusic-Firefox",
   remark: "更强的哔哩哔哩插件，支持获取作者完整作品、合集、系列、视频，支持导入收藏夹。音乐交流群656117919",
   cacheControl: "no-cache",
@@ -550,6 +618,7 @@ module.exports = {
   getMediaSource,
   getMvSource,
   getMusicInfo,
+  getLyrics,
   getAlbumInfo,
   importMusicItem,
   importMusicSheet,
