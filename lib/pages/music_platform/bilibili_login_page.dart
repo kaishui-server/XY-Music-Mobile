@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:qr_flutter/qr_flutter.dart';
@@ -10,6 +12,7 @@ import 'package:qr_flutter/qr_flutter.dart';
 import '../../src/music_platform/bilibili_qr_login.dart';
 import '../../src/plugins/bilibili_pro_credentials.dart';
 import '../../src/plugins/plugin_runtime.dart';
+import '../../src/ui/external_link.dart';
 
 const _loginUrl = 'https://passport.bilibili.com/login';
 const _cookieUrl = 'https://api.bilibili.com/';
@@ -134,13 +137,11 @@ class _BilibiliLoginSheetState extends ConsumerState<BilibiliLoginSheet> {
                   if (_method == BilibiliLoginMethod.qr)
                     _BilibiliQrPanel(onConfirmed: _save)
                   else
-                    SizedBox(
-                      height: formHeight,
-                      child: _BilibiliWebForm(
-                        key: ValueKey(_method),
-                        method: _method,
-                        onConfirmed: _save,
-                      ),
+                    _BilibiliNativeForm(
+                      key: ValueKey(_method),
+                      method: _method,
+                      verificationHeight: formHeight,
+                      onConfirmed: _save,
                     ),
                   if (_error case final error?)
                     Text(
@@ -285,174 +286,502 @@ class _BilibiliQrPanelState extends ConsumerState<_BilibiliQrPanel> {
   }
 }
 
-class _BilibiliWebForm extends StatefulWidget {
-  const _BilibiliWebForm({
+enum _LoginAction { sendSms, login }
+
+class _BilibiliNativeForm extends StatefulWidget {
+  const _BilibiliNativeForm({
     super.key,
     required this.method,
+    required this.verificationHeight,
     required this.onConfirmed,
   });
 
   final BilibiliLoginMethod method;
+  final double verificationHeight;
   final Future<void> Function(String) onConfirmed;
 
   @override
-  State<_BilibiliWebForm> createState() => _BilibiliWebFormState();
+  State<_BilibiliNativeForm> createState() => _BilibiliNativeFormState();
 }
 
-class _BilibiliWebFormState extends State<_BilibiliWebForm> {
+class _BilibiliNativeFormState extends State<_BilibiliNativeForm> {
+  final _account = TextEditingController();
+  final _secret = TextEditingController();
   InAppWebViewController? _controller;
   Timer? _timer;
   bool _checking = false;
   bool _ready = false;
-  String? _error;
-  int _readinessChecks = 0;
+  bool _loadFailed = false;
+  bool _verification = false;
+  bool _verificationPage = false;
+  bool _hidePassword = true;
+  _LoginAction? _action;
+  DateTime? _loadStarted;
+  DateTime? _submittedAt;
+  String? _status;
+  String? _sentPhone;
+  String? _submittedPhone;
+  int _smsSeconds = 0;
+  String _dialCode = '86';
+  Map<String, String> _dialCodes = const {'86': '中国大陆'};
+
+  bool get _sms => widget.method == BilibiliLoginMethod.sms;
 
   @override
   void dispose() {
     _timer?.cancel();
+    _account.dispose();
+    _secret.dispose();
     super.dispose();
   }
 
   Future<void> _check() async {
     final controller = _controller;
-    if (_checking || _error != null || controller == null) return;
+    if (_checking || _loadFailed || controller == null) return;
     _checking = true;
     try {
       final url = await controller.getUrl();
-      if (!mounted || !_isBilibiliLoginUrl(url)) return;
-      final cookies = await CookieManager.instance().getCookies(
-        url: WebUri(_cookieUrl),
-      );
       if (!mounted) return;
-      final header = bilibiliCookieHeader({
-        for (final cookie in cookies) cookie.name: cookie.value,
-      });
-      if (header != null) {
-        try {
-          await widget.onConfirmed(header);
-          _timer?.cancel();
-        } catch (_) {
-          if (mounted) setState(() => _error = '暂时无法保存登录信息');
-        }
-        return;
-      }
-      if (_ready) return;
-      if (url?.host == 'passport.bilibili.com' && url?.path == '/login') {
-        final method = widget.method;
-        final ready = await controller.evaluateJavascript(
-          source: _officialFormScript(method == BilibiliLoginMethod.sms),
+      if (_action != null && _isBilibiliLoginUrl(url)) {
+        final cookies = await CookieManager.instance().getCookies(
+          url: WebUri(_cookieUrl),
         );
-        if (!mounted || method != widget.method) return;
-        if (ready == true) {
-          setState(() => _ready = true);
-        } else if (++_readinessChecks >= 15) {
-          setState(() => _error = 'B 站登录表单加载超时');
+        if (!mounted || _action == null) return;
+        final header = bilibiliCookieHeader({
+          for (final cookie in cookies) cookie.name: cookie.value,
+        });
+        if (header != null) {
+          try {
+            await widget.onConfirmed(header);
+            _timer?.cancel();
+          } catch (_) {
+            if (mounted) _finish('暂时无法保存登录信息');
+          }
+          return;
+        }
+      }
+      if (_verificationPage) return;
+      if (url?.origin == 'https://passport.bilibili.com' &&
+          url?.path == '/login') {
+        if (!_ready) {
+          final ready = await controller.evaluateJavascript(
+            source: _prepareOfficialForm(_sms),
+          );
+          if (!mounted) return;
+          if (ready == true) setState(() => _ready = true);
+        }
+        if (_ready &&
+            (_action != null ||
+                _smsSeconds > 0 ||
+                (_sms && _dialCodes.length == 1))) {
+          final result = await controller.evaluateJavascript(
+            source: _officialStatus,
+          );
+          if (!mounted) return;
+          final decoded = result is String ? jsonDecode(result) : null;
+          if (decoded is Map) _updateStatus(decoded);
         }
       }
     } catch (_) {
-      if (mounted && !_ready && ++_readinessChecks >= 15) {
-        setState(() => _error = 'B 站登录表单加载失败');
-      }
+      // 导航期间 WebView 可能暂时无法读状态，下次轮询继续检查。
     } finally {
       _checking = false;
+      if (mounted &&
+          !_ready &&
+          !_verificationPage &&
+          _elapsed(_loadStarted, const Duration(seconds: 20))) {
+        setState(() {
+          _loadFailed = true;
+          _status = 'B 站登录服务连接失败，请重试。';
+        });
+      } else if (mounted &&
+          _action != null &&
+          !_verification &&
+          _elapsed(_submittedAt, const Duration(seconds: 20))) {
+        _finish('B 站登录服务响应超时，请重试。');
+      }
     }
+  }
+
+  bool _elapsed(DateTime? start, Duration limit) =>
+      start != null && DateTime.now().difference(start) >= limit;
+
+  void _updateStatus(Map status) {
+    final countries = status['countries'];
+    if (_sms &&
+        _dialCodes.length == 1 &&
+        countries is Map &&
+        countries.length > 1) {
+      setState(() => _dialCodes = Map<String, String>.from(countries));
+    }
+    final seconds = status['smsSeconds'] as int? ?? 0;
+    final verification = _action != null && status['verification'] == true;
+    final wasVerifying = _verification;
+    if (_smsSeconds != seconds || wasVerifying != verification) {
+      setState(() {
+        _smsSeconds = seconds;
+        _verification = verification;
+        if (wasVerifying && !verification) _submittedAt = DateTime.now();
+      });
+    }
+    if (_action == _LoginAction.sendSms && seconds > 0) {
+      _sentPhone = _submittedPhone;
+      _finish('验证码已发送，请查收短信。');
+      return;
+    }
+    if (_action == null || verification) return;
+    final message = status['message'];
+    if (message is String && message.isNotEmpty) {
+      _finish(message);
+    }
+  }
+
+  void _finish(String message) {
+    setState(() {
+      _action = null;
+      _submittedAt = null;
+      _verification = false;
+      _verificationPage = false;
+      _status = message;
+    });
   }
 
   void _reload() {
     setState(() {
-      _error = null;
+      _action = null;
+      _status = null;
       _ready = false;
-      _readinessChecks = 0;
+      _loadFailed = false;
+      _verification = false;
+      _verificationPage = false;
+      _loadStarted = DateTime.now();
+      _submittedAt = null;
+      _smsSeconds = 0;
+      _sentPhone = null;
     });
     unawaited(
       _controller?.loadUrl(urlRequest: URLRequest(url: WebUri(_loginUrl))),
     );
   }
 
+  Future<void> _submit(_LoginAction action) async {
+    final controller = _controller;
+    if (!_ready || _action != null || controller == null) return;
+    final account = _account.text.trim();
+    final secret = _secret.text;
+    final phone = '+$_dialCode $account';
+    if (_sms &&
+        (account.isEmpty ||
+            (_dialCode == '86' &&
+                !RegExp(r'^1[3-9]\d{9}$').hasMatch(account)))) {
+      setState(() => _status = '请输入有效的手机号。');
+      return;
+    }
+    if (_sms && action == _LoginAction.login) {
+      if (phone != _sentPhone) {
+        setState(() => _status = '请先为该手机号获取验证码。');
+        return;
+      }
+      if (secret.length != 6) {
+        setState(() => _status = '请输入 6 位短信验证码。');
+        return;
+      }
+    } else if (!_sms && (account.isEmpty || secret.isEmpty)) {
+      setState(() => _status = '请输入账号和密码。');
+      return;
+    }
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _action = action;
+      _submittedPhone = _sms ? phone : null;
+      _submittedAt = DateTime.now();
+      _status = null;
+    });
+    try {
+      final result = await controller.callAsyncJavaScript(
+        functionBody: _submitOfficialForm,
+        arguments: {
+          'sms': _sms,
+          'sendSms': action == _LoginAction.sendSms,
+          'account': account,
+          'dialCode': _dialCode,
+          'secret': action == _LoginAction.sendSms ? '' : secret,
+        },
+      );
+      if (!mounted || _action != action) return;
+      if (result?.value == true) return;
+    } catch (_) {
+      // 不记录带有账号或密码的 WebView 调用。
+    }
+    if (mounted && _action == action) {
+      _finish('B 站暂时无法提交登录请求，请重试。');
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(12),
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          InAppWebView(
-            initialUrlRequest: URLRequest(url: WebUri(_loginUrl)),
-            initialSettings: InAppWebViewSettings(
-              useShouldOverrideUrlLoading: true,
-              allowFileAccess: false,
-              allowContentAccess: false,
-              mixedContentMode: MixedContentMode.MIXED_CONTENT_NEVER_ALLOW,
-              preferredContentMode: UserPreferredContentMode.DESKTOP,
-              supportMultipleWindows: false,
-              isInspectable: false,
-            ),
-            onWebViewCreated: (controller) {
-              _controller = controller;
-              _timer = Timer.periodic(const Duration(seconds: 1), (_) {
-                if (mounted) unawaited(_check());
-              });
-            },
-            shouldOverrideUrlLoading: (_, navigation) async =>
-                navigation.isForMainFrame &&
-                    !_isBilibiliLoginUrl(navigation.request.url)
-                ? NavigationActionPolicy.CANCEL
-                : NavigationActionPolicy.ALLOW,
-            onLoadStart: (_, url) {
-              if (!mounted) return;
-              final verificationPage =
-                  url?.host == 'security.bilibili.com' ||
-                  url?.host == 'account.bilibili.com' ||
-                  (url?.host == 'passport.bilibili.com' &&
-                      url?.path != '/login');
-              setState(() => _ready = verificationPage);
-            },
-            onLoadStop: (_, _) => unawaited(_check()),
-            onReceivedError: (_, request, _) {
-              if (request.isForMainFrame == true && mounted) {
-                setState(() => _error = 'B 站登录表单加载失败');
-              }
-            },
-          ),
-          if (!_ready || _error != null)
-            ColoredBox(
-              color: Theme.of(context).colorScheme.surfaceContainerLow,
-              child: Center(
-                child: _error == null
-                    ? const CircularProgressIndicator()
-                    : Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(_error!),
-                          TextButton(
-                            onPressed: _reload,
-                            child: const Text('重试'),
+    final enabled = _ready && _action == null && !_loadFailed;
+    final showVerification =
+        !_loadFailed && (_verification || _verificationPage);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Stack(
+          children: [
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              height: widget.verificationHeight,
+              child: IgnorePointer(
+                ignoring: !showVerification,
+                child: ExcludeSemantics(
+                  excluding: !showVerification,
+                  child: Opacity(
+                    opacity: showVerification ? 1 : 0,
+                    child: Transform.translate(
+                      offset: showVerification
+                          ? Offset.zero
+                          : const Offset(-10000, 0),
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(12),
+                        child: InAppWebView(
+                          initialUrlRequest: URLRequest(url: WebUri(_loginUrl)),
+                          initialSettings: InAppWebViewSettings(
+                            useShouldOverrideUrlLoading: true,
+                            allowFileAccess: false,
+                            allowContentAccess: false,
+                            mixedContentMode:
+                                MixedContentMode.MIXED_CONTENT_NEVER_ALLOW,
+                            preferredContentMode:
+                                UserPreferredContentMode.DESKTOP,
+                            supportMultipleWindows: false,
+                            isInspectable: false,
                           ),
-                        ],
+                          onWebViewCreated: (controller) {
+                            _controller = controller;
+                            _loadStarted = DateTime.now();
+                            _timer = Timer.periodic(
+                              const Duration(milliseconds: 500),
+                              (_) => unawaited(_check()),
+                            );
+                          },
+                          shouldOverrideUrlLoading: (_, navigation) async =>
+                              navigation.isForMainFrame &&
+                                  !_isBilibiliLoginUrl(navigation.request.url)
+                              ? NavigationActionPolicy.CANCEL
+                              : NavigationActionPolicy.ALLOW,
+                          onLoadStart: (_, url) {
+                            if (!mounted) return;
+                            final host = url?.host;
+                            final path = url?.path;
+                            final verificationPage =
+                                _action != null &&
+                                _isBilibiliLoginUrl(url) &&
+                                (host == 'security.bilibili.com' ||
+                                    host == 'account.bilibili.com' ||
+                                    (host == 'passport.bilibili.com' &&
+                                        path != null &&
+                                        path != '/' &&
+                                        !path.startsWith('/login') &&
+                                        path != '/crossDomain' &&
+                                        !path.contains('callback')));
+                            setState(() {
+                              _ready = false;
+                              _verification = false;
+                              _verificationPage = verificationPage;
+                              _loadStarted = DateTime.now();
+                            });
+                          },
+                          onLoadStop: (_, _) => unawaited(_check()),
+                          onReceivedError: (_, request, _) {
+                            if (request.isForMainFrame == true && mounted) {
+                              setState(() {
+                                _loadFailed = true;
+                                _status = 'B 站登录服务连接失败，请重试。';
+                              });
+                            }
+                          },
+                        ),
                       ),
+                    ),
+                  ),
+                ),
               ),
             ),
+            if (showVerification)
+              SizedBox(
+                height: widget.verificationHeight,
+                width: double.infinity,
+              )
+            else
+              _buildFields(enabled),
+          ],
+        ),
+        if (showVerification)
+          TextButton(onPressed: _reload, child: const Text('取消验证，返回登录')),
+        if (_status case final status?) ...[
+          const SizedBox(height: 8),
+          Text(status, textAlign: TextAlign.center),
         ],
-      ),
+        if (_loadFailed)
+          TextButton(onPressed: _reload, child: const Text('重试')),
+      ],
     );
   }
+
+  Widget _buildFields(bool enabled) => AutofillGroup(
+    onDisposeAction: AutofillContextAction.cancel,
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        TextField(
+          controller: _account,
+          enabled: _action == null && !_loadFailed,
+          keyboardType: _sms ? TextInputType.phone : TextInputType.emailAddress,
+          autofillHints: [
+            _sms
+                ? AutofillHints.telephoneNumberNational
+                : AutofillHints.username,
+          ],
+          inputFormatters: _sms
+              ? [
+                  FilteringTextInputFormatter.digitsOnly,
+                  LengthLimitingTextInputFormatter(15),
+                ]
+              : null,
+          textInputAction: TextInputAction.next,
+          decoration: InputDecoration(
+            labelText: _sms ? '手机号' : '手机号或邮箱',
+            prefixIcon: _sms
+                ? PopupMenuButton<String>(
+                    tooltip: '选择国家或地区区号',
+                    enabled: enabled && _dialCodes.length > 1,
+                    onSelected: (value) => setState(() {
+                      _dialCode = value;
+                      _status = null;
+                    }),
+                    itemBuilder: (context) => [
+                      for (final entry in _dialCodes.entries)
+                        PopupMenuItem(
+                          value: entry.key,
+                          child: Text('${entry.value} +${entry.key}'),
+                        ),
+                    ],
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      child: Text('+$_dialCode'),
+                    ),
+                  )
+                : null,
+            border: const OutlineInputBorder(),
+          ),
+        ),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            Expanded(
+              child: TextField(
+                controller: _secret,
+                enabled: _action == null && !_loadFailed,
+                obscureText: !_sms && _hidePassword,
+                autocorrect: false,
+                enableSuggestions: false,
+                keyboardType: _sms
+                    ? TextInputType.number
+                    : TextInputType.visiblePassword,
+                autofillHints: [
+                  _sms ? AutofillHints.oneTimeCode : AutofillHints.password,
+                ],
+                inputFormatters: _sms
+                    ? [
+                        FilteringTextInputFormatter.digitsOnly,
+                        LengthLimitingTextInputFormatter(6),
+                      ]
+                    : null,
+                textInputAction: TextInputAction.done,
+                onSubmitted: enabled
+                    ? (_) => _submit(_LoginAction.login)
+                    : null,
+                decoration: InputDecoration(
+                  labelText: _sms ? '短信验证码' : '密码',
+                  border: const OutlineInputBorder(),
+                  suffixIcon: _sms
+                      ? null
+                      : IconButton(
+                          tooltip: _hidePassword ? '显示密码' : '隐藏密码',
+                          onPressed: () =>
+                              setState(() => _hidePassword = !_hidePassword),
+                          icon: Icon(
+                            _hidePassword
+                                ? Icons.visibility_outlined
+                                : Icons.visibility_off_outlined,
+                          ),
+                        ),
+                ),
+              ),
+            ),
+            if (_sms) ...[
+              const SizedBox(width: 8),
+              OutlinedButton(
+                onPressed: enabled && _smsSeconds == 0
+                    ? () => _submit(_LoginAction.sendSms)
+                    : null,
+                child: Text(_smsSeconds > 0 ? '${_smsSeconds}s 后重发' : '获取验证码'),
+              ),
+            ],
+          ],
+        ),
+        const SizedBox(height: 12),
+        FilledButton(
+          onPressed: enabled ? () => _submit(_LoginAction.login) : null,
+          child: Text(
+            _action == _LoginAction.sendSms
+                ? '正在获取验证码…'
+                : _action != null
+                ? '正在登录…'
+                : _ready || _loadFailed
+                ? '登录'
+                : '正在连接哔哩哔哩…',
+          ),
+        ),
+        Wrap(
+          alignment: WrapAlignment.center,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            const Text('登录即同意哔哩哔哩的'),
+            TextButton(
+              onPressed: () => openExternalUrl(
+                'https://www.bilibili.com/protocal/licence.html',
+              ),
+              child: const Text('用户协议'),
+            ),
+            TextButton(
+              onPressed: () => openExternalUrl(
+                'https://www.bilibili.com/blackboard/privacy-pc.html',
+              ),
+              child: const Text('隐私政策'),
+            ),
+          ],
+        ),
+        if (_sms) ...[
+          const SizedBox(height: 6),
+          Text(
+            '未注册的手机号将由哔哩哔哩自动注册。',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+        ],
+      ],
+    ),
+  );
 }
 
-// 仅在 B 站登录页选择表单和调整布局。输入、验证码及提交由官方表单处理。
-String _officialFormScript(bool sms) =>
+// 官方页面负责验证码、登录请求和会话。表单本身不在应用界面显示。
+String _prepareOfficialForm(bool sms) =>
     '''
 (() => {
   if (location.origin !== 'https://passport.bilibili.com' ||
       location.pathname !== '/login') return false;
-  const tabs = document.querySelector('.main__right .tabs_wp');
-  if (!tabs) return false;
-  const tab = tabs.querySelector(':scope > div:${sms ? 'last-child' : 'first-child'}');
-  if (!tab) return false;
-  if (!tab.classList.contains('tab_active')) {
-    tab.click();
-    return false;
-  }
-  if (!document.querySelector('.main__right .${sms ? "tab-sms" : "login-pwd"} .tab__form input')) return false;
   if (!document.getElementById('xy-login-layout')) {
     const viewport = document.querySelector('meta[name="viewport"]') ||
       document.head.appendChild(document.createElement('meta'));
@@ -461,26 +790,84 @@ String _officialFormScript(bool sms) =>
     const style = document.createElement('style');
     style.id = 'xy-login-layout';
     style.textContent = `
-      #biliMainHeader, #biliMainFooter, .bread-cut_wp, .login__main .main__left,
-      .main__middle-line, .main__right .tabs_wp, .third-party-login-wrapper,
-      .btn_wp .btn_other { display: none !important; }
+      #biliMainHeader, #biliMainFooter, .bread-cut_wp, .login-protocol,
+      .login__main .main__left, .main__middle-line, .main__right { display: none !important; }
       html, body, #passport-app { min-width: 0 !important; }
-      .login_wp { box-sizing: border-box; width: 100% !important; padding: 18px 10px !important; }
-      .login__main { display: block !important; width: 100% !important; }
-      .login__main .main__right { width: 100% !important; }
-      .main__right .tab-sms, .main__right .login-pwd, .main__right .tab__form, .main__right .btn_wp {
-        box-sizing: border-box; width: min(400px, 100%) !important;
-      }
-      .main__right .tab__form .form__item { padding-left: 10px; padding-right: 10px; }
-      .main__right .tab__form .form__item div:not(:last-child) { margin-right: 8px; }
-      .main__right input { min-width: 0; }
-      .main__right .clickable { flex-shrink: 0; }
-      .main__right .btn_wp .btn_primary { width: 100% !important; }
-      .login-protocol { margin-top: 24px; }
-      .login-protocol p { flex-wrap: wrap; }
+      .login_wp { box-sizing: border-box; width: 100% !important; }
     `;
     document.head.appendChild(style);
   }
-  return true;
+  const tab = document.querySelector('.main__right .tabs_wp > div:${sms ? 'last-child' : 'first-child'}');
+  if (!tab) return false;
+  if (!tab.classList.contains('tab_active')) {
+    tab.click();
+    return false;
+  }
+  return !!document.querySelector('.main__right .${sms ? 'tab-sms' : 'login-pwd'} .btn_primary');
+})()
+''';
+
+const _submitOfficialForm = r'''
+if (location.origin !== 'https://passport.bilibili.com' ||
+    location.pathname !== '/login' || !document.getElementById('xy-login-layout')) return false;
+const form = document.querySelector('.main__right ' + (sms ? '.tab-sms' : '.login-pwd'));
+const inputs = form?.querySelectorAll('.tab__form input');
+if (!inputs || inputs.length < 2) return false;
+const button = form.querySelector(sendSms ? '.clickable' : '.btn_primary');
+if (!button) return false;
+const currentDialCode = form.querySelector('.tab-sms__cid')?.textContent.trim();
+if (sms && currentDialCode !== '+' + dialCode) {
+  const option = Array.from(form.querySelectorAll('.area-code-select .option'))
+    .find(node => node.lastElementChild?.textContent.trim() === '+' + dialCode);
+  if (!option) return false;
+  option.click();
+}
+const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+setValue.call(inputs[0], account);
+inputs[0].dispatchEvent(new Event('input', {bubbles: true}));
+if (!sendSms) {
+  setValue.call(inputs[1], secret);
+  inputs[1].dispatchEvent(new Event('input', {bubbles: true}));
+}
+await Promise.resolve();
+if (button.classList.contains('disabled') ||
+    ['true', 'disabled', ''].includes(button.getAttribute('disabled'))) return false;
+window.xyPreviousLoginToast = document.querySelector('.toast__content');
+window.xyPreviousLoginToastText = window.xyPreviousLoginToast?.textContent;
+button.click();
+return true;
+''';
+
+const _officialStatus = r'''
+(() => {
+  if (location.origin !== 'https://passport.bilibili.com' ||
+      location.pathname !== '/login') return null;
+  const visible = node => {
+    for (let element = node; element; element = element.parentElement) {
+      const style = getComputedStyle(element);
+      if (style.display === 'none' || style.visibility === 'hidden' ||
+          Number(style.opacity) === 0) return false;
+    }
+    const bounds = node.getBoundingClientRect();
+    return bounds.width > 0 && bounds.height > 0;
+  };
+  const codeButton = document.querySelector('.tab-sms .clickable');
+  const seconds = codeButton?.textContent?.match(/[（(](\d+)[)）]/);
+  const toast = document.querySelector('.toast__content');
+  const message = toast && (toast !== window.xyPreviousLoginToast ||
+    toast.textContent !== window.xyPreviousLoginToastText) && visible(toast) &&
+    !toast.previousElementSibling?.classList.contains('toast__img_loading')
+    ? toast.textContent.trim() : '';
+  return JSON.stringify({
+    smsSeconds: seconds ? Number(seconds[1]) : 0,
+    countries: Object.fromEntries(Array.from(document.querySelectorAll('.tab-sms .area-code-select .option'))
+      .map(node => [node.lastElementChild.textContent.trim().slice(1), node.firstElementChild.textContent.trim()])
+      .filter(([code]) => /^\d+$/.test(code))),
+    message,
+    verification: Array.from(document.querySelectorAll(
+      '.dialog__mask .body__captcha-input, .geetest_panel, .geetest_holder, ' +
+      '.geetest_box, [class*="geetest_popup_wrap"], [class*="geetest_panel_"]'
+    )).some(visible),
+  });
 })()
 ''';

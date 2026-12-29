@@ -27,7 +27,9 @@ Future<void> _showWebLogin(BuildContext context, MusicPlatform platform) {
 
 /// 第三方音乐平台账号页：QQ / 网易 / 酷狗登录后可拉取在线收藏歌单。
 class PlatformAccountPage extends ConsumerWidget {
-  const PlatformAccountPage({super.key});
+  const PlatformAccountPage({super.key, this.showBilibiliFirst = false});
+
+  final bool showBilibiliFirst;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -55,9 +57,10 @@ class PlatformAccountPage extends ConsumerWidget {
             ),
           ),
           const SizedBox(height: 12),
+          if (showBilibiliFirst) const _BilibiliCard(),
           for (final platform in MusicPlatform.values)
             _PlatformCard(platform: platform, account: accounts[platform]),
-          const _BilibiliCard(),
+          if (!showBilibiliFirst) const _BilibiliCard(),
         ],
       ),
     );

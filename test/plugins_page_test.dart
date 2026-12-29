@@ -16,6 +16,8 @@ import 'package:xy_music/src/plugins/bilibili_pro_credentials.dart';
 import 'package:xy_music/src/plugins/plugin_runtime.dart';
 import 'package:xy_music/src/plugins/plugin_metadata.dart';
 
+import 'package:xy_music/src/widgets/bilibili_login_hint.dart';
+
 void main() {
   final metadata = PluginMetadata.parse(
     File(builtInBilibiliPluginAsset).readAsStringSync(),
@@ -88,6 +90,50 @@ void main() {
     expect(await readBilibiliProCredentials(), {
       'cookie': 'SESSDATA=test-session; DedeUserID=123',
     });
+  });
+
+  testWidgets('加载失败登录入口只对未登录用户显示，并定位到哔哩哔哩', (tester) async {
+    final provider = StateProvider((ref) => false);
+    final container = ProviderContainer(
+      overrides: [
+        bilibiliLoginConfiguredProvider.overrideWith(
+          (ref) async => ref.watch(provider),
+        ),
+      ],
+    );
+    final router = GoRouter(
+      routes: [
+        GoRoute(
+          path: '/',
+          builder: (_, _) => const Scaffold(body: BilibiliLoginHint()),
+        ),
+        GoRoute(
+          path: '/account/music-platform',
+          builder: (_, state) =>
+              Text(state.uri.queryParameters['platform'] ?? ''),
+        ),
+      ],
+    );
+    addTearDown(container.dispose);
+    addTearDown(router.dispose);
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp.router(routerConfig: router),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final login = find.text('前往哔哩哔哩登录');
+    expect(login, findsOneWidget);
+    await tester.tap(login);
+    await tester.pumpAndSettle();
+    expect(find.text('bilibili'), findsOneWidget);
+    router.pop();
+    await tester.pumpAndSettle();
+
+    container.read(provider.notifier).state = true;
+    await tester.pumpAndSettle();
+    expect(login, findsNothing);
   });
 
   testWidgets('新装时 MusicFree 自带音源默认启用且可停用', (tester) async {

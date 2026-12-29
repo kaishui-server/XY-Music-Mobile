@@ -54,6 +54,7 @@ import '../../src/ui/xy_theme.dart';
 import '../../src/ui/xy_video_wallpaper.dart';
 import '../../src/share/share_sheet.dart';
 import 'vinyl_tonearm.dart';
+import '../../src/widgets/bilibili_login_hint.dart';
 import '../../src/widgets/batch_download.dart';
 import '../../src/widgets/cover_edit_sheet.dart';
 import '../../src/widgets/cover_disk_cache.dart';
@@ -3776,6 +3777,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
             controller: _videoController,
             loading: _videoLoading,
             error: _videoError,
+            showBilibiliLogin: current?.pluginId == bilibiliProPluginId,
             landscape: _videoLandscape,
             onToggleOrientation: () => unawaited(_toggleVideoOrientation()),
             onClose: () => unawaited(_closeBilibiliVideo()),
@@ -7720,6 +7722,7 @@ class _BilibiliVideoView extends StatefulWidget {
     required this.controller,
     required this.loading,
     required this.error,
+    this.showBilibiliLogin = false,
     this.landscape = false,
     this.onToggleOrientation,
     this.onClose,
@@ -7738,6 +7741,7 @@ class _BilibiliVideoView extends StatefulWidget {
   final VideoPlayerController? controller;
   final bool loading;
   final String? error;
+  final bool showBilibiliLogin;
   final bool landscape;
   final VoidCallback? onToggleOrientation;
   final VoidCallback? onClose;
@@ -7898,6 +7902,7 @@ class _BilibiliVideoViewState extends State<_BilibiliVideoView> {
             Positioned.fill(
               child: _VideoErrorPanel(
                 error: widget.error!,
+                showBilibiliLogin: widget.showBilibiliLogin,
                 choices: widget.qualityChoices,
                 currentQuality: widget.currentQuality,
                 onReload: widget.onReload,
@@ -11576,6 +11581,8 @@ class _GlassControlCard extends ConsumerWidget {
                         ? null
                         : () => _switchCurrentSource(context, ref, current!),
                   ),
+                  if (current!.pluginId == bilibiliProPluginId)
+                    const BilibiliLoginHint(),
                 ],
                 if (!compact) const SizedBox(height: 16),
                 _ProgressBar(notifier: notifier, compact: compact),
@@ -12323,6 +12330,7 @@ int _videoQualityRank(String label) {
 class _VideoErrorPanel extends StatelessWidget {
   const _VideoErrorPanel({
     required this.error,
+    required this.showBilibiliLogin,
     required this.choices,
     required this.currentQuality,
     this.onReload,
@@ -12330,6 +12338,7 @@ class _VideoErrorPanel extends StatelessWidget {
   });
 
   final String error;
+  final bool showBilibiliLogin;
   final List<String> choices;
   final String currentQuality;
   final VoidCallback? onReload;
@@ -12350,8 +12359,8 @@ class _VideoErrorPanel extends StatelessWidget {
     return ColoredBox(
       color: Colors.black.withValues(alpha: .82),
       child: Center(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 36),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.symmetric(horizontal: 36, vertical: 12),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -12423,6 +12432,11 @@ class _VideoErrorPanel extends StatelessWidget {
                 textAlign: TextAlign.center,
                 style: const TextStyle(color: Colors.white38, fontSize: 11),
               ),
+              if (showBilibiliLogin)
+                Theme(
+                  data: ThemeData.dark(),
+                  child: const BilibiliLoginHint(),
+                ),
             ],
           ),
         ),

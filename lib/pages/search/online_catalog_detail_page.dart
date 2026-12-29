@@ -11,6 +11,7 @@ import '../../src/playlists/playlists_provider.dart';
 import '../../src/plugins/artist_avatar_resolver.dart';
 import '../../src/plugins/plugin_runtime.dart';
 import '../../src/ui/xy_surface.dart';
+import '../../src/widgets/bilibili_login_hint.dart';
 import '../../src/widgets/batch_action_sheet.dart';
 import '../../src/widgets/batch_download.dart';
 import '../../src/widgets/batch_source_switch.dart';
@@ -44,6 +45,7 @@ class OnlineCatalogDetailPage extends ConsumerStatefulWidget {
     this.coverIsFallback = false,
     this.bilibiliArtist,
     this.showBilibiliPostDate = false,
+    this.bilibiliCollectionUsesPro = false,
   });
 
   final String title;
@@ -63,6 +65,7 @@ class OnlineCatalogDetailPage extends ConsumerStatefulWidget {
   /// 专辑封面的根因就是把兜底图当成了平台头像）。
   final bool coverIsFallback;
   final bool showBilibiliPostDate;
+  final bool bilibiliCollectionUsesPro;
   final ({EnabledMusicPlugin plugin, PluginCatalogResult artist})?
   bilibiliArtist;
 
@@ -180,6 +183,7 @@ class _OnlineCatalogDetailPageState
           coverUrl: collection.cover,
           categoryLabel: '歌单',
           showBilibiliPostDate: true,
+          bilibiliCollectionUsesPro: plugin.id == bilibiliProPluginId,
           loadSongs: () async {
             final songs = await runtime.getBilibiliCollectionSongs(
               plugin,
@@ -374,6 +378,9 @@ class _OnlineCatalogDetailPageState
     final scheme = Theme.of(context).colorScheme;
     final isPlaylist = widget.categoryLabel == '歌单';
     final isBilibili = widget.bilibiliArtist != null;
+    final usesBilibiliPro =
+        widget.bilibiliCollectionUsesPro ||
+        widget.bilibiliArtist?.plugin.id == bilibiliProPluginId;
     final seasons = _collections.where((item) => !item.isSeries).toList();
     final series = _collections.where((item) => item.isSeries).toList();
     final tabCount = 1 + (seasons.isEmpty ? 0 : 1) + (series.isEmpty ? 0 : 1);
@@ -391,6 +398,7 @@ class _OnlineCatalogDetailPageState
         ? _LoadError(
             message: _error.toString().replaceFirst('Exception: ', ''),
             onRetry: _loadSongs,
+            showBilibiliLogin: usesBilibiliPro,
           )
         : matches.isEmpty
         ? Center(
@@ -547,6 +555,10 @@ class _OnlineCatalogDetailPageState
                       icon: const Icon(Icons.refresh_rounded, size: 18),
                       label: Text(message),
                     ),
+                  if (_collectionsError != null &&
+                      _error == null &&
+                      usesBilibiliPro)
+                    const BilibiliLoginHint(),
                   Expanded(
                     child: TabBarView(
                       children: [
@@ -943,21 +955,30 @@ class _OnlineCatalogDetailPageState
 }
 
 class _LoadError extends StatelessWidget {
-  const _LoadError({required this.message, required this.onRetry});
+  const _LoadError({
+    required this.message,
+    required this.onRetry,
+    required this.showBilibiliLogin,
+  });
 
   final String message;
   final VoidCallback onRetry;
+  final bool showBilibiliLogin;
 
   @override
   Widget build(BuildContext context) {
     return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text('加载失败：$message'),
-          const SizedBox(height: 10),
-          OutlinedButton(onPressed: onRetry, child: const Text('重试')),
-        ],
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text('加载失败：$message', textAlign: TextAlign.center),
+            const SizedBox(height: 10),
+            OutlinedButton(onPressed: onRetry, child: const Text('重试')),
+            if (showBilibiliLogin) const BilibiliLoginHint(),
+          ],
+        ),
       ),
     );
   }

@@ -14,6 +14,7 @@ import '../../src/player/player_provider.dart';
 import '../../src/plugins/artist_avatar_resolver.dart';
 import '../../src/plugins/plugin_runtime.dart';
 import '../../src/ui/xy_surface.dart';
+import '../../src/widgets/bilibili_login_hint.dart';
 import '../../src/widgets/cover_image.dart';
 import '../../src/widgets/frosted_search_field.dart';
 import '../../src/widgets/mini_player_bar.dart';
@@ -952,6 +953,7 @@ class _SearchPageState extends ConsumerState<SearchPage>
         title: '${tab.name} 搜索失败',
         message: state.error!,
         actionLabel: '重试',
+        showBilibiliLogin: plugin.id == bilibiliProPluginId,
         onAction: tab.isBuiltInBilibili
             ? () => _retryBilibiliSearch(tab, category)
             : () => _search(_controller.text),
@@ -1458,6 +1460,7 @@ class _MessageState extends StatelessWidget {
     required this.message,
     this.actionLabel,
     this.onAction,
+    this.showBilibiliLogin = false,
   });
 
   final IconData icon;
@@ -1465,12 +1468,13 @@ class _MessageState extends StatelessWidget {
   final String message;
   final String? actionLabel;
   final VoidCallback? onAction;
+  final bool showBilibiliLogin;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return Center(
-      child: Padding(
+      child: SingleChildScrollView(
         padding: const EdgeInsets.all(28),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -1491,6 +1495,7 @@ class _MessageState extends StatelessWidget {
                 child: Text(actionLabel!),
               ),
             ],
+            if (showBilibiliLogin) const BilibiliLoginHint(),
           ],
         ),
       ),

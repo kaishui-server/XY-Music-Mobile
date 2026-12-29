@@ -666,8 +666,13 @@ final appRouter = GoRouter(
                 // 第三方音乐平台（QQ/网易/酷狗）：登录后可导入在线歌单。
                 GoRoute(
                   path: 'music-platform',
-                  pageBuilder: (context, state) =>
-                      _settingsExpandPage(state, const PlatformAccountPage()),
+                  pageBuilder: (context, state) => _settingsExpandPage(
+                    state,
+                    PlatformAccountPage(
+                      showBilibiliFirst:
+                          state.uri.queryParameters['platform'] == 'bilibili',
+                    ),
+                  ),
                   routes: [
                     GoRoute(
                       path: 'playlists/:platform',
