@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/settings.dart';
+import '../navigation/shell.dart' show kBottomBarRadius;
 import '../ui/xy_theme.dart';
 
 /// RGB 反转（alpha 保留）：深色模式下把深色 Logo 反色为白色。
@@ -570,7 +571,8 @@ class _BottomBarPreview extends StatelessWidget {
       child: Opacity(
         opacity: enabled ? 1 : 0.55,
         child: ClipRRect(
-          borderRadius: BorderRadius.circular(XyRadii.large),
+          // 与真实底栏（kBottomBarRadius = 栏高一半）保持同款胶囊圆角。
+          borderRadius: BorderRadius.circular(kBottomBarRadius),
           child: BackdropFilter.grouped(
             filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
             child: Container(
@@ -578,7 +580,7 @@ class _BottomBarPreview extends StatelessWidget {
               height: 60,
               decoration: BoxDecoration(
                 color: scheme.surface.withValues(alpha: dark ? .34 : .48),
-                borderRadius: BorderRadius.circular(XyRadii.large),
+                borderRadius: BorderRadius.circular(kBottomBarRadius),
                 border: Border.all(
                   color: dark ? XyColors.darkBorder : XyColors.lightBorder,
                 ),

@@ -137,6 +137,11 @@ class BranchSwitchDirectionTracker {
 const kBottomBarHeight = 60.0;
 const kBottomBarBottomGap = 12.0;
 
+/// 自定义底栏的圆角半径：取栏高的一半，左右两端为正半圆（胶囊形）。
+/// 与迷你播放栏同款：MiniPlayerBar 用 `BorderRadius.circular(32)`，
+/// 即其 64 高度的一半，两条悬浮条的内外圆角观感必须一致。
+const kBottomBarRadius = kBottomBarHeight / 2;
+
 /// 迷你播放栏高度与无底栏时距屏幕底部的间距（与 MiniPlayerBar 内部一致）。
 const kMiniPlayerHeight = 64.0;
 const kMiniPlayerBottomGap = 20.0;
@@ -528,7 +533,7 @@ class XyBottomBar extends ConsumerWidget {
       height: kBottomBarHeight,
       decoration: BoxDecoration(
         color: theme.colorScheme.surface.withValues(alpha: dark ? .34 : .48),
-        borderRadius: BorderRadius.circular(XyRadii.large),
+        borderRadius: BorderRadius.circular(kBottomBarRadius),
         border: Border.all(
           color: dark ? XyColors.darkBorder : XyColors.lightBorder,
         ),
@@ -555,7 +560,7 @@ class XyBottomBar extends ConsumerWidget {
       ),
     );
     return ClipRRect(
-      borderRadius: BorderRadius.circular(XyRadii.large),
+      borderRadius: BorderRadius.circular(kBottomBarRadius),
       // 【性能】底栏一级分页切换期间临时摘掉毛玻璃：切换时前后两页在全屏
       // 尺寸上交叉淡化，模糊层每帧还要对变化中的整条栏宽背景重新采样，
       // 两项开销叠在同一批帧上正把 raster 线程压爆。切换落定即恢复；
