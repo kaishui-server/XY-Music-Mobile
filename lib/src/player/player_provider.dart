@@ -38,6 +38,7 @@ import '../rust/api.dart';
 import '../rust/api/decode_audio.dart' as decode_audio;
 import '../rust/music/types.dart';
 import '../widgets/cover_image.dart';
+import 'bilibili_lyrics_fallback.dart';
 import 'clock_volume_writer.dart';
 import 'downloaded_song_store.dart';
 import 'download_quality.dart' show bilibiliOriginalAudioQuality;
@@ -10263,7 +10264,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
           ? (state.duration * 1000).round()
           : item.durationMs;
       final result = await _findBilibiliLyrics(
-        runtime, plugin, item, song, duration,
+        runtime, plugin, item, song, duration, stillCurrent,
       );
       if (!stillCurrent() || result == null) return;
 
@@ -10295,30 +10296,74 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     }
   }
 
-  Future<({String lyrics, String source})?> _findBilibiliLyrics(
+  Future<BilibiliLyricsCandidate?> _findBilibiliLyrics(
     PluginRuntimeService runtime,
     EnabledMusicPlugin plugin,
     QueueItem item,
     BilibiliRecognizedSong song,
     int durationMs,
+    bool Function() stillCurrent,
   ) async {
     final timed = RegExp(r'\[\d{1,3}:\d{2}|\[\d+,\d+\]|<\d{1,3}:\d{2}');
-    try {
-      final lyrics = await runtime.getLyrics(plugin, {
+    Future<BilibiliLyricsCandidate?> readLyrics(
+      EnabledMusicPlugin source,
+      Map<String, dynamic> track,
+      String label,
+      Duration timeout,
+    ) async {
+      try {
+        final lyrics = await runtime.getLyrics(source, track).timeout(timeout);
+        if (!timed.hasMatch(lyrics)) return null;
+        var translated = false;
+        try {
+          translated = bilibiliLyricsPayloadHasTranslation(
+            await parseLyrics(rawLyrics: lyrics),
+          );
+        } catch (_) {
+          // 解析失败时仍保留能用的同步歌词候选。
+        }
+        return (lyrics: lyrics, source: label, translated: translated);
+      } catch (_) {
+        return null;
+      }
+    }
+
+    BilibiliLyricsCandidate? primaryResult;
+    final primary = readLyrics(
+      plugin,
+      {
         ...?item.pluginData,
         'durationMs': durationMs,
         'bilibiliRecognizedSong': {'title': song.title, 'artist': song.artist},
-      }).timeout(const Duration(seconds: 16));
-      if (timed.hasMatch(lyrics)) return (lyrics: lyrics, source: 'LRCLIB');
-    } catch (_) {}
+      },
+      'LRCLIB',
+      const Duration(seconds: 16),
+    ).then((result) => primaryResult = result);
 
-    final others = (await _ref.read(enabledMusicPluginsProvider.future))
-        .where((candidate) => !isBilibiliPluginSource(candidate))
-        .take(3);
-    final results = await Future.wait(others.map((candidate) async {
+    final List<EnabledMusicPlugin> others;
+    try {
+      others = bilibiliLyricsFallbackPlugins(
+        await _ref.read(enabledMusicPluginsProvider.future),
+        overrides: await _ref.read(pluginKindOverridesProvider.future),
+        kindOrder: await _ref.read(pluginKindOrderProvider.future),
+      );
+    } catch (_) {
+      return primary;
+    }
+    const batchSize = 4;
+    final fallbackWatch = Stopwatch()..start();
+    Duration timeLeft() {
+      final remaining = const Duration(seconds: 24) - fallbackWatch.elapsed;
+      const perRequest = Duration(seconds: 5);
+      return remaining < perRequest ? remaining : perRequest;
+    }
+
+    Future<BilibiliLyricsCandidate?> searchPlugin(EnabledMusicPlugin candidate) async {
       try {
         final songs = await runtime.search(candidate, song.searchQuery)
-            .timeout(const Duration(seconds: 5));
+            .timeout(timeLeft());
+        BilibiliLyricsCandidate? best;
+        var checked = 0;
         for (final track in songs) {
           if (pluginLyricsSongMatchScore(
                 title: song.title,
@@ -10331,15 +10376,36 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
                       (track.durationMs - durationMs).abs() > max(8000, durationMs * .05)))) {
             continue;
           }
-          final lyrics = await runtime.getLyrics(candidate, track.rawData)
-              .timeout(const Duration(seconds: 5));
-          if (timed.hasMatch(lyrics)) return (lyrics: lyrics, source: candidate.name);
-          break;
+          final timeout = timeLeft();
+          if (!stillCurrent() || timeout <= Duration.zero || checked >= 2) break;
+          checked++;
+          best = preferBilibiliLyrics(
+            best,
+            await readLyrics(candidate, track.rawData, candidate.name, timeout),
+          );
+          if (best?.translated == true) break;
         }
-      } catch (_) {}
-      return null;
-    }));
-    return results.whereType<({String lyrics, String source})>().firstOrNull;
+        return best;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    BilibiliLyricsCandidate? fallback;
+    for (var i = 0; i < others.length && stillCurrent(); i += batchSize) {
+      if (primaryResult?.translated == true) return primaryResult;
+      if (timeLeft() <= Duration.zero) break;
+      final results = await Future.wait(
+        others.skip(i).take(batchSize).map(searchPlugin),
+      );
+      if (primaryResult?.translated == true) return primaryResult;
+      for (final result in results) {
+        fallback = preferBilibiliLyrics(fallback, result);
+        if (fallback?.translated == true) return fallback;
+      }
+    }
+    if (!stillCurrent()) return null;
+    return preferBilibiliLyrics(await primary, fallback);
   }
 
   Future<void> _loadPluginLyrics(
