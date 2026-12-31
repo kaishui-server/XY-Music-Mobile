@@ -40,6 +40,7 @@ import '../rust/music/types.dart';
 import '../widgets/cover_image.dart';
 import 'clock_volume_writer.dart';
 import 'downloaded_song_store.dart';
+import 'download_quality.dart' show bilibiliOriginalAudioQuality;
 import 'desktop_lyrics.dart';
 import 'bluetooth_lyrics.dart';
 import 'notification_lyrics.dart';
@@ -518,6 +519,19 @@ PlaybackSourceType playbackSourceTypeFor(QueueItem item) {
     return PlaybackSourceType.networkUrl;
   }
   return PlaybackSourceType.localFile;
+}
+
+bool _usesBilibiliOriginalAudio(QueueItem item) => hasBilibiliOriginalAudio(
+  pluginId: item.pluginId,
+  rawData: item.pluginData,
+);
+
+@visibleForTesting
+String playbackQualityForItem(QueueItem item, String requestedQuality) {
+  return playbackSourceTypeFor(item) == PlaybackSourceType.plugin &&
+          _usesBilibiliOriginalAudio(item)
+      ? bilibiliOriginalAudioQuality
+      : requestedQuality;
 }
 
 String normalizeLocalAudioPath(String rawPath, {bool? windows}) {
@@ -6753,7 +6767,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
         isPlaying: false,
         isLoading: false,
         errorMessage: null,
-        currentQuality: restoredQuality,
+        currentQuality: playbackQualityForItem(items[idx], restoredQuality),
       );
       _beginStatsSession(items[idx], initialPositionMs: (pos * 1000).round());
       await _ref.read(settingsProvider.notifier).setPlayMode(mode);
@@ -7242,7 +7256,10 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       // 就永远看不到「已降到 320k」，同一条“不支持 super 音质”会在
       // 「320k 重试→又被标回 super→再次 320k 重试」之间无限循环（真机
       // 日志实测 110 秒内 253 次失败、200+ 次重建播放器实例）。
-      currentQuality: qualityOverride ?? playbackQuality,
+      currentQuality: playbackQualityForItem(
+        item,
+        qualityOverride ?? playbackQuality,
+      ),
     );
     // 起播重置 position 流「大幅回跳过滤」的基准：上一曲进度（尤其用户把
     // 进度条拖到后半段后就切歌）会作为过滤基准，把新曲从 0 起播的全部真实
@@ -7440,10 +7457,11 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
   }) async {
     // 系统媒体会话会独立补齐封面，音频引擎的标签不用等待缩略图生成。
     final mediaItem = _mediaItemForPlayback(item);
-    final preferredQuality = preferredQualityOverride?.trim().isNotEmpty == true
+    final requestedQuality = preferredQualityOverride?.trim().isNotEmpty == true
         ? preferredQualityOverride!.trim()
         : (_ref.read(settingsProvider).valueOrNull?.onlineDefaultQuality ??
               '320k');
+    var preferredQuality = playbackQualityForItem(item, requestedQuality);
     switch (playbackSourceTypeFor(item)) {
       case PlaybackSourceType.plugin:
         final pluginData = item.pluginData;
@@ -7465,10 +7483,17 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
             installedName ?? _pluginNameFromSnapshot(item) ?? pluginId,
           );
         }
+        final originalAudio =
+            _usesBilibiliOriginalAudio(item) || isBilibiliPluginSource(plugin);
+        if (originalAudio) {
+          if (requestId != null && requestId != _playRequestId) return null;
+          preferredQuality = bilibiliOriginalAudioQuality;
+          state = state.copyWith(currentQuality: preferredQuality);
+        }
         final runtime = _ref.read(pluginRuntimeProvider);
         // 空间音频档（dolby/dts/atmos 系）本地解码尝试开关：插件明确降级
         // 320k（当前歌曲不支持空间档）时置否，避免白下载一遍普通有损流。
-        var spatialAllowed = true;
+        var spatialAllowed = !originalAudio;
         // 各阶段计时日志：真机上排查“加载慢”时通过 logcat 观察是插件
         // 解析（getMusicUrl 网络请求）慢还是 setUrl（CDN 连接）慢。
         final resolveStopwatch = Stopwatch()..start();
@@ -7490,7 +7515,9 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
           final unsupportedQuality =
               lower.contains('quality_unavailable') ||
               (lower.contains('不支持') && lower.contains('音质'));
-          if (!unsupportedQuality || preferredQuality.toLowerCase() == '320k') {
+          if (originalAudio ||
+              !unsupportedQuality ||
+              preferredQuality.toLowerCase() == '320k') {
             rethrow;
           }
           source = await runtime.resolveMediaSource(
@@ -10500,7 +10527,11 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     // “不支持 super 音质”。这类错误无法在解析阶段发现，先按 320k
     // 重试当前歌曲（仅本曲生效，不改全局默认音质），避免误跳到下一首。
     final currentQuality = state.currentQuality.trim();
-    if (_isUnsupportedQualityError(error) &&
+    final originalAudio =
+        currentQuality == bilibiliOriginalAudioQuality ||
+        _usesBilibiliOriginalAudio(state.queue[queueIndex]);
+    if (!originalAudio &&
+        _isUnsupportedQualityError(error) &&
         currentQuality.isNotEmpty &&
         currentQuality.toLowerCase() != '320k') {
       _lastFailureKey = failureKey;
@@ -10525,6 +10556,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     if (_playbackRetryAttempts >= 1 && !_rebuildingPlayer) {
       await _releasePlayerForMemory();
     }
+    if (requestId != _playRequestId) return;
     // 无网络或在线音源获取失败：优先在本地（下载目录、本地曲库）找
     // 同名歌曲替代，找到则直接自动切换播放并弹通知提示（不再弹“本地
     // 替代”提案询问），找不到才按播放失败设置停止或跳下一首。
@@ -10589,7 +10621,8 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     for (final step in priority) {
       switch (step) {
         case PlaybackFailureStep.lowerQuality:
-          if (failedItem == null ||
+          if (originalAudio ||
+              failedItem == null ||
               playbackSourceTypeFor(failedItem) != PlaybackSourceType.plugin) {
             break;
           }

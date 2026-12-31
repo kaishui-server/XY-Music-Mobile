@@ -2,11 +2,42 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:xy_music/pages/player/player_page.dart';
 import 'package:xy_music/src/core/settings.dart';
+import 'package:xy_music/src/player/download_quality.dart';
 import 'package:xy_music/src/player/player_provider.dart';
 import 'package:xy_music/src/plugins/plugin_runtime.dart';
 import 'package:xy_music/src/recent/recent_provider.dart';
 
 void main() {
+  test('B 站曲目忽略历史降档和全局音质，其他插件仍使用请求档位', () {
+    const pro = QueueItem(
+      path: 'plugin://bilibili-home-complete/BV1',
+      pluginId: bilibiliProPluginId,
+      title: '视频',
+      artist: '',
+      album: '',
+    );
+    const oldBilibili = QueueItem(
+      path: 'plugin://old-plugin/BV1',
+      pluginId: 'old-plugin',
+      pluginData: {'platform': 'bilibili'},
+      title: '旧视频',
+      artist: '',
+      album: '',
+    );
+    const other = QueueItem(
+      path: 'plugin://other/1',
+      pluginId: 'other',
+      title: '歌曲',
+      artist: '',
+      album: '',
+    );
+    for (final tier in ['flac', '128k']) {
+      expect(playbackQualityForItem(pro, tier), bilibiliOriginalAudioQuality);
+      expect(playbackQualityForItem(oldBilibili, tier), bilibiliOriginalAudioQuality);
+      expect(playbackQualityForItem(other, tier), tier);
+    }
+  });
+
   test('单曲歌词偏移以 0.1 秒为单位并限制在正负 10 秒', () {
     expect(clampLyricsOffsetTenths(101), 100);
     expect(clampLyricsOffsetTenths(-101), -100);
