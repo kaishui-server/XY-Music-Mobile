@@ -311,7 +311,9 @@ class _BilibiliNativeFormState extends State<_BilibiliNativeForm> {
   final _secret = TextEditingController();
   InAppWebViewController? _controller;
   Timer? _timer;
-  bool _checking = false;
+  int? _checkingGeneration;
+  int _webViewGeneration = 0;
+  bool _retriedInitialLoad = false;
   bool _ready = false;
   bool _loadFailed = false;
   bool _openingVerification = false;
@@ -341,18 +343,24 @@ class _BilibiliNativeFormState extends State<_BilibiliNativeForm> {
 
   Future<void> _check() async {
     final controller = _controller;
-    if (_checking || _loadFailed || controller == null) return;
-    _checking = true;
+    final generation = _webViewGeneration;
+    if (_checkingGeneration == generation ||
+        _loadFailed ||
+        controller == null) {
+      return;
+    }
+    bool active() => mounted && generation == _webViewGeneration;
+    _checkingGeneration = generation;
     try {
-      final url = await controller.getUrl();
-      if (!mounted) return;
+      final url = await controller.getUrl().timeout(const Duration(seconds: 4));
+      if (!active()) return;
       if (_action == _LoginAction.login &&
           !_awaitingConfirmation &&
           _isBilibiliLoginUrl(url)) {
-        final cookies = await CookieManager.instance().getCookies(
-          url: WebUri(_cookieUrl),
-        );
-        if (!mounted || _action != _LoginAction.login) return;
+        final cookies = await CookieManager.instance()
+            .getCookies(url: WebUri(_cookieUrl))
+            .timeout(const Duration(seconds: 4));
+        if (!active() || _action != _LoginAction.login) return;
         final header = bilibiliCookieHeader({
           for (final cookie in cookies) cookie.name: cookie.value,
         });
@@ -367,23 +375,26 @@ class _BilibiliNativeFormState extends State<_BilibiliNativeForm> {
         }
       }
       if (_verificationPage) return;
-      if (url?.origin == 'https://passport.bilibili.com' &&
-          url?.path == '/login') {
+      if (_isBilibiliLoginUrl(url) &&
+          url?.host == 'passport.bilibili.com' &&
+          (url?.path == '/login' || url?.path == '/login/')) {
         if (!_ready) {
-          final ready = await controller.evaluateJavascript(
-            source: _prepareOfficialForm(_sms),
-          );
-          if (!mounted) return;
-          if (ready == true) setState(() => _ready = true);
+          final ready = await controller
+              .evaluateJavascript(source: _prepareOfficialForm(_sms))
+              .timeout(const Duration(seconds: 4));
+          if (!active()) return;
+          if (ready == true || ready == 'ready' || ready == '"ready"') {
+            setState(() => _ready = true);
+          }
         }
         if (_ready &&
             (_action != null ||
                 _smsSeconds > 0 ||
                 (_sms && _dialCodes.length == 1))) {
-          final result = await controller.evaluateJavascript(
-            source: _officialStatus,
-          );
-          if (!mounted) return;
+          final result = await controller
+              .evaluateJavascript(source: _officialStatus)
+              .timeout(const Duration(seconds: 4));
+          if (!active()) return;
           final decoded = result is String ? jsonDecode(result) : result;
           if (decoded is Map) _updateStatus(decoded);
         }
@@ -391,16 +402,14 @@ class _BilibiliNativeFormState extends State<_BilibiliNativeForm> {
     } catch (_) {
       // 导航期间 WebView 可能暂时无法读状态，下次轮询继续检查。
     } finally {
-      _checking = false;
-      if (mounted &&
+      if (_checkingGeneration == generation) _checkingGeneration = null;
+      if (active() &&
+          !_loadFailed &&
           !_ready &&
           !_verificationPage &&
           _elapsed(_loadStarted, const Duration(seconds: 20))) {
-        setState(() {
-          _loadFailed = true;
-          _status = 'B 站登录服务连接失败，请重试。';
-        });
-      } else if (mounted &&
+        _handleLoadFailure('B 站登录表单未能加载，请重试。');
+      } else if (active() &&
           _action != null &&
           !_verification &&
           !_verificationPage &&
@@ -469,8 +478,26 @@ class _BilibiliNativeFormState extends State<_BilibiliNativeForm> {
     });
   }
 
-  void _reload() {
+  void _handleLoadFailure(String message, {bool retryable = true}) {
+    if (!mounted || _loadFailed) return;
+    if (retryable && _action == null && !_retriedInitialLoad) {
+      _replaceWebView();
+      return;
+    }
     setState(() {
+      _loadFailed = true;
+      _status = message;
+    });
+  }
+
+  void _reload() => _replaceWebView(resetAttempts: true);
+
+  void _replaceWebView({bool resetAttempts = false}) {
+    _timer?.cancel();
+    _controller = null;
+    setState(() {
+      _webViewGeneration++;
+      _retriedInitialLoad = !resetAttempts;
       _action = null;
       _status = null;
       _ready = false;
@@ -484,9 +511,6 @@ class _BilibiliNativeFormState extends State<_BilibiliNativeForm> {
       _smsSeconds = 0;
       _sentPhone = null;
     });
-    unawaited(
-      _controller?.loadUrl(urlRequest: URLRequest(url: WebUri(_loginUrl))),
-    );
   }
 
   Future<void> _submit(_LoginAction action) async {
@@ -552,6 +576,8 @@ class _BilibiliNativeFormState extends State<_BilibiliNativeForm> {
   @override
   Widget build(BuildContext context) {
     final enabled = _ready && _action == null && !_loadFailed;
+    final generation = _webViewGeneration;
+    bool active() => mounted && _webViewGeneration == generation;
     final showVerification =
         !_loadFailed &&
         ((_ready && (_openingVerification || _verification)) ||
@@ -561,84 +587,90 @@ class _BilibiliNativeFormState extends State<_BilibiliNativeForm> {
       children: [
         Stack(
           children: [
-            Positioned(
-              top: 0,
-              left: 0,
-              right: 0,
-              height: widget.verificationHeight,
+            Positioned.fill(
               child: IgnorePointer(
                 ignoring: !showVerification,
                 child: ExcludeSemantics(
                   excluding: !showVerification,
-                  child: Opacity(
-                    opacity: showVerification ? 1 : 0,
-                    child: Transform.translate(
-                      offset: showVerification
-                          ? Offset.zero
-                          : const Offset(-10000, 0),
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(12),
-                        child: InAppWebView(
-                          initialUrlRequest: URLRequest(url: WebUri(_loginUrl)),
-                          initialSettings: InAppWebViewSettings(
-                            useShouldOverrideUrlLoading: true,
-                            allowFileAccess: false,
-                            allowContentAccess: false,
-                            mixedContentMode:
-                                MixedContentMode.MIXED_CONTENT_NEVER_ALLOW,
-                            useWideViewPort: false,
-                            loadWithOverviewMode: false,
-                            preferredContentMode:
-                                UserPreferredContentMode.RECOMMENDED,
-                            supportMultipleWindows: false,
-                            isInspectable: false,
-                          ),
-                          onWebViewCreated: (controller) {
-                            _controller = controller;
-                            _loadStarted = DateTime.now();
-                            _timer = Timer.periodic(
-                              const Duration(milliseconds: 500),
-                              (_) => unawaited(_check()),
-                            );
-                          },
-                          shouldOverrideUrlLoading: (_, navigation) async =>
-                              navigation.isForMainFrame &&
-                                  !_isBilibiliLoginUrl(navigation.request.url)
-                              ? NavigationActionPolicy.CANCEL
-                              : NavigationActionPolicy.ALLOW,
-                          onLoadStart: (_, url) {
-                            if (!mounted) return;
-                            final host = url?.host;
-                            final path = url?.path;
-                            final verificationPage =
-                                _action != null &&
-                                _isBilibiliLoginUrl(url) &&
-                                (host == 'security.bilibili.com' ||
-                                    host == 'account.bilibili.com' ||
-                                    (host == 'passport.bilibili.com' &&
-                                        path != null &&
-                                        path != '/' &&
-                                        !path.startsWith('/login') &&
-                                        path != '/crossDomain' &&
-                                        !path.contains('callback')));
-                            setState(() {
-                              _ready = false;
-                              _verification = false;
-                              _verificationPage = verificationPage;
-                              _loadStarted = DateTime.now();
-                            });
-                          },
-                          onLoadStop: (_, _) => unawaited(_check()),
-                          onReceivedError: (_, request, _) {
-                            if (request.isForMainFrame == true && mounted) {
-                              setState(() {
-                                _loadFailed = true;
-                                _status = 'B 站登录服务连接失败，请重试。';
-                              });
-                            }
-                          },
-                        ),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(12),
+                    child: InAppWebView(
+                      key: ValueKey(generation),
+                      initialUrlRequest: URLRequest(
+                        url: WebUri(_loginUrl),
+                        headers: generation == 0
+                            ? null
+                            : {'Cache-Control': 'no-cache'},
                       ),
+                      initialSettings: InAppWebViewSettings(
+                        useShouldOverrideUrlLoading: true,
+                        allowFileAccess: false,
+                        allowContentAccess: false,
+                        mixedContentMode:
+                            MixedContentMode.MIXED_CONTENT_NEVER_ALLOW,
+                        useWideViewPort: false,
+                        loadWithOverviewMode: false,
+                        preferredContentMode:
+                            UserPreferredContentMode.RECOMMENDED,
+                        supportMultipleWindows: false,
+                        isInspectable: false,
+                      ),
+                      onWebViewCreated: (controller) {
+                        if (!active()) return;
+                        _controller = controller;
+                        _loadStarted = DateTime.now();
+                        _timer = Timer.periodic(
+                          const Duration(milliseconds: 500),
+                          (_) => unawaited(_check()),
+                        );
+                      },
+                      shouldOverrideUrlLoading: (_, navigation) async =>
+                          navigation.isForMainFrame &&
+                              !_isBilibiliLoginUrl(navigation.request.url)
+                          ? NavigationActionPolicy.CANCEL
+                          : NavigationActionPolicy.ALLOW,
+                      onLoadStart: (_, url) {
+                        if (!active()) return;
+                        final host = url?.host;
+                        final path = url?.path;
+                        final verificationPage =
+                            _action != null &&
+                            _isBilibiliLoginUrl(url) &&
+                            (host == 'security.bilibili.com' ||
+                                host == 'account.bilibili.com' ||
+                                (host == 'passport.bilibili.com' &&
+                                    path != null &&
+                                    path != '/' &&
+                                    !path.startsWith('/login') &&
+                                    path != '/crossDomain' &&
+                                    !path.contains('callback')));
+                        setState(() {
+                          _ready = false;
+                          _verification = false;
+                          _verificationPage = verificationPage;
+                          _loadStarted = DateTime.now();
+                        });
+                      },
+                      onLoadStop: (_, _) {
+                        if (active()) unawaited(_check());
+                      },
+                      onReceivedError: (_, request, _) {
+                        if (active() && request.isForMainFrame == true) {
+                          _handleLoadFailure('无法加载 B 站登录页面，请检查网络后重试。');
+                        }
+                      },
+                      onReceivedHttpError: (_, request, response) {
+                        final code = response.statusCode;
+                        if (!active() ||
+                            request.isForMainFrame != true ||
+                            code == null ||
+                            code < 400)
+                          return;
+                        _handleLoadFailure(
+                          'B 站登录页面暂不可用（HTTP $code），请稍后重试。',
+                          retryable: code >= 500,
+                        );
+                      },
                     ),
                   ),
                 ),
@@ -650,9 +682,13 @@ class _BilibiliNativeFormState extends State<_BilibiliNativeForm> {
                 width: double.infinity,
               )
             else
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-                child: _buildFields(enabled),
+              // 平台 WebView 留在可绘制区域，原生表单用不透明背景遮住它。
+              ColoredBox(
+                color: Theme.of(context).colorScheme.surface.withAlpha(255),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  child: _buildFields(enabled),
+                ),
               ),
           ],
         ),
@@ -824,7 +860,7 @@ String _prepareOfficialForm(bool sms) =>
     '''
 (() => {
   if (location.origin !== 'https://passport.bilibili.com' ||
-      location.pathname !== '/login') return false;
+      !['/login', '/login/'].includes(location.pathname)) return false;
   if (!document.getElementById('xy-login-layout')) {
     const viewport = document.querySelector('meta[name="viewport"]') ||
       document.head.appendChild(document.createElement('meta'));
@@ -852,7 +888,7 @@ String _prepareOfficialForm(bool sms) =>
         padding: 12px 20px !important;
         text-align: center;
       }
-      html, body, #passport-app { min-width: 0 !important; }
+      html, body, #app, #passport-app { min-width: 0 !important; }
       .login_wp { box-sizing: border-box; width: 100% !important; }
       .dialog__mask { position: fixed !important; inset: 0 !important; height: auto !important; }
       .dialog__outline {
@@ -865,19 +901,26 @@ String _prepareOfficialForm(bool sms) =>
     `;
     document.head.appendChild(style);
   }
-  const tab = document.querySelector('.main__right .tabs_wp > div:${sms ? 'last-child' : 'first-child'}');
-  if (!tab) return false;
-  if (!tab.classList.contains('tab_active')) {
-    tab.click();
-    return false;
-  }
-  return !!document.querySelector('.main__right .${sms ? 'tab-sms' : 'login-pwd'} .btn_primary');
+  const right = document.querySelector('.login__main .main__right');
+  if (!right) return false;
+  const form = right.querySelector('.${sms ? 'tab-sms' : 'login-pwd'}');
+  if (form?.querySelectorAll('.tab__form input').length >= 2 &&
+      form.querySelector('.btn_primary')) return 'ready';
+  const tabs = right.querySelector('.tabs_wp');
+  const choices = [...(tabs?.children ?? [])];
+  const labels = ${sms ? "['短信登录', 'sms login']" : "['密码登录', 'password login']"};
+  const labeled = choices.filter(node => node.textContent.trim());
+  const tab = labeled.find(node => labels.includes(node.textContent.trim().toLowerCase())) ??
+    labeled[${sms ? 'labeled.length - 1' : '0'}];
+  if (tab && !tab.classList.contains('tab_active')) tab.click();
+  return false;
 })()
 ''';
 
 const _submitOfficialForm = r'''
 if (location.origin !== 'https://passport.bilibili.com' ||
-    location.pathname !== '/login' || !document.getElementById('xy-login-layout')) return false;
+    !['/login', '/login/'].includes(location.pathname) ||
+    !document.getElementById('xy-login-layout')) return false;
 const form = document.querySelector('.main__right ' + (sms ? '.tab-sms' : '.login-pwd'));
 const inputs = form?.querySelectorAll('.tab__form input');
 if (!inputs || inputs.length < 2) return false;
@@ -925,7 +968,7 @@ return true;
 const _officialStatus = r'''
 (() => {
   if (location.origin !== 'https://passport.bilibili.com' ||
-      location.pathname !== '/login') return null;
+      !['/login', '/login/'].includes(location.pathname)) return null;
   const visible = node => {
     for (let element = node; element; element = element.parentElement) {
       const style = getComputedStyle(element);
