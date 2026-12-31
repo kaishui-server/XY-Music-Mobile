@@ -9800,12 +9800,27 @@ class PluginRuntimeService {
       'User-Agent': _bilibiliSpaceUa,
       'Referer': 'https://www.bilibili.com/video/$referer/',
     };
-    Future<http.Response> get(String endpoint, Map<String, String> params) =>
-        _rawGet(
-          Uri.https('api.bilibili.com', endpoint, params),
+    Future<http.Response> get(String endpoint, Map<String, String> params) async {
+      final uri = Uri.https('api.bilibili.com', endpoint, params);
+      try {
+        return await _rawGet(
+          uri,
           headers: headers,
-          timeout: const Duration(seconds: 5),
+          timeout: const Duration(seconds: 8),
         );
+      } on TimeoutException {
+        // 弱网下为同一个阶段补一次请求，不重跑已经成功的分 P 查询。
+      } on http.ClientException {
+        // 连接临时失败可以重试，明确的 HTTP 拒绝交给原有处理。
+      } on SocketException {
+        // 某些平台直接抛出 SocketException。
+      }
+      return _rawGet(
+        uri,
+        headers: headers,
+        timeout: const Duration(seconds: 15),
+      );
+    }
 
     final positiveId = RegExp(r'^[1-9]\d*$');
     var cid = identity.cid;

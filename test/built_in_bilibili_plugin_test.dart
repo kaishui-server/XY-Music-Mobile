@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -210,6 +211,48 @@ void main() {
       '/x/web-interface/view/detail/tag',
       '/x/copyright-music-publicity/bgm/detail',
     ]);
+  });
+
+  test('识曲首次超时后补请求，歌词和更多页共享晚到结果', () async {
+    SharedPreferences.setMockInitialValues({});
+    final pendingDetail = Completer<http.Response>();
+    final detailRequested = Completer<void>();
+    var tagCalls = 0;
+    var detailCalls = 0;
+    final runtime = PluginRuntimeService(
+      httpClient: MockClient((request) async {
+        switch (request.url.path) {
+          case '/x/web-interface/view/detail/tag':
+            if (++tagCalls == 1) throw TimeoutException('模拟弱网');
+            return http.Response(
+              '{"code":0,"data":[{"tag_type":"bgm","music_id":"MA42"}]}',
+              200,
+            );
+          case '/x/copyright-music-publicity/bgm/detail':
+            if (++detailCalls == 1) detailRequested.complete();
+            return pendingDetail.future;
+          default:
+            fail('意外请求 ${request.url}');
+        }
+      }),
+    );
+    addTearDown(runtime.dispose);
+
+    final raw = {'aid': 1234, 'cid': 5678};
+    final lyricsLookup = runtime.getBilibiliRecognizedSong(raw);
+    await detailRequested.future.timeout(const Duration(seconds: 2));
+    final moreLookup = runtime.getBilibiliRecognizedSong(raw);
+    expect(identical(lyricsLookup, moreLookup), isTrue);
+    pendingDetail.complete(http.Response.bytes(
+      utf8.encode('{"code":0,"data":{"music_title":"测试歌曲","origin_artist":"测试歌手"}}'),
+      200,
+    ));
+
+    expect((await lyricsLookup)?.searchQuery, '测试歌曲 测试歌手');
+    expect((await moreLookup)?.title, '测试歌曲');
+    expect((await runtime.getBilibiliRecognizedSong(raw))?.artist, '测试歌手');
+    expect(tagCalls, 2);
+    expect(detailCalls, 1);
   });
 
   test('无识曲结果同样缓存并跳过歌曲详情', () async {

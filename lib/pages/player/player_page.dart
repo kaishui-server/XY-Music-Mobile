@@ -5128,12 +5128,21 @@ class _PlayerMoreSheetState extends ConsumerState<_PlayerMoreSheet> {
   }
 
   late final Future<BilibiliRecognizedSong?>? _recognizedSong =
-      _isBilibiliQueueItem(widget.item)
-      ? ref.read(pluginRuntimeProvider).getBilibiliRecognizedSong(
-          widget.item.pluginData ?? const {},
-          path: widget.item.path,
-        )
-      : null;
+      _isBilibiliQueueItem(widget.item) ? _loadRecognizedSong() : null;
+
+  Future<BilibiliRecognizedSong?> _loadRecognizedSong() async {
+    final item = widget.item;
+    final song = await ref.read(pluginRuntimeProvider).getBilibiliRecognizedSong(
+      item.pluginData ?? const {},
+      path: item.path,
+    );
+    if (mounted && song != null && item.pluginId == bilibiliProPluginId) {
+      unawaited(
+        ref.read(playerProvider.notifier).onBilibiliSongRecognized(item.path, song),
+      );
+    }
+    return song;
+  }
 
   Widget _withRecognizedSong(
     Widget Function(BilibiliRecognizedSong?) builder,
