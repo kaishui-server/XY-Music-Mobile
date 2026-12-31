@@ -10360,6 +10360,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       String label,
       Duration timeout, {
       int? matchedDurationMs,
+      bool primary = false,
     }) async {
       try {
         final lyrics = await runtime.getLyrics(source, track).timeout(timeout);
@@ -10382,6 +10383,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
               durationMs: matchedDurationMs ?? durationMs,
             ),
             durationMatched: durationMs > 0,
+            primary: primary,
           );
         }
         return candidate;
@@ -10397,8 +10399,9 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
         'durationMs': durationMs,
         'bilibiliRecognizedSong': {'title': song.title, 'artist': song.artist},
       },
-      'LRCLIB',
+      '网易云音乐',
       const Duration(seconds: 16),
+      primary: true,
     );
 
     final List<EnabledMusicPlugin> others;

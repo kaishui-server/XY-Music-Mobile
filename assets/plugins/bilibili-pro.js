@@ -484,6 +484,25 @@ function lyricMatchKey(value) {
     .replace(/[\s·・.'’\-_,，、]+/g, "");
 }
 
+// 网易云公开歌词接口参考开源 MusicFree 网易云插件的原文/翻译轨处理，
+// 搜索与歌词端点见 MoTeam-cn/Music-Api 的网易云接口文档。
+const NETEASE = "https://music.163.com";
+const NETEASE_LYRICS_HEADERS = {
+  "user-agent": UA,
+  accept: "application/json",
+  referer: NETEASE + "/",
+};
+
+function matchesLyricArtist(track, wanted) {
+  const artists = Array.isArray(track.artists) ? track.artists : track.ar;
+  if (!Array.isArray(artists) || !artists.length) return false;
+  if (artists.length === 1) {
+    const artist = artists[0] || {};
+    return [artist.name, ...(Array.isArray(artist.alias) ? artist.alias : [])].some(name => lyricMatchKey(name) === wanted);
+  }
+  return lyricMatchKey(artists.map(artist => artist && artist.name).join("、")) === wanted;
+}
+
 async function getLyrics(item) {
   if (!item || typeof item !== "object") return { lyric: "" };
   try {
@@ -491,30 +510,53 @@ async function getLyrics(item) {
     const title = lyricMatchKey(song && song.title);
     const artist = lyricMatchKey(song && song.artist);
     if (!title || !artist) return { lyric: "" };
-    const response = await axios.get("https://lrclib.net/api/search", {
-      params: { track_name: song.title, artist_name: song.artist },
-      headers: {
-        "user-agent": "XY Music/Bilibili-Pro (https://github.com/kaishui-server/Bilibili-Pro)",
-        accept: "application/json",
-      },
-      timeout: 7000,
+    const request = (path, params) => axios.get(NETEASE + path, {
+      params,
+      headers: NETEASE_LYRICS_HEADERS,
+      timeout: 5000,
     });
-    const duration = Number(item.durationMs) > 0 ? Number(item.durationMs) / 1000 : seconds(item.duration);
-    const distance = row => duration > 0 && Number(row.duration) > 0
-      ? Math.abs(Number(row.duration) - duration)
-      : Infinity;
-    const matches = (Array.isArray(response.data) ? response.data : []).filter(row =>
-      row && !row.instrumental &&
-      lyricMatchKey(row.trackName || row.name) === title &&
-      lyricMatchKey(row.artistName) === artist &&
-      typeof row.syncedLyrics === "string" && /\[\d{1,3}:\d{2}/.test(row.syncedLyrics) &&
-      (duration <= 0 || distance(row) <= Math.max(8, duration * 0.05)),
-    );
-    matches.sort((left, right) => distance(left) - distance(right));
-    if (duration <= 0 && new Set(matches.map(row => row.syncedLyrics.trim())).size > 1) {
-      return { lyric: "" };
+    const search = await request("/api/search/get/web", {
+      s: `${song.title} ${song.artist}`, type: 1, limit: 12, offset: 0,
+    });
+    const rows = search.data && search.data.result && search.data.result.songs;
+    const durationMs = Number(item.durationMs) > 0 ? Number(item.durationMs) : seconds(item.duration) * 1000;
+    const distance = row => Math.abs(Number(row.duration || row.dt || 0) - durationMs);
+    const matches = [];
+    const seen = new Set();
+    for (const row of Array.isArray(rows) ? rows : []) {
+      if (!row || !/^\d+$/.test(String(row.id)) || seen.has(String(row.id)) ||
+          lyricMatchKey(row.name) !== title || !matchesLyricArtist(row, artist) ||
+          (durationMs > 0 && (!Number(row.duration || row.dt) ||
+            distance(row) > Math.max(8000, durationMs * 0.05)))) {
+        continue;
+      }
+      seen.add(String(row.id));
+      matches.push(row);
     }
-    return { lyric: matches.length ? matches[0].syncedLyrics : "" };
+    if (durationMs > 0) matches.sort((left, right) => distance(left) - distance(right));
+    // 时长缺失时只采用唯一命中的录音，避免把现场版歌词配给原版。
+    if (durationMs <= 0 && matches.length !== 1) return { lyric: "" };
+
+    const timed = /\[\d{1,3}:\d{2}/;
+    let plain = null;
+    for (const match of matches.slice(0, 2)) {
+      try {
+        const { data } = await request("/api/song/lyric", {
+          id: String(match.id), lv: -1, tv: -1,
+        });
+        const rawLrc = data && data.lrc && data.lrc.lyric;
+        if (typeof rawLrc !== "string" || !timed.test(rawLrc)) continue;
+        const translation = data.tlyric && data.tlyric.lyric;
+        if (typeof translation === "string" && timed.test(translation) &&
+            translation.trim() !== rawLrc.trim()) {
+          return { rawLrc, translation };
+        }
+        if (!plain) plain = { rawLrc };
+      } catch (_) {
+        // 单个录音无歌词或接口超时，继续检查下一个同版候选。
+      }
+    }
+    return plain || { lyric: "" };
   } catch (_) {
     return { lyric: "" };
   }
@@ -594,7 +636,7 @@ module.exports = {
   id: "bilibili-home-complete",
   platform: "哔哩哔哩Pro",
   appVersion: ">=0.0",
-  version: "1.0.19",
+  version: "1.0.20",
   author: "XYMusic-Firefox",
   remark: "更强的哔哩哔哩插件，支持获取作者完整作品、合集、系列、视频，支持导入收藏夹。音乐交流群656117919",
   cacheControl: "no-cache",

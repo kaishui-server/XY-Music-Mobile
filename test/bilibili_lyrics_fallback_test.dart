@@ -51,10 +51,10 @@ void main() {
       artist: '测试歌手',
       durationMs: 180000,
     );
-    final plain = option('LRCLIB', false);
+    final plain = option('网易云音乐', false);
     final early = option('快速音源', true);
     final late = option('慢速音源', true);
-    search.offer(plain, durationMatched: true);
+    search.offer(plain, durationMatched: true, primary: true);
     expect(search.hasWinner, isFalse);
 
     search.offer(early, durationMatched: true);

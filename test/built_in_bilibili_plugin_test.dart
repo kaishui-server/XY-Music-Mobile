@@ -281,44 +281,51 @@ void main() {
     );
     expect(calls, 1);
   });
-  test('已识曲的 B 站歌曲通过插件取外部同步歌词', () async {
+  test('已识曲的 B 站歌曲从网易云取原文与翻译', () async {
     const plugin = EnabledMusicPlugin(
       id: bilibiliProPluginId,
       name: '哔哩哔哩Pro',
       path: builtInBilibiliPluginAsset,
     );
+    final requests = <String>[];
     final runtime = PluginRuntimeService(
       httpClient: MockClient((request) async {
-        expect(request.url.host, 'lrclib.net');
-        expect(request.url.path, '/api/search');
-        expect(request.url.queryParameters, {
-          'track_name': '测试曲目',
-          'artist_name': '测试歌手',
-        });
+        requests.add(request.url.path);
+        expect(request.url.host, 'music.163.com');
         expect(request.headers['cookie'], isNull);
-        return http.Response.bytes(
-          utf8.encode(
-            jsonEncode([
-              {
-                'trackName': '测试曲目',
-                'artistName': '测试歌手',
-                'duration': 180,
-                'syncedLyrics': '[00:01.00]测试同步文本',
-              },
-            ]),
-          ),
-          200,
-        );
+        if (request.url.path == '/api/search/get/web') {
+          expect(request.url.queryParameters['s'], '测试曲目 测试歌手');
+          return http.Response.bytes(utf8.encode(jsonEncode({
+            'result': {
+              'songs': [
+                {
+                  'id': 123,
+                  'name': '测试曲目',
+                  'artists': [{'name': '测试歌手'}],
+                  'duration': 180000,
+                },
+              ],
+            },
+          })), 200);
+        }
+        expect(request.url.path, '/api/song/lyric');
+        expect(request.url.queryParameters['id'], '123');
+        expect(request.url.queryParameters['tv'], '-1');
+        return http.Response.bytes(utf8.encode(jsonEncode({
+          'lrc': {'lyric': '[00:01.00]Test original'},
+          'tlyric': {'lyric': '[00:01.00]测试译文'},
+        })), 200);
       }),
     );
     addTearDown(runtime.dispose);
-    expect(
-      await runtime.getLyrics(plugin, {
-        'durationMs': 180000,
-        'bilibiliRecognizedSong': {'title': '测试曲目', 'artist': '测试歌手'},
-      }),
-      '[00:01.00]测试同步文本',
-    );
+    final lyrics = await runtime.getLyrics(plugin, {
+      'durationMs': 180000,
+      'bilibiliRecognizedSong': {'title': '测试曲目', 'artist': '测试歌手'},
+    });
+    expect(lyrics, contains('[00:01.00]Test original'));
+    expect(lyrics, contains('<!--xym:track:translation-->'));
+    expect(lyrics, contains('[00:01.00]测试译文'));
+    expect(requests, ['/api/search/get/web', '/api/song/lyric']);
   });
   group('B 站公开关键词搜索', () {
     const plugin = EnabledMusicPlugin(

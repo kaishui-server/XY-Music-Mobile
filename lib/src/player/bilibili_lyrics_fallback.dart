@@ -32,7 +32,11 @@ class BilibiliLyricsSearch extends ValueNotifier<List<BilibiliLyricsOption>> {
   BilibiliLyricsOption? _primary;
   BilibiliLyricsOption? _fallback;
 
-  void offer(BilibiliLyricsOption option, {required bool durationMatched}) {
+  void offer(
+    BilibiliLyricsOption option, {
+    required bool durationMatched,
+    bool primary = false,
+  }) {
     if (_finished) return;
     final candidate = option.candidate;
     if (!value.any(
@@ -42,7 +46,7 @@ class BilibiliLyricsSearch extends ValueNotifier<List<BilibiliLyricsOption>> {
     )) {
       value = List.unmodifiable([...value, option]);
     }
-    if (candidate.source == 'LRCLIB') _primary = option;
+    if (primary) _primary = option;
     final fallback = _fallback;
     if (fallback == null ||
         (candidate.translated && !fallback.candidate.translated)) {
