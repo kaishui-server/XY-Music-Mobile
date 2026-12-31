@@ -23,10 +23,17 @@ import 'playback_chain_log.dart';
 import 'qmc_crypto.dart';
 
 class _ProxyTask {
-  _ProxyTask(this.url, this.headers, this.label, this.ekey);
+  _ProxyTask(
+    this.url,
+    this.headers,
+    this.label,
+    this.ekey,
+    this.onStartupRejected,
+  );
   final String url;
   final Map<String, String> headers;
   final String label;
+  void Function(int statusCode)? onStartupRejected;
 
   /// QQ 音乐 QMC ekey（base64）：非空时转发流逐块解密（qmc_crypto）。
   final String? ekey;
@@ -114,6 +121,7 @@ class CloudPlaybackProxy {
     Map<String, String> headers,
     String label, {
     String? ekey,
+    void Function(int statusCode)? onStartupRejected,
   }) async {
     final server = await _ensureServer();
     // LRU 淘汰：只保留最近使用的少量直链，防队列长播累积泄漏。
@@ -130,7 +138,7 @@ class CloudPlaybackProxy {
       _tasks.remove(oldestKey);
     }
     final token = 't${DateTime.now().microsecondsSinceEpoch}_${_seq++}';
-    _tasks[token] = _ProxyTask(url, headers, label, ekey);
+    _tasks[token] = _ProxyTask(url, headers, label, ekey, onStartupRejected);
     playbackChainLog(
       '[播放链路] 代理登记 $label token=…${token.substring(token.length - 4)} '
       'host=${Uri.tryParse(url)?.host ?? '解析失败'} '
@@ -236,6 +244,7 @@ class CloudPlaybackProxy {
         req.method,
         range,
         firstByteTimeout: const Duration(seconds: 20),
+        isInitialRequest: true,
       );
 
       req.response.statusCode = resp.statusCode;
@@ -264,6 +273,15 @@ class CloudPlaybackProxy {
           lyingOgg ? 'application/octet-stream' : contentType,
         );
       }
+      // 错误体是本地整理后的文本，长度可能和上游响应不同。
+      if (errBody != null) {
+        if (req.method != 'HEAD') {
+          req.response.headers.contentType = ContentType.text;
+          req.response.write(errBody);
+        }
+        await req.response.close();
+        return;
+      }
       for (final name in const [
         HttpHeaders.contentLengthHeader,
         HttpHeaders.contentRangeHeader,
@@ -276,14 +294,6 @@ class CloudPlaybackProxy {
 
       if (req.method == 'HEAD') {
         await resp.drain<void>();
-        await req.response.close();
-        return;
-      }
-      if (errBody != null) {
-        // 4xx/5xx：响应体已被读出打日志（errno 在 body 里），改为回放
-        // 该文本——播放器在此场景本就注定失败，重要的是日志留痕。
-        req.response.headers.set(HttpHeaders.contentTypeHeader, 'text/plain');
-        req.response.add(utf8.encode(errBody));
         await req.response.close();
         return;
       }
@@ -496,6 +506,7 @@ class CloudPlaybackProxy {
     // 5s 以上属常态；旧值统一 5s 会把「慢」误判成「失败」，代理当场
     // 抛超时，ExoPlayer 侧只能表现为 (0) Source error / 起播超时。
     Duration firstByteTimeout = const Duration(seconds: 5),
+    bool isInitialRequest = false,
   }) async {
     // 复用已解析的 CDN 直链：省掉 302 跳转与重复建连（详见 _ProxyTask
     // resolvedUrl 注释）。首次请求/缓存过期/上次失败时从原始 dlink 起跳。
@@ -558,6 +569,20 @@ class CloudPlaybackProxy {
         if (resp.statusCode >= 400) {
           // 直链可能已过期/被风控：失效缓存，下次重走 302 换新签名链。
           task.invalidateResolved();
+          final onRejected = task.onStartupRejected;
+          if (isInitialRequest &&
+              method == 'GET' &&
+              onRejected != null &&
+              (resp.statusCode == HttpStatus.unauthorized ||
+                  resp.statusCode == HttpStatus.forbidden ||
+                  resp.statusCode == HttpStatus.notFound ||
+                  resp.statusCode == HttpStatus.gone)) {
+            task.onStartupRejected = null;
+            // 收到状态就通知起播链，错误响应体可能长时间不结束。
+            onRejected(resp.statusCode);
+            unawaited(resp.listen(null).cancel().catchError((Object _) {}));
+            return (resp, '');
+          }
           var body = '';
           try {
             body = await utf8.decodeStream(resp.cast<List<int>>());
@@ -569,6 +594,9 @@ class CloudPlaybackProxy {
             'host=${current.host} (Range=$range) body=$snippet',
           );
           return (resp, snippet.isEmpty ? '' : snippet);
+        }
+        if (isInitialRequest && method == 'GET') {
+          task.onStartupRejected = null;
         }
         // 成功（200/206）：记下最终 CDN URL 供后续请求免 302 复用。
         task.resolvedUrl = current.toString();

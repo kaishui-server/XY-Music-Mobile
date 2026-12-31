@@ -4728,6 +4728,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
   // just_audio 的 setUrl/setFilePath 必须按顺序执行，避免两个并发切歌请求
   // 在原生层交错完成，最后把旧音源覆盖到新歌曲上。
   Future<void> _sourceOperation = Future<void>.value();
+  ({int requestId, Stopwatch watch})? _startupReadyTrace;
   String? _lastFailureKey;
   // 连续播放失败计数：起播成功（音源就绪）时清零。换源重试风暴会
   // 把后端限流窗口越撞越长，连续失败达到阈值后停止自动切下一首，
@@ -5467,6 +5468,17 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
         // 首次 ready 且已起播：此时 ExoPlayer 已拿到最小缓冲，可以安全
         // 启动 Rust 管线（见 [_scheduleDeferredDspTakeover]）。
         if (playing && ps.processingState == ProcessingState.ready) {
+          final trace = _startupReadyTrace;
+          if (trace != null &&
+              trace.requestId == _playRequestId &&
+              _preparedSourceRequestId == trace.requestId) {
+            _startupReadyTrace = null;
+            playbackChainLog(
+              '[播放链路] 请求 ${trace.requestId} 已进入 playing/ready '
+              '${trace.watch.elapsedMilliseconds}ms',
+            );
+            unawaited(_prefetchNextSource(trace.requestId));
+          }
           _streamRecoverCount = 0;
           // 真正恢复播放后清掉「坏点」记忆，下一次断流重新按原位续播。
           _lastStreamRecoverPosMs = null;
@@ -7167,6 +7179,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       await disableVideoMediaBridge();
     }
     final playAtStopwatch = Stopwatch()..start();
+    _startupReadyTrace = null;
     final requestId = ++_playRequestId;
     _preparedSourceRequestId = null;
     // 新曲起播：复位音质探测闸门（旧曲的缓冲提前量对新曲无参考价值），
@@ -7255,8 +7268,12 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
         }
         if (requestId != _playRequestId) return;
       }
+      final stopWatch = Stopwatch()..start();
       await _player.stop();
       if (requestId != _playRequestId) return;
+      playbackChainLog(
+        '[播放链路] 请求 $requestId 停止旧播放器 ${stopWatch.elapsedMilliseconds}ms',
+      );
       _playbackSinceRebuild = Duration.zero;
       // 【P1-1】按次数重建：本次加载计入计数，达阈值先重建实例再照常加载。
       // 用 [_releasePlayerForMemory]（等价 stop→reset→release 后新建空实例）
@@ -7270,8 +7287,12 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
           '重建播放器实例回收 native 残留',
         );
         _loadAttemptsSinceRebuild = 0;
+        final rebuildWatch = Stopwatch()..start();
         await _releasePlayerForMemory();
         if (requestId != _playRequestId) return;
+        playbackChainLog(
+          '[播放链路] 请求 $requestId 重建播放器 ${rebuildWatch.elapsedMilliseconds}ms',
+        );
       }
       final plugin = await _prepareAudioSource(
         item,
@@ -7319,12 +7340,11 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       // 会让最近播放快照丢失插件 ID，列表右侧就显示不出插件名标签。
       unawaited(_addToRecentHistory(state.current ?? item));
       _manualPause = false;
+      _startupReadyTrace = (requestId: requestId, watch: playAtStopwatch);
       unawaited(_startPlayback(requestId, item.path));
       if (requestId != _playRequestId) return;
       // play() 已成功发起。不要 await：它只会在暂停、停止或播放结束后完成。
       state = state.copyWith(isLoading: false, errorMessage: null);
-      // 空闲预解析下一首的播放地址，切歌时直接命中运行时缓存。
-      unawaited(_prefetchNextSource());
       if (plugin != null &&
           (!(state.current?.lyricsAttempted ?? false) ||
               (plugin.id == bilibiliProPluginId &&
@@ -7371,7 +7391,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
   /// 缓存）。插件 getMusicUrl 网络解析是切歌加载的大头，HyperOS 等
   /// 系统的省电策略可能拖慢网络线程；播放期间的空闲预取让切歌时
   /// 直接命中缓存，仅需 setUrl 连接 CDN。
-  Future<void> _prefetchNextSource() async {
+  Future<void> _prefetchNextSource(int requestId) async {
     // 治无声卡死：回退内存治理 ⑩ 的「后台停止预加载」极端逻辑。后台
     // 切歌（列表/单曲循环自动下一首）若无预取，需临时走完整解析链，
     // 而 HyperOS 等系统的省电策略会显著拖慢后台网络线程，表现为切歌
@@ -7391,6 +7411,8 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     if (pluginData == null || pluginData.isEmpty || pluginId.isEmpty) return;
     try {
       final plugins = await _ref.read(enabledMusicPluginsProvider.future);
+      if (requestId != _playRequestId ||
+          _player.processingState != ProcessingState.ready) return;
       final plugin = plugins
           .where((candidate) => candidate.id == pluginId)
           .firstOrNull;
@@ -7920,6 +7942,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       if (dedupKey != null && _shouldSkipDuplicateSetUrl(dedupKey, tag)) {
         return;
       }
+      Completer<int>? startupRejection;
       // DSP 源记录：在线直链交给 Rust 流缓存直读（与 ExoPlayer 各自
       // 连接 CDN）。与 setUrl 同在串行队列内，切歌时不会记录到旧曲 URL。
       if (url.startsWith('http')) {
@@ -7953,15 +7976,18 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
         if ((headers == null || ekey != null || shareProxyWithDsp) &&
             !dspViaProxy) {
           try {
+            startupRejection = Completer<int>();
             url = await CloudPlaybackProxy.instance.register(
               url,
               headers ?? const <String, String>{},
               'setUrl',
               ekey: ekey,
+              onStartupRejected: (status) => startupRejection?.complete(status),
             );
             // 鉴权头已交由代理注入，直连重试不需要再带。
             headers = null;
           } catch (e) {
+            startupRejection = null;
             playbackChainLog('[播放链路] 代理登记失败，回退直连: $e');
           }
         }
@@ -8001,8 +8027,20 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
       // 主动放弃并抛出超时，交由上层错误处理链路统一兜底。
       final setUrlWatch = Stopwatch()..start();
       try {
-        await _player
-            .setUrl(url, headers: headers, tag: tag)
+        final load = _player.setUrl(url, headers: headers, tag: tag);
+        final rejection = startupRejection;
+        await (rejection == null
+                ? load
+                : Future.any<Duration?>([
+                    load,
+                    rejection.future.then<Duration?>((status) {
+                      playbackChainLog(
+                        '[播放链路] 上游拒绝 HTTP $status，提前结束起播加载 '
+                        '${setUrlWatch.elapsedMilliseconds}ms 触发者=$origin',
+                      );
+                      throw HttpException('音源直链被拒绝（HTTP $status）');
+                    }),
+                  ]))
             .timeout(const Duration(seconds: 15));
         // 记录本次真正生效的音源键与触发者：同源重复提交据此去重，
         // 日志里也能一眼看出「谁在反复重放」。
@@ -8020,6 +8058,8 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
           '[播放链路] setUrl 超时 15s，主动中断并上报错误 触发者=$origin',
         );
         rethrow;
+      } finally {
+        startupRejection = null;
       }
     });
   }
