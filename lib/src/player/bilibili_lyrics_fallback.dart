@@ -1,4 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
 
 import '../plugins/plugin_runtime.dart';
 
@@ -9,6 +12,61 @@ typedef BilibiliLyricsCandidate = ({
   String source,
   bool translated,
 });
+
+typedef BilibiliLyricsOption = ({
+  BilibiliLyricsCandidate candidate,
+  String title,
+  String artist,
+  int durationMs,
+});
+
+/// 首个合格翻译立即用于自动关联，在途的其他结果仍可供手动选择。
+class BilibiliLyricsSearch extends ValueNotifier<List<BilibiliLyricsOption>> {
+  BilibiliLyricsSearch() : super(const []);
+
+  final _winner = Completer<BilibiliLyricsOption?>();
+  Future<BilibiliLyricsOption?> get winner => _winner.future;
+  bool get hasWinner => _winner.isCompleted;
+  bool get finished => _finished;
+  bool _finished = false;
+  BilibiliLyricsOption? _primary;
+  BilibiliLyricsOption? _fallback;
+
+  void offer(BilibiliLyricsOption option, {required bool durationMatched}) {
+    if (_finished) return;
+    final candidate = option.candidate;
+    if (!value.any(
+      (saved) =>
+          saved.candidate.source == candidate.source &&
+          saved.candidate.lyrics == candidate.lyrics,
+    )) {
+      value = List.unmodifiable([...value, option]);
+    }
+    if (candidate.source == 'LRCLIB') _primary = option;
+    final fallback = _fallback;
+    if (fallback == null ||
+        (candidate.translated && !fallback.candidate.translated)) {
+      _fallback = option;
+    }
+    if (!hasWinner && candidate.translated && durationMatched) {
+      _winner.complete(option);
+    }
+  }
+
+  void finish() {
+    if (_finished) return;
+    _finished = true;
+    if (!hasWinner) {
+      final fallback = _fallback;
+      _winner.complete(
+        fallback?.candidate.translated == true
+            ? fallback
+            : _primary ?? fallback,
+      );
+    }
+    notifyListeners();
+  }
+}
 
 /// 各分栏轮流取一个插件，分栏和栏内顺序与插件管理一致。
 List<EnabledMusicPlugin> bilibiliLyricsFallbackPlugins(
@@ -51,14 +109,4 @@ bool bilibiliLyricsPayloadHasTranslation(String parserJson) {
         translation.trim().isNotEmpty &&
         translation.trim() != text.trim();
   });
-}
-
-BilibiliLyricsCandidate? preferBilibiliLyrics(
-  BilibiliLyricsCandidate? first,
-  BilibiliLyricsCandidate? next,
-) {
-  if (first == null || (!first.translated && next?.translated == true)) {
-    return next;
-  }
-  return first;
 }

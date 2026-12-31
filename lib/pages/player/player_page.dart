@@ -44,6 +44,7 @@ import '../../src/player/download_lyrics.dart';
 import '../../src/player/download_quality.dart';
 import '../../src/player/video_playback_session.dart';
 import '../../src/player/bilibili_inline_video_session.dart';
+import '../../src/player/bilibili_lyrics_fallback.dart';
 import '../../src/playlists/playlists_provider.dart';
 import '../../src/playlists/playlist_picker_sheet.dart';
 import '../../src/plugins/artist_avatar_resolver.dart';
@@ -2968,8 +2969,11 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     final associated = await ref
         .read(playerProvider.notifier)
         .rememberedLyricsAssociation(item.path);
-    if (!mounted) return;
-    final source = await showXyPlayerBottomSheet<_LyricsSourceAction>(
+    if (!mounted || ref.read(playerProvider).current?.path != item.path) return;
+    final search = item.pluginId == bilibiliProPluginId
+        ? ref.read(playerProvider.notifier).bilibiliLyricsOptions(item)
+        : null;
+    final source = await showXyPlayerBottomSheet<Object>(
       context: context,
       useRootNavigator: true,
       showDragHandle: true,
@@ -2993,6 +2997,37 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                   association: associated,
                   onCancel: () =>
                       Navigator.pop(context, _LyricsSourceAction.cancel),
+                ),
+              if (search != null)
+                ValueListenableBuilder<List<BilibiliLyricsOption>>(
+                  valueListenable: search,
+                  builder: (context, options, _) => Column(
+                    children: [
+                      for (final option in options)
+                        ListTile(
+                          leading: Icon(option.candidate.translated
+                              ? Icons.translate_rounded
+                              : Icons.lyrics_outlined),
+                          title: Text(option.title),
+                          subtitle: Text([
+                            option.artist,
+                            option.candidate.source,
+                            if (option.durationMs > 0)
+                              _formatAssociatedLyricsDuration(option.durationMs),
+                            if (option.candidate.translated) '带翻译',
+                          ].join(' · ')),
+                          onTap: () => Navigator.pop(context, option),
+                        ),
+                      if (!search.finished)
+                        const ListTile(
+                          leading: SizedBox.square(
+                            dimension: 20,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
+                          title: Text('正在寻找歌词备选…'),
+                        ),
+                    ],
+                  ),
                 ),
               ListTile(
                 leading: const Icon(Icons.extension_outlined),
@@ -3022,7 +3057,26 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       );
       return;
     }
-    if (source == _LyricsSourceAction.cancel) {
+    if (source is BilibiliLyricsOption) {
+      final candidate = source.candidate;
+      await ref.read(playerProvider.notifier).setCurrentLyrics(
+        candidate.lyrics,
+        association: RememberedLyricsAssociation(
+          source: 'plugin',
+          pluginName: candidate.source,
+          title: source.title,
+          artist: source.artist,
+          durationMs: source.durationMs,
+        ),
+      );
+      if (mounted) {
+        XyNotice.show(
+          context,
+          message: '已应用 ${candidate.source} 提供的歌词',
+          type: XyNoticeType.success,
+        );
+      }
+    } else if (source == _LyricsSourceAction.cancel) {
       await ref.read(playerProvider.notifier).clearCurrentLyricsAssociation();
       if (mounted) {
         XyNotice.show(context, message: '已取消关联歌词', type: XyNoticeType.success);

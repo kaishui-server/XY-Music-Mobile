@@ -42,13 +42,44 @@ void main() {
     expect(selected.last.id, 'mf9');
   });
 
-  test('翻译优先，同类型候选遵循原有顺序', () {
-    const plain = (lyrics: '[00:01]原文', source: 'LRCLIB', translated: false);
-    const translated = (lyrics: '[00:01]翻译', source: '先选到的', translated: true);
-    const another = (lyrics: '[00:01]另一译文', source: '后选到的', translated: true);
-    expect(preferBilibiliLyrics(plain, translated), translated);
-    expect(preferBilibiliLyrics(translated, another), translated);
-    expect(preferBilibiliLyrics(plain, null), plain);
+  test('首个时长匹配的翻译立即可用，晚到的歌词仍保留为备选', () async {
+    final search = BilibiliLyricsSearch();
+    addTearDown(search.dispose);
+    BilibiliLyricsOption option(String source, bool translated) => (
+      candidate: (lyrics: '[00:01]测试', source: source, translated: translated),
+      title: '测试曲目',
+      artist: '测试歌手',
+      durationMs: 180000,
+    );
+    final plain = option('LRCLIB', false);
+    final early = option('快速音源', true);
+    final late = option('慢速音源', true);
+    search.offer(plain, durationMatched: true);
+    expect(search.hasWinner, isFalse);
+
+    search.offer(early, durationMatched: true);
+    expect(await search.winner.timeout(const Duration(seconds: 1)), early);
+    expect(search.finished, isFalse);
+
+    search.offer(late, durationMatched: true);
+    search.finish();
+    expect(search.value, [plain, early, late]);
+    expect(await search.winner, early);
+  });
+
+  test('缺少时长的翻译等搜索结束再采用', () async {
+    final search = BilibiliLyricsSearch();
+    addTearDown(search.dispose);
+    const option = (
+      candidate: (lyrics: '[00:01]测试', source: '音源', translated: true),
+      title: '测试曲目',
+      artist: '测试歌手',
+      durationMs: 0,
+    );
+    search.offer(option, durationMatched: false);
+    expect(search.hasWinner, isFalse);
+    search.finish();
+    expect(await search.winner, option);
   });
 
   test('仅采用解析器确认的有效翻译', () {
