@@ -530,19 +530,14 @@ Future<void> runBatchDownload(
           fileNameStyle: 'artist-title',
           overwriteExisting: false,
         );
-        final savedPath = await trackDownloadProgress(
+        final savedPath = await notifier.downloadSongWithProgress(
+          item: song.toQueueItem(),
+          quality: quality,
+          source: source,
+          destPath: destination,
           sink: batchTaskId != null
               ? batchNotifier.progressSink(batchTaskId, index)
               : historyProgressSink(historyNotifier, historyId!),
-          url: source.url,
-          headers: source.headers,
-          destPath: destination,
-          download: () => downloadOnlineSong(
-            url: source.url,
-            destPath: destination,
-            ekey: source.ekey,
-            headersJson: jsonEncode(source.headers),
-          ),
         );
         // 校验真实音质：magic bytes 检测实际格式，纠正扩展名并记录降级。
         final verified = await verifyDownloadedAudioQuality(

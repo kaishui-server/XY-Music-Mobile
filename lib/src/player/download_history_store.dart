@@ -514,6 +514,28 @@ DownloadProgressSink historyProgressSink(
   isCancelled: () => history.isCancelRequested(entryId),
 );
 
+/// 失效直链只刷新一次，新的地址仍被拒绝时保留下载错误。
+Future<String> downloadWithRefreshedLink<T>({
+  required T source,
+  required Future<String> Function(T) download,
+  required Future<T> Function() refresh,
+  required bool Function(T original, T refreshed) sameSource,
+  required bool Function() isCancelled,
+}) async {
+  try {
+    return await download(source);
+  } catch (error) {
+    if (!RegExp(r'下载服务器返回错误状态:\s*403\b').hasMatch(error.toString())) {
+      rethrow;
+    }
+    if (isCancelled()) throw const DownloadPausedSignal();
+    final refreshed = await refresh();
+    if (isCancelled()) throw const DownloadPausedSignal();
+    if (sameSource(source, refreshed)) rethrow;
+    return download(refreshed);
+  }
+}
+
 /// 包装一次下载任务并轮询目标文件大小，把实时进度写入 [sink]。
 ///
 /// Rust 下载接口不返回进度流，这里先通过 HEAD 请求取 Content-Length，
@@ -529,6 +551,7 @@ Future<String> trackDownloadProgress({
   required Map<String, String> headers,
   required String destPath,
   required Future<String> Function() download,
+  bool probeSize = true,
 }) async {
   // 记录本地目标路径：删除任务时可据此清理半成品文件。
   sink.onProgress(localPath: destPath);
@@ -537,26 +560,28 @@ Future<String> trackDownloadProgress({
   }
 
   var totalBytes = 0;
-  try {
-    final head = await rust
-        .pluginHttpRequest(
-          method: 'HEAD',
-          url: url,
-          headersJson: jsonEncode(headers),
-          timeout: BigInt.from(8),
-        )
-        .timeout(const Duration(seconds: 8));
-    final decoded = jsonDecode(head);
-    if (decoded is Map) {
-      final responseHeaders = decoded['headers'];
-      if (responseHeaders is Map) {
-        final length = responseHeaders['content-length']?.toString();
-        final parsed = length == null ? 0 : int.tryParse(length) ?? 0;
-        if (parsed > 0) totalBytes = parsed;
+  if (probeSize) {
+    try {
+      final head = await rust
+          .pluginHttpRequest(
+            method: 'HEAD',
+            url: url,
+            headersJson: jsonEncode(headers),
+            timeout: BigInt.from(8),
+          )
+          .timeout(const Duration(seconds: 8));
+      final decoded = jsonDecode(head);
+      if (decoded is Map) {
+        final responseHeaders = decoded['headers'];
+        if (responseHeaders is Map) {
+          final length = responseHeaders['content-length']?.toString();
+          final parsed = length == null ? 0 : int.tryParse(length) ?? 0;
+          if (parsed > 0) totalBytes = parsed;
+        }
       }
+    } catch (_) {
+      // HEAD 失败不影响下载本身，进度退化为只显示字节数。
     }
-  } catch (_) {
-    // HEAD 失败不影响下载本身，进度退化为只显示字节数。
   }
   if (sink.isCancelled()) {
     throw const DownloadPausedSignal();

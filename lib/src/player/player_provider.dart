@@ -42,6 +42,7 @@ import 'bilibili_lyrics_fallback.dart';
 import 'clock_volume_writer.dart';
 import 'downloaded_song_store.dart';
 import 'download_quality.dart' show bilibiliOriginalAudioQuality;
+import 'download_history_store.dart';
 import 'desktop_lyrics.dart';
 import 'bluetooth_lyrics.dart';
 import 'notification_lyrics.dart';
@@ -364,6 +365,7 @@ class PlaybackDownloadSource {
     this.headers = const {},
     this.lyrics = '',
     this.ekey,
+    this.refreshWhenForbidden = false,
   });
 
   final String url;
@@ -376,6 +378,7 @@ class PlaybackDownloadSource {
   /// QMC ekey：下载加密流（mflac 等）后由 Rust 下载器整文件解密。
   /// 缺失时加密流会原样落盘，产物无法播放、无标签无封面。
   final String? ekey;
+  final bool refreshWhenForbidden;
 }
 
 class PluginLyricsOption {
@@ -11218,6 +11221,43 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
     return resolveDownloadSourceFor(item, quality);
   }
 
+  Future<String> downloadSongWithProgress({
+    required QueueItem item,
+    required String quality,
+    required PlaybackDownloadSource source,
+    required String destPath,
+    required DownloadProgressSink sink,
+  }) {
+    final bilibili =
+        source.refreshWhenForbidden || _usesBilibiliOriginalAudio(item);
+    Future<String> download(PlaybackDownloadSource media) => trackDownloadProgress(
+      sink: sink,
+      url: media.url,
+      headers: media.headers,
+      destPath: destPath,
+      probeSize: !bilibili,
+      download: () => downloadOnlineSong(
+        url: media.url,
+        destPath: destPath,
+        ekey: media.ekey,
+        headersJson: jsonEncode(media.headers),
+      ),
+    );
+    if (!bilibili) return download(source);
+    return downloadWithRefreshedLink(
+      source: source,
+      download: download,
+      refresh: () => resolveDownloadSourceFor(
+        item,
+        quality,
+        includeLyrics: false,
+      ).timeout(const Duration(seconds: 30)),
+      sameSource: (first, next) =>
+          first.url == next.url && mapEquals(first.headers, next.headers),
+      isCancelled: sink.isCancelled,
+    );
+  }
+
   /// Resolve a downloadable source without changing the current playback item.
   /// This is used by playlist batch downloads so downloading does not interrupt playback.
   Future<PlaybackDownloadSource> resolveDownloadSourceFor(
@@ -11236,16 +11276,19 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
             .firstOrNull;
         if (plugin == null) throw Exception('歌曲所属插件已停用或删除');
         final runtime = _ref.read(pluginRuntimeProvider);
+        final bilibili = _usesBilibiliOriginalAudio(item) ||
+            isBilibiliPluginSource(plugin);
         final source = await runtime.resolveMediaSource(
           plugin,
           data,
           preferredQuality: preferredQuality,
+          bypassCache: bilibili,
         );
         // 列表歌曲在下载前通常没加载过歌词；音源解析没带歌词时
         // 主动请求一次 getLyric，保证「同时下载歌词」能落盘 .lrc。
         // 仅探测文件大小时跳过，避免为无关的歌词请求阻塞。
         var lyrics = includeLyrics ? source.lyrics : '';
-        if (includeLyrics && lyrics.trim().isEmpty) {
+        if (includeLyrics && !bilibili && lyrics.trim().isEmpty) {
           try {
             lyrics = await runtime
                 .getLyrics(plugin, data)
@@ -11259,6 +11302,7 @@ class PlayerNotifier extends SafeStateNotifier<PlaybackState>
           headers: source.headers,
           lyrics: lyrics,
           ekey: source.ekey,
+          refreshWhenForbidden: bilibili,
         );
       case PlaybackSourceType.lx:
         final rawLx = item.pluginData?['lx'];

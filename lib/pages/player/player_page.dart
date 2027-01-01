@@ -3482,17 +3482,12 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         // 用户已确认重新下载时直接覆盖旧文件，避免生成 "(1)" 副本。
         overwriteExisting: reDownloading,
       );
-      final savedPath = await trackDownloadProgress(
+      final savedPath = await container.read(playerProvider.notifier).downloadSongWithProgress(
+        item: item,
+        quality: quality,
+        source: source,
         sink: historyProgressSink(historyNotifier, historyId),
-        url: source.url,
-        headers: source.headers,
         destPath: destination,
-        download: () => downloadOnlineSong(
-          url: source.url,
-          destPath: destination,
-          ekey: source.ekey,
-          headersJson: jsonEncode(source.headers),
-        ),
       );
       // 校验真实音质：magic bytes 检测实际格式，纠正扩展名并记录降级。
       final verified = await verifyDownloadedAudioQuality(

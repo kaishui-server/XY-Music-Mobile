@@ -109,29 +109,11 @@ class _BilibiliCard extends ConsumerWidget {
             )
           : FilledButton.tonal(
               onPressed: supportsBilibiliWebLogin && !configured.isLoading
-                  ? () => _login(context)
+                  ? () => showBilibiliLoginSheet(context)
                   : null,
               child: const Text('登录'),
             ),
     );
-  }
-
-  Future<void> _login(BuildContext context) async {
-    final saved = await showModalBottomSheet<bool>(
-      context: context,
-      useRootNavigator: true,
-      isScrollControlled: true,
-      useSafeArea: true,
-      showDragHandle: true,
-      builder: (_) => const BilibiliLoginSheet(),
-    );
-    if (context.mounted && saved == true) {
-      XyNotice.show(
-        context,
-        message: '账户信息已保存至哔哩哔哩Pro',
-        type: XyNoticeType.success,
-      );
-    }
   }
 
   Future<void> _removeLogin(BuildContext context, WidgetRef ref) async {

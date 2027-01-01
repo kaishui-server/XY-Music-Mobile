@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:go_router/go_router.dart';
 
+import '../../pages/music_platform/bilibili_login_page.dart';
 import '../plugins/bilibili_pro_credentials.dart';
 
 class BilibiliLoginHint extends ConsumerWidget {
@@ -23,8 +23,9 @@ class BilibiliLoginHint extends ConsumerWidget {
             style: Theme.of(context).textTheme.bodySmall,
           ),
           TextButton(
-            onPressed: () =>
-                context.push('/account/music-platform?platform=bilibili'),
+            onPressed: supportsBilibiliWebLogin
+                ? () => showBilibiliLoginSheet(context)
+                : null,
             child: const Text('前往哔哩哔哩登录'),
           ),
         ],

@@ -314,17 +314,12 @@ class _TaskManagerPageState extends ConsumerState<TaskManagerPage>
         // 重新下载直接覆盖旧文件，避免生成“(1)”副本。
         overwriteExisting: true,
       );
-      final savedPath = await trackDownloadProgress(
+      final savedPath = await container.read(playerProvider.notifier).downloadSongWithProgress(
+        item: item,
+        quality: entry.quality,
+        source: source,
         sink: historyProgressSink(historyNotifier, historyId),
-        url: source.url,
-        headers: source.headers,
         destPath: destination,
-        download: () => downloadOnlineSong(
-          url: source.url,
-          destPath: destination,
-          ekey: source.ekey,
-          headersJson: jsonEncode(source.headers),
-        ),
       );
       final verified = await verifyDownloadedAudioQuality(
         savedPath: savedPath,

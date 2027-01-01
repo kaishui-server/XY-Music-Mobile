@@ -10,6 +10,7 @@ import 'package:qr_flutter/qr_flutter.dart';
 import '../../src/music_platform/bilibili_qr_login.dart';
 import '../../src/plugins/bilibili_pro_credentials.dart';
 import '../../src/plugins/plugin_runtime.dart';
+import '../../src/widgets/top_notice.dart';
 
 const _loginUrl = 'https://passport.bilibili.com/login';
 const _cookieUrl = 'https://api.bilibili.com/';
@@ -55,6 +56,24 @@ enum BilibiliLoginMethod {
   const BilibiliLoginMethod(this.label);
 
   final String label;
+}
+
+Future<void> showBilibiliLoginSheet(BuildContext context) async {
+  final saved = await showModalBottomSheet<bool>(
+    context: context,
+    useRootNavigator: true,
+    isScrollControlled: true,
+    useSafeArea: true,
+    showDragHandle: true,
+    builder: (_) => const BilibiliLoginSheet(),
+  );
+  if (context.mounted && saved == true) {
+    XyNotice.show(
+      context,
+      message: '账户信息已保存至哔哩哔哩Pro',
+      type: XyNoticeType.success,
+    );
+  }
 }
 
 class BilibiliLoginSheet extends ConsumerStatefulWidget {

@@ -92,34 +92,23 @@ void main() {
     });
   });
 
-  testWidgets('加载失败登录入口只对未登录用户显示，并定位到哔哩哔哩', (tester) async {
-    final provider = StateProvider((ref) => false);
+  testWidgets('失败提示直接打开 B 站登录面板且返回原页', (tester) async {
+    final configured = StateProvider((ref) => false);
     final container = ProviderContainer(
       overrides: [
         bilibiliLoginConfiguredProvider.overrideWith(
-          (ref) async => ref.watch(provider),
+          (ref) async => ref.watch(configured),
         ),
-      ],
-    );
-    final router = GoRouter(
-      routes: [
-        GoRoute(
-          path: '/',
-          builder: (_, _) => const Scaffold(body: BilibiliLoginHint()),
-        ),
-        GoRoute(
-          path: '/account/music-platform',
-          builder: (_, state) =>
-              Text(state.uri.queryParameters['platform'] ?? ''),
+        bilibiliQrLoginProvider.overrideWithValue(
+          const _TestBilibiliQrLogin(),
         ),
       ],
     );
     addTearDown(container.dispose);
-    addTearDown(router.dispose);
     await tester.pumpWidget(
       UncontrolledProviderScope(
         container: container,
-        child: MaterialApp.router(routerConfig: router),
+        child: const MaterialApp(home: Scaffold(body: BilibiliLoginHint())),
       ),
     );
     await tester.pumpAndSettle();
@@ -127,11 +116,13 @@ void main() {
     expect(login, findsOneWidget);
     await tester.tap(login);
     await tester.pumpAndSettle();
-    expect(find.text('bilibili'), findsOneWidget);
-    router.pop();
+    expect(find.byType(BilibiliLoginSheet), findsOneWidget);
+    expect(find.byType(QrImageView), findsOneWidget);
+    Navigator.of(tester.element(find.byType(BilibiliLoginSheet))).pop();
     await tester.pumpAndSettle();
+    expect(login, findsOneWidget);
 
-    container.read(provider.notifier).state = true;
+    container.read(configured.notifier).state = true;
     await tester.pumpAndSettle();
     expect(login, findsNothing);
   });
